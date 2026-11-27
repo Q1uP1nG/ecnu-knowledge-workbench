@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import uuid4
@@ -28,6 +29,42 @@ class Entry:
     aliases: tuple[str, ...] = ()
     evidence_date: str = ""
     attachments: tuple = ()
+    faculty_supplement: bool = False
+    allow_new_faculty: bool = False
+
+
+FACULTY_DETAIL_FIELDS = ("职称", "研究方向详述", "研究方向关键词", "代表性成果", "联系邮箱")
+
+
+def norm(name):
+    return "".join(char for char in unicodedata.normalize("NFKC", name or "").casefold() if char.isalnum())
+
+
+def supplement_faculty(conn, source_id, entry, values):
+    table = records["faculty"]
+    candidates = [row for row in conn.execute(select(table).where(table.c.org_unit_id == entry.org_id)).mappings()
+                  if norm(row["values"].get("姓名")) == norm(values["姓名"])]
+    known = set(conn.scalars(select(table.c.id).where(table.c.unique_key.in_((entry.key, *entry.aliases)))))
+    if len(candidates) > 1 or known and (not candidates or known != {candidates[0]["id"]}):
+        return "skipped", None
+    if not candidates:
+        if not entry.allow_new_faculty:
+            return "skipped", None
+        return upsert_entry(conn, source_id, Entry("faculty", entry.key, values, entry.url,
+                            org_id=entry.org_id, aliases=entry.aliases), return_id=True)
+    row = candidates[0]
+    if conn.scalar(select(tombstones.c.key).where(tombstones.c.kind == "faculty",
+                                                 tombstones.c.key == row["unique_key"])):
+        return "skipped", None
+    old = row["values"]
+    changes = {field: values[field] for field in FACULTY_DETAIL_FIELDS
+               if values.get(field) and not old.get(field) and field not in row["locked_fields"]
+               and (field != "研究方向关键词" or not old.get("研究方向详述")
+                    or old["研究方向详述"] == values.get("研究方向详述"))}
+    if not changes:
+        return "skipped", row["id"]
+    conn.execute(update(table).where(table.c.id == row["id"]).values(values=old | changes, updated_at=now()))
+    return "updated", row["id"]
 
 
 @dataclass
@@ -99,6 +136,9 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         blocked.extend(tombstones.c.key.like(key + "._") for key in lookup if re_cn_application(key))
     if conn.scalar(select(tombstones.c.key).where(tombstones.c.kind == entry.kind, or_(*blocked)).limit(1)):
         return ("skipped", None) if return_id else "skipped"
+    if entry.kind == "faculty" and entry.faculty_supplement:
+        result, record_id = supplement_faculty(conn, source_id, entry, values)
+        return (result, record_id) if return_id else result
     fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids), entry.evidence_date])
     found = conn.execute(select(table).where(table.c.unique_key == entry.key)).mappings().one_or_none()
     if entry.kind == "patents":
@@ -126,6 +166,10 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
             return (result, found["id"]) if return_id else result
         if not values.get("技术摘要") and previous.get("技术摘要"):
             values.pop("技术摘要", None)
+    if entry.kind == "faculty" and found:
+        for field in FACULTY_DETAIL_FIELDS:
+            if not values.get(field) and found["values"].get(field):
+                values.pop(field, None)
     if entry.kind == "companies":
         if found and found["evidence_date"] > entry.evidence_date:
             return ("skipped", found["id"]) if return_id else "skipped"
@@ -204,7 +248,8 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         for alias in aliases:
             if not alias.startswith("title:"):
                 conn.execute(insert(aliases_table).values(key=alias, record_id=record_id).on_conflict_do_nothing())
-    if entry.kind == "papers" and result != "skipped" and not (found and "@org_unit_id" in found["locked_fields"]):
+    if entry.kind == "papers" and result != "skipped" and entry.org_ids and not (
+            found and "@org_unit_id" in found["locked_fields"]):
         conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id))
         for unit_id in set(entry.org_ids):
             conn.execute(insert(paper_org).values(paper_id=record_id, unit_id=unit_id))

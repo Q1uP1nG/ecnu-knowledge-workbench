@@ -67,11 +67,11 @@ Vue.createApp({
       unitKind: "faculty", unitOffset: 0, unitRecords: blankList(), pageSize: 20, unitQuery: "", pickerQuery: "",
       sources: [], runs: [], activeRun: null, runInfo: null, runLogs: [], polling: false, startingSources: [],
       library: "services", kind: "services", query: "", review: "", reviews: ["pending", "approved", "ignored"],
-      offset: 0, records: blankList(), exportKind: "services", exportReview: "", exportScope: "all",
+      offset: 0, records: blankList(), excelKind: "all", exportKind: "services", exportReview: "", exportScope: "all",
       selectedRecords: [], appliedFilter: {}, strictExport: false, reviewingBulk: false,
       importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
       dragImport: false, dragOriginal: false,
-      originals: [], uploading: false, related: blankList(), relatedOffset: 0, relatedLoading: false, relatedError: "",
+      originals: [], uploading: false, related: {},
       allowRecrawl: false, tombstoneRows: [], tombstoneBusy: false,
       metrics: [{ id: "inserted", label: "新增" }, { id: "updated", label: "更新" }, { id: "failed", label: "失败" }],
       selectedMetric: "inserted", selectedDay: "", modal: "", modalTitle: "", modalError: "", editKind: "",
@@ -440,10 +440,7 @@ Vue.createApp({
       this.editingId = record?.id || null;
       this.original = record ? clone(record) : null;
       this.originals = [];
-      this.related = blankList();
-      this.relatedOffset = 0;
-      this.relatedLoading = false;
-      this.relatedError = "";
+      this.related = {};
       this.allowRecrawl = false;
       this.pickerQuery = "";
       const values = record ? clone(record.values) : {};
@@ -459,42 +456,44 @@ Vue.createApp({
       }
       await this.showDialog("record", (record ? "编辑" : "新增") + this.schema[kind].label + "条目");
       if (record) {
-        if (["faculty", "papers"].includes(kind)) this.loadRelated();
+        const targets = { faculty: ["papers", "patents"], papers: ["faculty"], patents: ["faculty"] };
+        for (const target of targets[kind] || []) this.loadRelated(target);
         try {
           const files = await api("records/" + kind + "/" + record.id + "/attachments");
           if (this.editingId === record.id && this.editKind === kind) this.originals = files;
         } catch (err) { if (this.editingId === record.id) this.modalError = err.message; }
       }
     },
-    async loadRelated(offset = 0) {
+    async loadRelated(target, offset = 0) {
       const { editKind, editingId, original } = this;
-      this.relatedLoading = true;
-      this.relatedError = "";
+      const previous = this.related[target] || { ...blankList(), offset: 0 };
+      this.related[target] = { ...previous, loading: true, error: "" };
       try {
-        const result = await api(`records/${editKind}/${editingId}/related?offset=${offset}`);
+        const query = { offset };
+        if (editKind === "faculty") query.target = target;
+        const result = await api(`records/${editKind}/${editingId}/related?${new URLSearchParams(query)}`);
         if (this.original === original) {
-          this.related = result;
-          this.relatedOffset = offset;
+          this.related[target] = { ...result, offset };
         }
       } catch (err) {
-        if (this.original === original) this.relatedError = err.message;
-      } finally {
-        if (this.original === original) this.relatedLoading = false;
+        if (this.original === original) this.related[target] = { ...previous, error: err.message };
       }
     },
-    async openRelated(row) {
-      const { kind: relatedKind } = this.related;
+    async openRelated(relatedKind, row) {
       const original = this.original;
       const { expected_updated_at, values, ...meta } = this.recordChanges();
       if ((Object.keys(values).length || Object.keys(meta).length) && !confirm("切换记录会放弃未保存的修改，继续吗？")) return;
       try {
         const record = await api(`records/${relatedKind}/${row.id}`);
         if (this.modal === "record" && this.original === original) await this.openRecord(record, relatedKind);
-      } catch (err) { if (this.original === original) this.relatedError = err.message; }
+      } catch (err) { if (this.original === original) this.related[relatedKind].error = err.message; }
     },
     relationEvidence(value) {
       return { orcid: "ORCID", email: "署名邮箱", profile_doi: "教师主页成果 DOI",
-        author_id: "已核对作者 ID", name_unit: "全名与署名院系" }[value] || value;
+        author_id: "已核对作者 ID", name_unit: "全名与署名院系", patent_unit: "专利同院系唯一姓名",
+        school_name: "全校科研教师唯一姓名", support_name: "支撑单位唯一姓名",
+        co_inventors: "共同发明记录", coauthor: "已关联的合著论文",
+        topic_match: "研究方向或论文主题", ipc_match: "已核对的专利分类" }[value] || value;
     },
     openUnit(unit, parent = null) {
       this.editingId = unit?.id || null;
@@ -679,8 +678,9 @@ Vue.createApp({
       this.error = "";
       try {
         const filters = { review: this.exportReview };
+        if (path === "xlsx") filters.kind = this.excelKind;
+        if (path === "bundle") filters.scope = this.exportScope;
         if (path === "xlsx" || path === "bundle") {
-          filters.scope = this.exportScope;
           if (this.strictExport) filters.strict = "true";
         }
         const response = await fetch("/api/export/" + path + "?" + new URLSearchParams(filters));

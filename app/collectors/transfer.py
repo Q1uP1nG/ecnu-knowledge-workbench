@@ -118,10 +118,27 @@ def person_names(*values):
     return tuple(names.values())
 
 
+TEACHING_UNITS = frozenset({"学院", "系", "学部", "书院", "研究机构"})
+
+
+def leading_affiliation(choices, academic):
+    academic_hits = {unit_id for hits in choices for unit_id in hits if unit_id in academic}
+    scores = Counter()
+    for index, hits in enumerate(choices):
+        candidates = hits & academic_hits if academic_hits else hits
+        if len(candidates) == 1:
+            scores[next(iter(candidates))] += 3 + (index == 0)
+        else:
+            scores.update(candidates)
+    ranking = scores.most_common(2)
+    if ranking and (len(ranking) == 1 or ranking[0][1] - ranking[1][1] >= 2):
+        return ranking[0][0]
+    return None
+
+
 def patent_affiliation(db, text, people, *, fallback=""):
     faculty = records["faculty"]
     names = tuple(dict.fromkeys(person_name(name).casefold() for name in person_names(people, fallback)))
-    academic = {"学院", "系", "学部", "书院", "研究机构"}
     with db.engine.connect() as conn:
         units = {unit_id: (name, kind) for unit_id, name, kind in conn.execute(
             select(org.c.id, org.c.name, org.c.type).where(org.c.archived.is_(False), org.c.type != "学校"))}
@@ -137,18 +154,8 @@ def patent_affiliation(db, text, people, *, fallback=""):
         for name, unit_id in conn.execute(select(column, faculty.c.org_unit_id).where(
                 column.in_(names), faculty.c.org_unit_id.in_(units))):
             matches[name].add(unit_id)
-    academic_hits = {unit_id for hits in matches.values() for unit_id in hits if units[unit_id][1] in academic}
-    scores = Counter()
-    for index, name in enumerate(names):
-        candidates = matches[name] & academic_hits if academic_hits else matches[name]
-        if len(candidates) == 1:
-            scores[next(iter(candidates))] += 3 + (index == 0)
-        else:
-            scores.update(candidates)
-    ranking = scores.most_common(2)
-    if ranking and (len(ranking) == 1 or ranking[0][1] - ranking[1][1] >= 2):
-        return ranking[0][0]
-    return None
+    return leading_affiliation([matches[name] for name in names],
+                               {unit_id for unit_id, (_, kind) in units.items() if kind in TEACHING_UNITS})
 
 
 class TransferCollector(NoticeCollector):

@@ -369,7 +369,7 @@
         <section class="panel export-filter">
           <div class="panel-head"><div><h2>导出范围与筛选</h2><p>统一作用于下方 Excel、ZIP 交付包与 JSONL 导出</p></div></div>
           <div class="export-filter-row">
-            <label class="inline-field">Excel 与 ZIP 范围<select v-model="exportScope"><option value="all">全库（4 张表）</option><option value="school">仅学校侧（科研成果库）</option></select></label>
+            <label class="inline-field">ZIP 范围<select v-model="exportScope"><option value="all">全库（4 张表）</option><option value="school">仅学校侧（科研成果库）</option></select></label>
             <label class="inline-field">审核状态<select v-model="exportReview"><option value="">导出全部</option><option v-for="item in reviews" :key="item" :value="item">{{ statusName(item) }}</option></select></label>
             <label class="checkbox"><input v-model="strictExport" type="checkbox">严格模式（超长单元格时停止导出）</label>
           </div>
@@ -379,7 +379,13 @@
           <section class="panel export-card">
             <div class="panel-head"><div><h2>Excel 工作簿</h2><p>按标准字段顺序生成，可直接编辑回导。</p></div><span class="file-type">.xlsx</span></div>
             <div class="export-body">
-              <ul><li v-for="group in libraries.filter(item => exportScope === 'all' || item.id === 'research')" :key="group.id">{{ group.label }}</li></ul>
+              <label class="form-field">导出目标
+                <select v-model="excelKind">
+                  <option value="all">全库（4 张表）</option>
+                  <optgroup label="知识库"><option v-for="group in libraries" :key="group.id" :value="group.id">{{ group.label }}</option></optgroup>
+                  <optgroup label="科研成果分类"><option v-for="item in researchKinds" :key="item" :value="item">{{ schema[item]?.label }}</option></optgroup>
+                </select>
+              </label>
               <button class="button primary" @click="download('xlsx')">下载 Excel</button>
             </div>
           </section>
@@ -452,20 +458,20 @@
               </div>
             </div>
           </section>
-          <section class="subform" v-if="editingId && ['faculty', 'papers'].includes(editKind)">
-            <div class="subform-head"><h3>{{ editKind === 'faculty' ? '关联论文' : '关联教师' }} <small v-if="related.total">（{{ related.total }}）</small></h3></div>
-            <p class="form-hint" v-if="relatedLoading">正在读取关联…</p>
-            <p class="form-hint" v-else-if="relatedError" role="alert">{{ relatedError }}</p>
-            <p class="form-hint" v-else-if="!related.total">暂无关联</p>
+          <section class="subform" v-for="(relation, target) in related" :key="target">
+            <div class="subform-head"><h3>{{ { papers: '关联论文', patents: '关联专利', faculty: editKind === 'patents' ? '关联发明人教师' : '关联教师' }[target] }} <small v-if="relation.total">（{{ relation.total }}）</small></h3></div>
+            <p class="form-hint" v-if="relation.loading">正在读取关联…</p>
+            <p class="form-hint" v-else-if="relation.error" role="alert">{{ relation.error }}</p>
+            <p class="form-hint" v-else-if="!relation.total">暂无关联</p>
             <ul class="original-list" v-else>
-              <li v-for="item in related.items" :key="item.id">
-                <button type="button" class="text-button" :disabled="uploading || saving" @click="openRelated(item)">{{ item.title }}</button>
+              <li v-for="item in relation.items" :key="item.id">
+                <button type="button" class="text-button" :disabled="uploading || saving" @click="openRelated(target, item)">{{ item.title }}</button>
                 <small>{{ [item.detail, item.author_name, relationEvidence(item.evidence)].filter(Boolean).join(' · ') }}</small>
               </li>
             </ul>
-            <div class="subform-head" v-if="related.total > 10">
-              <button type="button" class="button" :disabled="relatedLoading || relatedOffset === 0" @click="loadRelated(relatedOffset - 10)">上一页</button>
-              <button type="button" class="button" :disabled="relatedLoading || relatedOffset + 10 >= related.total" @click="loadRelated(relatedOffset + 10)">下一页</button>
+            <div class="subform-head" v-if="relation.total > 10">
+              <button type="button" class="button" :disabled="relation.loading || relation.offset === 0" @click="loadRelated(target, relation.offset - 10)">上一页</button>
+              <button type="button" class="button" :disabled="relation.loading || relation.offset + 10 >= relation.total" @click="loadRelated(target, relation.offset + 10)">下一页</button>
             </div>
           </section>
           <section class="subform" v-if="editingId">

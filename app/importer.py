@@ -15,7 +15,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
 
 from .db import digest, org, paper_keys, patent_keys, records
-from .export import GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, save_excel
+from .export import GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import DATES, RESEARCH, SPECS, clean_values
 from .store import doi_key, find_patent, unit_links, write_record
@@ -77,8 +77,6 @@ def data_value(cell, field):
     if cell.data_type == "e":
         raise ValueError("单元格包含 Excel 错误值")
     if isinstance(value, str):
-        if value.endswith(TRUNCATION_NOTE):
-            raise ValueError("此内容曾在导出时被截断，请补入完整文本或留空")
         return value.strip() or None
     if isinstance(value, date) and field in DATES:
         return value.date().isoformat() if isinstance(value, datetime) else value.isoformat()
@@ -268,6 +266,10 @@ def merge_rows(rows, previous, errors):
         for field, value in row.values.items():
             if value is None or field == "章节数":
                 continue
+            if isinstance(value, str) and value.endswith(TRUNCATION_NOTE):
+                if export_cell(previous.get(field), False, set(), None) != value:
+                    errors.append(row.issue("截断文本与库中原文不对应，请补入完整文本或清空该单元格", field))
+                continue
             if field in values and values[field] != value:
                 if value == previous.get(field):
                     continue
@@ -276,7 +278,17 @@ def merge_rows(rows, previous, errors):
                     continue
             values[field], changed_by[field] = value, row.row
         for section, detail in row.details.items():
-            details[section].append(detail)
+            restored = detail.copy()
+            for field, value in detail.items():
+                if not isinstance(value, str) or not value.endswith(TRUNCATION_NOTE):
+                    continue
+                originals = {entry[field] for entry in previous.get(section, []) if isinstance(entry.get(field), str)
+                             and export_cell(entry[field], False, set(), None) == value}
+                if len(originals) == 1:
+                    restored[field] = originals.pop()
+                else:
+                    errors.append(row.issue("无法唯一核对截断的明细原文，请补入完整文本", field))
+            details[section].append(restored)
     values.update(details)
     if rows[0].kind == "services":
         values["章节数"] = len(values.get("章节", previous.get("章节", [])))
@@ -315,6 +327,11 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
         values = merge_rows(group, previous, errors)
         if len(errors) != count:
             continue
+        actions = summary[kind]
+        if old and not supplied and (not overwrite_review or review_status == old["review_status"]) and all(
+                previous.get(field) == value for field, value in values.items()):
+            actions["will_skip"] += 1
+            continue
         strong, _ = identity(kind, values)
         if kind == "patents" and strong:
             key = strong
@@ -325,7 +342,6 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
         body = SimpleNamespace(values=values, expected_updated_at=None, model_fields_set=supplied,
                                review_status=review_status if not old or overwrite_review else None,
                                org_unit_id=unit_id, org_unit_ids=paper_units)
-        actions = summary[kind]
         try:
             with conn.begin_nested():
                 new = write_record(conn, kind, record_id, body, import_key=key)

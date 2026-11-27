@@ -22,6 +22,9 @@ GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",)
 WORKBOOK_NAME = "华东师大科技园知识库.xlsx"
 SCHOOL_WORKBOOK_NAME = "华东师大学校侧知识库.xlsx"
 SCHOOL_KINDS = GROUPS[RESEARCH]
+EXCEL_NAMES = {"all": WORKBOOK_NAME, "research": SCHOOL_WORKBOOK_NAME,
+               "patents": "华东师大授权专利.xlsx"} | {
+                   kind: f"华东师大{SPECS[kind].label}.xlsx" for kind in SPECS if kind != "patents"}
 TRUNCATION_NOTE = "\n…[超长内容已截断，完整记录可在 JSONL 中取得]"
 
 
@@ -79,15 +82,16 @@ def export_cell(value, strict, affected, key):
     return encoded[:65400].decode("utf-16-le", errors="ignore") + TRUNCATION_NOTE
 
 
-def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False):
+def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, compact=False):
     workbook = Workbook()
+    workbook.remove(workbook.active)
     affected = set()
     for sheet_name, kinds in GROUPS.items():
-        if sheet_name == SERVICE:
-            sheet = workbook.active
-            sheet.title = sheet_name
-        else:
-            sheet = workbook.create_sheet(sheet_name)
+        if compact and kinds_filter is not None:
+            kinds = tuple(kind for kind in kinds if kind in kinds_filter)
+            if not kinds:
+                continue
+        sheet = workbook.create_sheet(sheet_name)
         sheet.freeze_panes = "B3" if sheet_name == RESEARCH else "B2"
         widths = {}
         row_index = 1
@@ -144,11 +148,16 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
     workbook.save(target)
     return len(affected)
 
-def excel_file(db, review, *, strict=False, with_count=False, school=False):
+def excel_file(db, review, *, strict=False, with_count=False, school=False, kind=None):
     target = BytesIO()
+    kinds = SCHOOL_KINDS if kind == "research" or school and kind is None else None
+    if kind not in (None, "all", "research"):
+        if kind not in SPECS:
+            raise ValueError("无法识别 Excel 导出类别")
+        kinds = (kind,)
     with db.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
-        count = save_excel(conn, review, target, strict, kinds_filter=SCHOOL_KINDS if school else None)
+        count = save_excel(conn, review, target, strict, kinds_filter=kinds, compact=kind is not None)
     content = target.getvalue()
     return (content, count) if with_count else content
 

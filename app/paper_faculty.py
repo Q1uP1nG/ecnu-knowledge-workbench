@@ -6,12 +6,14 @@ from dataclasses import dataclass
 from functools import cache
 
 from pypinyin import lazy_pinyin
-from sqlalchemy import bindparam, delete, func, select
+from sqlalchemy import bindparam, delete, func, select, update
+from sqlalchemy.dialects.sqlite import insert
 
 from .collectors.faculty import is_campus_url, norm, profile_key
 from .collectors.lens_scholar import SOURCE_ID as LENS, ids, work_doi
 from .collectors.openalex import paper_unit_names
-from .db import org, paper_faculty, paper_keys, records, snapshots
+from .collectors.transfer import TEACHING_UNITS
+from .db import now, org, paper_faculty, paper_keys, paper_org, patent_faculty, records, snapshots
 from .errors import NotFound
 from .store import doi_key
 
@@ -232,43 +234,90 @@ def build_links(conn, db):
     return links
 
 
-def link_faculty_papers(db, *, dry_run=False):
-    with (db.engine.connect() if dry_run else db.write()) as conn:
-        desired = build_links(conn, db)
-        exists = conn.exec_driver_sql("PRAGMA table_info(paper_faculty_links)").first() is not None
-        existing = {(row["paper_id"], row["faculty_id"]): dict(row)
-                    for row in conn.execute(select(paper_faculty)).mappings()} if exists else {}
-        added = desired.keys() - existing.keys()
-        removed = existing.keys() - desired.keys()
-        changed = {key for key in existing.keys() & desired.keys() if existing[key] != desired[key]}
-        if not dry_run:
-            if removed or changed:
-                statement = delete(paper_faculty).where(paper_faculty.c.paper_id == bindparam("old_paper_id"),
-                                                       paper_faculty.c.faculty_id == bindparam("old_faculty_id"))
-                conn.execute(statement, [{"old_paper_id": paper, "old_faculty_id": faculty}
-                                         for paper, faculty in sorted(removed | changed)])
-            if added or changed:
-                conn.execute(paper_faculty.insert(), [desired[key] for key in sorted(added | changed)])
-    return {"dry_run": dry_run, "links": len(desired), "papers": len({paper for paper, _ in desired}),
+def sync_faculty_links(conn, table, key, desired, dry_run):
+    exists = conn.exec_driver_sql(f"PRAGMA table_info({table.name})").first() is not None
+    existing = {(row[key], row["faculty_id"]): dict(row)
+                for row in conn.execute(select(table)).mappings()} if exists else {}
+    added = desired.keys() - existing.keys()
+    removed = existing.keys() - desired.keys()
+    changed = {pair for pair in existing.keys() & desired.keys() if existing[pair] != desired[pair]}
+    if not dry_run:
+        if removed or changed:
+            statement = delete(table).where(table.c[key] == bindparam("old_record_id"),
+                                            table.c.faculty_id == bindparam("old_faculty_id"))
+            conn.execute(statement, [{"old_record_id": record, "old_faculty_id": faculty}
+                                     for record, faculty in sorted(removed | changed)])
+        if added or changed:
+            conn.execute(table.insert(), [desired[pair] for pair in sorted(added | changed)])
+    return {"dry_run": dry_run, "links": len(desired),
             "faculty": len({faculty for _, faculty in desired}), "added": len(added), "removed": len(removed),
             "updated": len(changed), "by_evidence": dict(Counter(row["evidence"] for row in desired.values()))}
 
 
-def related_records(db, kind, record_id, limit, offset):
-    target_kind = "faculty" if kind == "papers" else "papers"
+def active_affiliations(conn):
+    all_units = dict(conn.execute(select(org.c.id, org.c.type).where(
+        org.c.archived.is_(False), org.c.type != "学校")).all())
+    faculty = records["faculty"]
+    teacher_units = dict(conn.execute(select(faculty.c.id, faculty.c.org_unit_id).where(
+        faculty.c.org_unit_id.in_(all_units))).all())
+    academic = {unit_id for unit_id, kind in all_units.items() if kind in TEACHING_UNITS}
+    return set(all_units), teacher_units, academic
+
+
+def infer_paper_affiliations(conn, links, dry_run):
+    table = records["papers"]
+    valid, teacher_units, academic = active_affiliations(conn)
+    direct = set(conn.scalars(select(paper_org.c.paper_id).where(paper_org.c.unit_id.in_(valid))))
+    missing = set()
+    total = 0
+    for paper_id, unit_id, locks in conn.execute(select(table.c.id, table.c.org_unit_id, table.c.locked_fields)):
+        total += 1
+        if unit_id in valid:
+            direct.add(paper_id)
+        if paper_id not in direct and "@org_unit_id" not in locks:
+            missing.add(paper_id)
+    matches = defaultdict(set)
+    for paper_id, faculty_id in links:
+        if paper_id in missing and (unit_id := teacher_units.get(faculty_id)):
+            matches[paper_id].add(unit_id)
+    additions = [{"paper_id": paper_id, "unit_id": unit_id}
+                 for paper_id, units in sorted(matches.items()) for unit_id in sorted(units & academic or units)]
+    if additions and not dry_run:
+        stamp = now()
+        conn.execute(insert(paper_org).on_conflict_do_nothing(), additions)
+        for paper_id in matches:
+            conn.execute(update(table).where(table.c.id == paper_id).values(updated_at=stamp))
+    return {"total": total, "before": len(direct), "filled": len(matches), "after": len(direct) + len(matches)}
+
+
+def link_faculty_papers(db, *, dry_run=False):
+    with (db.engine.connect() if dry_run else db.write()) as conn:
+        desired = build_links(conn, db)
+        report = sync_faculty_links(conn, paper_faculty, "paper_id", desired, dry_run)
+        report["affiliations"] = infer_paper_affiliations(conn, desired, dry_run)
+    return report | {"papers": len({paper for paper, _ in desired})}
+
+
+def related_records(db, kind, record_id, limit, offset, target=None):
+    target_kind = (target or "papers") if kind == "faculty" else "faculty"
+    work_kind = target_kind if kind == "faculty" else kind
+    patent = work_kind == "patents"
+    links = patent_faculty if patent else paper_faculty
+    work_key = "patent_id" if patent else "paper_id"
     table, target = records[kind], records[target_kind]
-    source_key, target_key = ("paper_id", "faculty_id") if kind == "papers" else ("faculty_id", "paper_id")
-    match = paper_faculty.c[source_key] == record_id
+    source_key, target_key = ("faculty_id", work_key) if kind == "faculty" else (work_key, "faculty_id")
+    match = links.c[source_key] == record_id
     with db.engine.connect() as conn:
         if conn.scalar(select(table.c.id).where(table.c.id == record_id)) is None:
             raise NotFound("记录不存在")
-        total = conn.scalar(select(func.count()).select_from(paper_faculty).where(match))
-        title = "姓名" if target_kind == "faculty" else "论文标题"
-        detail = "所属学院/系" if target_kind == "faculty" else "发表年份"
+        total = conn.scalar(select(func.count()).select_from(links).where(match))
+        title, detail = {"faculty": ("姓名", "所属学院/系"), "papers": ("论文标题", "发表年份"),
+                         "patents": ("专利名称", "授权年份")}[target_kind]
+        credited = links.c.inventor_name if patent else links.c.author_name
         cols = [target.c.id, target.c.record_code, target.c["values"][title].as_string().label("title"),
                 target.c["values"][detail].as_string().label("detail"),
-                paper_faculty.c.author_name, paper_faculty.c.evidence, paper_faculty.c.source_id]
+                credited.label("author_name"), links.c.evidence, links.c.source_id]
         order = (cols[2], target.c.id) if target_kind == "faculty" else (cols[3].desc(), target.c.id.desc())
-        items = conn.execute(select(*cols).select_from(paper_faculty.join(target, paper_faculty.c[target_key] == target.c.id))
+        items = conn.execute(select(*cols).select_from(links.join(target, links.c[target_key] == target.c.id))
                              .where(match).order_by(*order).limit(limit).offset(offset)).mappings()
         return {"kind": target_kind, "total": total, "items": [dict(row) for row in items]}

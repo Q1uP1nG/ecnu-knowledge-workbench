@@ -1,0 +1,237 @@
+import re
+from collections import Counter, defaultdict
+from itertools import combinations
+
+from sqlalchemy import select, update
+
+from .collectors.faculty import person_name
+from .collectors.transfer import leading_affiliation, person_names
+from .db import now, paper_faculty, patent_faculty, records
+from .paper_faculty import active_affiliations, sync_faculty_links
+from .store import norm
+
+
+IPC = re.compile(r"(?<![A-Z0-9])([A-H][0-9]{2}[A-Z])\s*([0-9]*)\s*(?:/\s*([0-9]+))?", re.I)
+# These topics bridge terminology across Chinese patent metadata and local papers in other languages.
+TOPICS = {
+    "gene_editing": r"基因编辑|碱基编辑|基因治疗|脱氨酶|gene editing|base edit|genome edit|deaminase|crispr",
+    "drug_delivery": r"药物递[送释]|抗体偶联|前药|药物偶联|プロドラッグ|drug delivery|prodrug|drug conjugate",
+    "wetland_ecology": r"红树林|碳通量|滨海湿地|湿地生态|生态系统碳|mangrove|carbon flux|coastal wetland",
+    "terrestrial_invertebrates": r"鳞翅目|昆虫|寄生蜂|陆生无脊椎|lepidopter|insect|parasitoid|aerial invertebrate|soil macrofauna",
+    "data_management": r"数据库|分布式数据|数据并行|算子下推|连接查询|query optimiz|distributed data|database system",
+    "ferroelectric_devices": r"铁电|场效应晶体管|铁电存储|ferroelectric|field.effect transistor|fefet",
+    "optical_guides": r"太赫兹|空芯光[纤纜]|波导|光谱测试|hollow (?:core |waveguide|fiber)|terahertz|waveguide",
+    "photovoltaics": r"太阳能电池|光伏|钙钛矿电池|photovoltaic|solar cell",
+    "power_storage": r"锂离子电池|钠离子电池|固态电解质|锂硫电池|lithium.ion batter|sodium.ion batter|solid electrolyte",
+    "precision_magnetometry": r"磁场稳定|磁场噪声|冷原子|精密光谱|精密测量|magnetic field stabili|magnetometr",
+    "optical_frequency_combs": r"光学频率梳|光频梳|精密光谱|optical frequency comb|precision spectroscopy",
+    "giant_magnetoimpedance": r"巨磁阻抗|巨磁阻抗效应|\bgmi\b|giant magnetoimpedance",
+    "hydrothermal_processing": r"水热处置|水热处理|超.*?临界水|亚临界水|hydrothermal|subcritical water|supercritical water",
+}
+TOPIC_PATTERNS = {name: re.compile(pattern, re.I) for name, pattern in TOPICS.items()}
+LATIN = re.compile(r"\b[a-z][a-z0-9-]{5,}\b", re.I)
+HAN = re.compile(r"[\u3400-\u9fff]{4,}")
+STOP_TERMS = set("method system technology approach process devices research application development processing "
+                 "proposes provides enables includes effective required existing obtained related structure method "
+                 "according performance detecting materials scientific achieved thereof provided".split())
+
+
+def topics(text):
+    return {name for name, pattern in TOPIC_PATTERNS.items() if pattern.search(text)}
+
+
+def terms(text):
+    latin = {word.lower() for word in LATIN.findall(text)} - STOP_TERMS
+    return latin | {part[i:i + 4] for part in HAN.findall(text) for i in range(len(part) - 3)}
+
+
+def classification(value):
+    matches = IPC.findall((value or "").upper())
+    classes = {prefix for prefix, _, _ in matches}
+    groups = {prefix + major + "/" + minor for prefix, major, minor in matches if major and minor}
+    return classes, groups
+
+
+def paper_evidence(conn):
+    papers = records["papers"]
+    paper_text = {row.id: " ".join(filter(None, (row[1].get("论文标题"), row[1].get("技术领域关键词"))))
+                  for row in conn.execute(select(papers.c.id, papers.c["values"]))}
+    writings = defaultdict(list)
+    authors = defaultdict(dict)
+    for paper_id, teacher, evidence in conn.execute(
+            select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id, paper_faculty.c.evidence)):
+        writings[teacher].append(paper_text[paper_id])
+        authors[paper_id][teacher] = evidence
+    coworkers = Counter()
+    for pairs in authors.values():
+        for pair in combinations(sorted(pairs), 2):
+            coworkers[pair] += 2 if any(pairs[i] != "name_unit" for i in pair) else 1
+    return writings, {pair for pair, count in coworkers.items() if count >= 2}
+
+
+def candidate_rows(inventors, names):
+    return [(name, names.get(norm(person_name(name)), set())) for name in person_names(inventors)]
+
+
+def scoped_candidates(candidates, unit, teacher_units):
+    result = {}
+    for name, teachers in candidates:
+        colocated = {teacher for teacher in teachers if teacher_units[teacher] == unit}
+        if len(colocated) == 1:
+            result[name] = next(iter(colocated))
+    return result
+
+
+def comparable_candidates(teachers, academic_teachers):
+    return teachers & academic_teachers or teachers
+
+
+def topic_evidence(profiles, frequencies, title, facts, teachers):
+    limit = max(6, len(profiles) // 32)
+    title_terms, work_terms = terms(title), terms(facts)
+    main_topics = topics(title) or topics(facts)
+    verified = set()
+    for teacher in teachers:
+        profile_topics, profile_terms = profiles[teacher]
+        shared = {term for term in profile_terms & work_terms if frequencies[term] <= limit}
+        title_hits = title_terms & shared
+        if main_topics & profile_topics or len(title_hits) >= 2 or title_hits and len(shared) >= 5:
+            verified.add(teacher)
+    return verified
+
+
+def scoped_portfolios(works, profiles, frequencies, coworkers):
+    classes, groups, titles = defaultdict(Counter), defaultdict(set), defaultdict(list)
+    for _, _, scoped, signature in works:
+        if not scoped:
+            continue
+        title, facts, codes, subgroups = signature
+        teachers = set(scoped.values())
+        verified = topic_evidence(profiles, frequencies, title, facts, teachers)
+        # Legacy affiliations could themselves have come from a bare name match.
+        # Require a second, independent signal before using their patents as IPC evidence.
+        for first, second in combinations(sorted(teachers), 2):
+            if (first, second) in coworkers:
+                verified.update((first, second))
+        for teacher in verified:
+            classes[teacher].update(codes)
+            groups[teacher].update(subgroups)
+            titles[teacher].append(title)
+    return classes, groups, titles
+
+
+def co_inventor_evidence(works, academic_teachers):
+    # Every pair must have an independently assigned patent. Across units require scoped evidence
+    # for both teachers from different patents, so an ambiguous record cannot confirm itself.
+    witnessed = defaultdict(lambda: defaultdict(set))
+    for row, candidates, scoped, _ in works:
+        for teacher in set(scoped.values()):
+            for name, matches in candidates:
+                candidates_for_name = comparable_candidates(matches, academic_teachers)
+                if len(candidates_for_name) == 1 and (other := next(iter(candidates_for_name))) != teacher:
+                    witnessed[tuple(sorted((teacher, other)))][teacher].add(row["id"])
+        for first, second in combinations(sorted(set(scoped.values())), 2):
+            witnessed[first, second][first].add(row["id"])
+            witnessed[first, second][second].add(row["id"])
+    return witnessed
+
+
+def inventor_links(candidates, scoped, academic_teachers, domains, coworkers, co_patents, patent_id, known_unit):
+    matched = {name: (teacher, "patent_unit") for name, teacher in scoped.items()}
+    pending = []
+    for name, matches in candidates:
+        if name in scoped:
+            continue
+        pool = comparable_candidates(matches, academic_teachers)
+        verified = pool & domains.keys()
+        if len(verified) == 1:
+            teacher = next(iter(verified))
+            matched[name] = (teacher, domains[teacher])
+        else:
+            pending.append((name, pool))
+
+    anchors = set(scoped.values()) if known_unit else {teacher for teacher, _ in matched.values()}
+    for name, pool in pending:
+        proof = {}
+        for teacher in pool:
+            for teammate in anchors - {teacher}:
+                pair = tuple(sorted((teacher, teammate)))
+                if pair in coworkers:
+                    proof[teacher] = "coauthor"
+                    break
+                history = co_patents.get(pair, {})
+                if all(history.get(member, set()) - {patent_id} for member in pair):
+                    proof[teacher] = "co_inventors"
+        if len(proof) == 1:
+            teacher, evidence = next(iter(proof.items()))
+            matched[name] = (teacher, evidence)
+    return matched
+
+
+def link_faculty_patents(db, *, dry_run=False):
+    patents = records["patents"]
+    with (db.engine.connect() if dry_run else db.write()) as conn:
+        valid, teacher_units, academic = active_affiliations(conn)
+        academic_teachers = {teacher for teacher, unit in teacher_units.items() if unit in academic}
+        faculty = records["faculty"]
+        writings, coworkers = paper_evidence(conn)
+        names, own_text = defaultdict(set), {}
+        for teacher, profile in conn.execute(select(faculty.c.id, faculty.c["values"])):
+            if teacher in teacher_units and (key := norm(person_name(profile.get("姓名")))):
+                names[key].add(teacher)
+                own_text[teacher] = " ".join(filter(None, (
+                    profile.get("研究方向关键词"), profile.get("研究方向详述"), *writings[teacher])))
+
+        works = []
+        for row in conn.execute(select(patents)).mappings():
+            values = row["values"]
+            title = values["专利名称"]
+            facts = " ".join(filter(None, (title, values.get("技术摘要"), values.get("技术领域关键词"))))
+            classes, groups = classification(values.get("技术领域关键词"))
+            candidates = candidate_rows(values.get("发明人"), names)
+            scoped = scoped_candidates(candidates, row["org_unit_id"], teacher_units)
+            works.append((row, candidates, scoped, (title, facts, classes, groups)))
+        profiles = {}
+        frequencies = Counter()
+        for teacher in teacher_units:
+            text = own_text.get(teacher, "")
+            profiles[teacher] = topics(text), terms(text)
+            frequencies.update(profiles[teacher][1])
+        ipc_classes, ipc_groups, portfolios = scoped_portfolios(works, profiles, frequencies, coworkers)
+        for teacher, titles in portfolios.items():
+            patent_text = " ".join(titles)
+            previous_topics, previous_terms = profiles[teacher]
+            patent_terms = terms(patent_text) - previous_terms
+            profiles[teacher] = previous_topics | topics(patent_text), previous_terms | patent_terms
+            frequencies.update(patent_terms)
+        co_patents = co_inventor_evidence(works, academic_teachers)
+
+        desired, updates = {}, {}
+        before = 0
+        for row, candidates, scoped, signature in works:
+            patent_id, unit_id = row["id"], row["org_unit_id"]
+            before += unit_id in valid
+            title, facts, classes, groups = signature
+            teachers = set().union(*(matches for _, matches in candidates)) - set(scoped.values())
+            verified = topic_evidence(profiles, frequencies, title, facts, teachers)
+            domains = dict.fromkeys(verified, "topic_match")
+            for teacher in teachers - verified:
+                if groups & ipc_groups[teacher] or any(ipc_classes[teacher][code] >= 2 for code in classes):
+                    domains[teacher] = "ipc_match"
+            matched = inventor_links(candidates, scoped, academic_teachers, domains,
+                                     coworkers, co_patents, patent_id, unit_id in valid)
+            for name, (teacher, evidence) in matched.items():
+                desired.setdefault((patent_id, teacher), dict(patent_id=patent_id, faculty_id=teacher,
+                    inventor_name=name, source_id=row["source_id"] or "", evidence=evidence))
+            if unit_id not in valid and "@org_unit_id" not in row["locked_fields"]:
+                votes = [{teacher_units[matched[name][0]]} if name in matched else set() for name, _ in candidates]
+                if inferred := leading_affiliation(votes, academic):
+                    updates[patent_id] = inferred
+        report = sync_faculty_links(conn, patent_faculty, "patent_id", desired, dry_run)
+        if not dry_run:
+            stamp = now()
+            for patent_id, unit_id in updates.items():
+                conn.execute(update(patents).where(patents.c.id == patent_id).values(org_unit_id=unit_id, updated_at=stamp))
+    return report | {"patents": len({patent for patent, _ in desired}),
+                     "affiliations": {"total": len(works), "before": before, "filled": len(updates),
+                                      "after": before + len(updates)}}

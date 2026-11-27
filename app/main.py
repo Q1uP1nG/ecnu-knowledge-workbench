@@ -19,7 +19,7 @@ from .collectors.faculty import is_campus_url
 from .db import ROOT, Database, attachments, logs, org, records, runs, snapshots, sources
 from .demo import seed
 from .errors import NotFound
-from .export import GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
+from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
 from .importer import TEMPLATE_NAME, import_xlsx, template_xlsx
 from .paper_faculty import related_records
 from .runner import RunManager, Scheduler, cron_trigger, options_for
@@ -328,10 +328,12 @@ def create_app(db_path=None):
 
     @app.get("/api/records/{kind}/{record_id}/related")
     def record_relations(kind: str, record_id: int, limit: int = Query(10, ge=1, le=100),
-                         offset: int = Query(0, ge=0)):
-        if kind not in {"faculty", "papers"}:
+                         offset: int = Query(0, ge=0), target: str | None = None):
+        if kind not in {"faculty", "papers", "patents"}:
             raise NotFound("此类记录没有作者关联")
-        return related_records(app.state.db, kind, record_id, limit, offset)
+        if target is not None and (kind != "faculty" or target not in {"papers", "patents"}):
+            raise ValueError("教师关联目标须为论文或专利")
+        return related_records(app.state.db, kind, record_id, limit, offset, target)
 
     @app.post("/api/records/{kind}/batch-review")
     def bulk_review(kind: str, form: BulkReviewForm):
@@ -407,11 +409,15 @@ def create_app(db_path=None):
             file.file.close()
 
     @app.get("/api/export/xlsx")
-    def export_xlsx(review: str | None = None, strict: bool = False, scope: str = "all"):
+    def export_xlsx(review: str | None = None, strict: bool = False, scope: str = "all", kind: str | None = None):
         school = school_scope(scope)
-        payload, count = excel_file(app.state.db, filter_review(review), strict=strict, with_count=True, school=school)
+        if kind is not None and kind not in EXCEL_NAMES:
+            raise ValueError("无法识别 Excel 导出类别")
+        payload, count = excel_file(app.state.db, filter_review(review), strict=strict,
+                                    with_count=True, school=school, kind=kind)
+        filename = EXCEL_NAMES[kind] if kind else SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME
         return Response(payload, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        headers=attachment(SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME) | {"X-Truncated-Records": str(count)})
+                        headers=attachment(filename) | {"X-Truncated-Records": str(count)})
 
     @app.get("/api/export/bundle")
     def export_bundle(review: str | None = None, strict: bool = False, scope: str = "all"):

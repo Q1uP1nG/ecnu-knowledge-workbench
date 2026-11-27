@@ -47,6 +47,8 @@ def options_for(source_id, raw, *, scoped=False):
             result[key] = list(dict.fromkeys(value))
         elif key == "replay_cache" and scoped:
             result[key] = bool(value)
+        elif key == "supplement_only" and scoped and source_id == "ecnu_faculty":
+            result[key] = bool(value)
         elif key not in allowed:
             raise ValueError(f"未知采集参数：{key}")
         elif key in {"from_updated_date", "from_date"}:

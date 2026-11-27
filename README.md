@@ -37,6 +37,7 @@ data/workbench.sqlite3   运行时生成的本地数据库
 | `kb_faculty`、`kb_patents`、`kb_papers`、`kb_projects` | 四类科研记录。字段由统一字典维护，业务值保存在各表的 JSON 字段内。 |
 | `paper_keys`、`paper_org_units` | 论文的 OpenAlex ID 与 DOI 别名索引，以及与多个院系的关联。 |
 | `paper_faculty_links` | 论文与教师档案的双向关联，保存署名、来源和匹配依据。 |
+| `patent_faculty_links` | 专利与教师档案的双向关联，保存发明人姓名、来源及消歧依据。 |
 | `record_sequences`、`park_news_items` | 自动编号和已解析园区文章的内容指纹。 |
 | `record_attachments`、`record_tombstones` | 逐记录的原件元数据和删除标记。原件按 SHA-256 去重，存到对应数据库的附件目录。记录删除后清理关联与原件引用，采集会跳过已删除的来源标识。 |
 
@@ -79,6 +80,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe cli.py run --source ecnu_kjc_transfer --max-notices 20 --download-attachments
 .\.venv\Scripts\python.exe cli.py run --source shanghai_policies --max-policies 15 --download-attachments
 .\.venv\Scripts\python.exe cli.py run --source ecnu_faculty --unit-id 2 --max-teachers-per-unit 5
+.\.venv\Scripts\python.exe cli.py run --source ecnu_faculty --supplement-only
 .\.venv\Scripts\python.exe cli.py run --source ecnu_science_park --mode full --unlimited
 .\.venv\Scripts\python.exe cli.py run --source ecnu_openalex_papers --max-papers 2 --dry-run
 .\.venv\Scripts\python.exe cli.py run --source ecnu_science_park --replay-cache --download-attachments
@@ -120,13 +122,15 @@ Windows 工作台、CLI 和探测脚本也可读取当前 Windows 用户以 DPAP
 
 Lens Scholar 补充源使用同一凭据，账户需开通 Scholar API。它按 DOI 为库内论文补空白摘要，并核对华东师大作者署名，收录有 DOI、摘要和刊会信息的漏采期刊及会议论文。默认核对 2024 年至今，学校日常定时任务继续使用 OpenAlex。
 
-`run-all --scope school`（或 `--scope all`）在批次结束后从本地快照刷新论文与教师的作者关联。结果写入 JSON 的 `paper_faculty`，Windows 定时任务会将该结果追加到 `data/logs/scheduled-YYYYMM.log`。其中 `added` 是本次新增的关联数。单个来源失败时仍可刷新已入库数据。主动中止批次时跳过刷新。
+`run-all --scope school`（或 `--scope all`）结束后离线刷新论文和专利的教师关联，并对未锁定的空白院系做反推。JSON 日志的 `paper_faculty` 和 `patent_faculty` 各自记录新增关联数 `added` 和回填院系数 `affiliations.filled`。单个来源失败时仍可刷新已入库数据。主动中止批次时跳过刷新。
 
 单独采集论文或教师时，可用下列命令手动刷新。打开教师或论文的详情即可查阅关联记录及匹配依据。
 
 ```powershell
 .\.venv\Scripts\python.exe cli.py link-faculty-papers --dry-run
 .\.venv\Scripts\python.exe cli.py link-faculty-papers
+.\.venv\Scripts\python.exe cli.py link-faculty-patents --dry-run
+.\.venv\Scripts\python.exe cli.py link-faculty-patents
 ```
 
 ```powershell
@@ -170,6 +174,8 @@ $env:LENS_API_TOKEN = [PSCredential]::new('lens', $token).GetNetworkCredential()
 ## 导出结构
 
 Excel 保留原字段字典的四张工作表名称、字段名和顺序。科研成果库按师资团队、专利、论文、学院项目依次分区，各有自己的字段表头。园区服务按章节展开，每行保留所属文档的信息。企业需求与年度经营明细分别展开。导出可按审核状态筛选。JSONL 保留章节和企业明细数组，可导出整库或单一科研类型。
+
+Excel 工作簿可选择科研成果合表或单类导出。例如 `GET /api/export/xlsx?kind=patents` 只包含科研成果库的专利分区。单类工作簿可直接回导预检。与库中原文对应的未改动截断文本会保留库中完整值。
 
 Excel 会截断超过单元格字符上限的内容，提示受影响记录数。可通过导出中心的严格模式在遇到超长文本时停止 Excel 或 ZIP 导出。ZIP 交付包含同一审核条件下的 Excel、已归档文件、UTF-8 BOM 的 `manifest.csv` 及机器可读 `manifest.json`。出现截断时，包内会附带完整记录 JSONL。
 

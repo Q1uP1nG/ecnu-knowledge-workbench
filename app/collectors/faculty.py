@@ -1,6 +1,7 @@
+import gzip
 import json
 import re
-import unicodedata
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import islice
@@ -10,9 +11,9 @@ from bs4 import BeautifulSoup
 from sqlalchemy import func, select
 
 from ..attachments import Original
-from ..db import now, org, records, snapshots, tombstones
+from ..db import digest, logs, now, org, records, runs, snapshots, tombstones
 from ..errors import Cancelled
-from ..store import Entry, Unit, descendants, sync_units, units
+from ..store import FACULTY_DETAIL_FIELDS, Entry, Unit, descendants, norm, sync_units, units
 from .base import BaseCollector, FetchError, clean, link, preferred, text_of
 
 SCHOOL = "华东师范大学"
@@ -104,10 +105,6 @@ def is_campus_url(url):
         return False
 
 
-def norm(name):
-    return "".join(char for char in unicodedata.normalize("NFKC", name or "").casefold() if char.isalnum())
-
-
 def person_name(value):
     name = clean(value)
     match = re.fullmatch(
@@ -196,6 +193,8 @@ def return_fields(names):
 
 
 class FacultyCollector(BaseCollector):
+    SUPPLEMENT_CACHE = "application/x-ecnu-faculty-supplement+json"
+
     @property
     def selectors(self):
         return self.config["selectors"]
@@ -286,6 +285,14 @@ class FacultyCollector(BaseCollector):
         return result
 
     def collect(self):
+        self.unavailable = defaultdict(lambda: defaultdict(set))
+        if self.options.get("supplement_only"):
+            rows = units(self.ctx.db)
+            replay = self.options.get("replay_cache", False)
+            if not replay:
+                self.cached_campus_failures(rows)
+            self.collect_supplements(rows, replay=replay)
+            return
         if self.options.get("replay_cache"):
             self.replay()
             return
@@ -349,6 +356,206 @@ class FacultyCollector(BaseCollector):
                 retries.pop(key, None)
             last[key] = now()
             self.ctx.checkpoint("faculty_units", last, faculty_unit_retries=retries)
+        supplemental = [row for row in rows if row["id"] in allowed and
+                        (row in batch or not row["faculty_url"] and (not only or row["id"] in only))]
+        self.collect_supplements(supplemental)
+
+    def cached_campus_failures(self, rows):
+        names = {norm(unit["name"]): unit for unit in rows}
+        with self.ctx.db.engine.connect() as conn:
+            failed_urls = set(conn.scalars(select(logs.c.url).join(runs, runs.c.id == logs.c.run_id).where(
+                runs.c.source_id == self.ctx.source_id, logs.c.message.startswith("教师主页解析失败"))))
+        if not failed_urls:
+            return
+        for url, raw in self.cached(""):
+            if url != self.config["faculty_query"]:
+                continue
+            for row in json.loads(raw).get("data") or []:
+                target = link(self.config["faculty_unit"], row.get("cnUrl"), "faculty.ecnu.edu.cn")
+                if target in failed_urls and (unit := names.get(norm(row.get("department")))):
+                    self.failed_campus_profile(unit, row, target)
+
+    def collect_supplements(self, rows, *, replay=False):
+        configured = self.config.get("supplement_sources", {})
+        only = self.options.get("unit_ids") or []
+        allowed = set().union(*(descendants(rows, root, respect_enabled=True) for root in only)) if only else None
+        for unit in rows:
+            if not unit["enabled"] or unit["name"] not in configured or allowed is not None and unit["id"] not in allowed:
+                continue
+            site = configured[unit["name"]]
+            try:
+                if site.get("table_rows"):
+                    pages = (self.supplement_html([site["url"]]) if replay else
+                             [(site["url"], self.fetch_campus_page(site["url"])[0])])
+                    for url, raw in pages:
+                        if url == site["url"]:
+                            self.supplement_table(unit, site, raw)
+                            break
+                elif replay:
+                    self.replay_supplement(unit, site)
+                else:
+                    self.collect_supplement(unit, site)
+            except Cancelled:
+                raise
+            except (FetchError, ValueError) as exc:
+                self.ctx.failure(f'{unit["name"]} 二级官网：{exc}', site["url"])
+
+    def supplement_table(self, unit, site, raw):
+        missing = self.supplement_candidates(unit["id"])
+        rows = BeautifulSoup(raw, "lxml").select(site["table_rows"])
+        if not rows:
+            raise ValueError("未命中已验证的师资名录表格")
+        cap = self.options.get("max_teachers_per_unit") or float("inf")
+        candidates = defaultdict(list)
+        seen = set()
+        for row in rows:
+            cells = [text_of(cell) for cell in row.find_all("td", recursive=False)]
+            if len(cells) != len(site["table_fields"]):
+                continue
+            fields = {field: value for field, value in zip(site["table_fields"], cells) if field}
+            name = self.supplement_name(fields["姓名"])
+            key = norm(name)
+            if key in missing:
+                candidates[key].append((name, fields))
+        for key, options in candidates.items():
+            if len(options) != 1:
+                continue
+            if len(seen) >= cap:
+                self.ctx.partial = True
+                break
+            seen.add(key)
+            name, fields = options[0]
+            title, email = RANK.search(fields["职称"]), EMAIL.search(fields["联系邮箱"])
+            research = fields["研究方向详述"].strip("—-")
+            values = {"姓名": name, "所属学院/系": unit["name"], "职称": title.group() if title else None,
+                      "研究方向详述": research, "研究方向关键词": research_keywords(research),
+                      "联系邮箱": email.group() if email else None}
+            if any(values.get(field) for field in FACULTY_DETAIL_FIELDS):
+                url = site["url"]
+                original = Original("page_html", url, "在职教师名录.html", raw)
+                self.ctx.emit(Entry("faculty", profile_key(url), values, url, org_id=unit["id"],
+                                    attachments=(original,), faculty_supplement=True))
+        self.ctx.log("info", f'{unit["name"]} 二级表格匹配 {len(seen)} 人', site["url"])
+
+    def supplement_candidates(self, unit_id):
+        table = records["faculty"]
+        with self.ctx.db.engine.connect() as conn:
+            matches = defaultdict(list)
+            for values, locks in conn.execute(select(table.c["values"], table.c.locked_fields).where(
+                    table.c.org_unit_id == unit_id)):
+                matches[norm(values.get("姓名"))].append((values, locks))
+        return {key for key, rows in matches.items() if len(rows) == 1
+                and any(not rows[0][0].get(field) and field not in rows[0][1] for field in FACULTY_DETAIL_FIELDS)}
+
+    @staticmethod
+    def supplement_name(title):
+        value = re.sub(r"[（(][^（）()]{0,22}(?:教授|讲师|研究员|博导|硕导)[^（）()]{0,22}[）)]$", "", clean(title))
+        return person_name(re.sub(r"\s*(?:" + RANK.pattern + r")\s*$", "", value)).strip("*＊ ")
+
+    @staticmethod
+    def supplement_profile_allowed(url, listing, site):
+        if not url or not is_campus_url(url):
+            return False
+        host = urlsplit(url).hostname
+        allowed = {urlsplit(listing).hostname, *site.get("profile_hosts", [])}
+        return (host not in {"faculty.ecnu.edu.cn", "sso.ecnu.edu.cn"} and
+                host.removeprefix("www.") in {value.removeprefix("www.") for value in allowed if value})
+
+    def collect_supplement(self, unit, site):
+        missing = self.supplement_candidates(unit["id"])
+        unavailable = self.unavailable[unit["id"]]
+        if not missing and not unavailable:
+            self.ctx.log("info", f'{unit["name"]} 没有可唯一匹配的待补教师', site["url"])
+            return
+        initial_urls = [site["url"], *site.get("urls", [])]
+        seen_pages, evidence = set(), []
+        limit = self.options.get("max_teachers_per_unit") or float("inf")
+        recent_days = self.options.get("skip_recent_days", 0) if self.ctx.mode == "incremental" else 0
+        recent = set()
+        if recent_days:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=recent_days)).isoformat()
+            with self.ctx.db.engine.connect() as conn:
+                recent = set(conn.scalars(select(snapshots.c.request_url).where(
+                    snapshots.c.source_id == self.ctx.source_id, snapshots.c.http_status == 200,
+                    snapshots.c.last_seen_at > cutoff).distinct()))
+        matched = defaultdict(dict)
+        for initial in initial_urls:
+            for listing, candidates in self.department_pages(initial, site, seen_pages):
+                for candidate in candidates:
+                    name = self.supplement_name(candidate["title"])
+                    key = norm(name)
+                    url = link(listing, candidate["cnUrl"])
+                    if ((key not in missing and len(unavailable.get(key, ())) != 1) or
+                            not self.supplement_profile_allowed(url, listing, site)):
+                        continue
+                    matched[key][url] = (name, listing)
+        attempts = 0
+        for key, candidates in matched.items():
+            if len(candidates) != 1:
+                continue
+            (url, (name, listing)), = candidates.items()
+            if url in recent:
+                continue
+            if attempts >= limit:
+                self.ctx.partial = True
+                break
+            attempts += 1
+            try:
+                raw, final = self.fetch_campus_page(url)
+                if not self.supplement_profile_allowed(final, listing, site):
+                    continue
+                possible = unavailable.get(key, set())
+                item = {"title": name, "url": final, "campus": next(iter(possible)) if len(possible) == 1 else ""}
+                if self.emit_supplement(unit, item, raw, site):
+                    evidence.append(item)
+            except Cancelled:
+                raise
+            except (FetchError, ValueError) as exc:
+                self.ctx.failure(f'{unit["name"]} 二级教师详情：{exc}', url)
+        if evidence:
+            self.snapshot(site["url"], digest(["faculty-supplement", unit["name"]]),
+                          json.dumps(evidence, ensure_ascii=False).encode(), self.SUPPLEMENT_CACHE, 200)
+        self.ctx.log("info", f'{unit["name"]} 二级教师详情有效样本 {len(evidence)} 人', site["url"])
+
+    def replay_supplement(self, unit, site):
+        entries = {}
+        for url, raw in self.cached(self.SUPPLEMENT_CACHE):
+            if url == site["url"]:
+                entries.update((item["url"], item) for item in json.loads(raw))
+        for url, raw in self.supplement_html(entries):
+            self.emit_supplement(unit, entries[url], raw, site)
+
+    def supplement_html(self, urls):
+        if not urls:
+            return
+        query = (select(snapshots.c.url, snapshots.c.content_gzip).where(
+            snapshots.c.source_id == self.ctx.source_id, snapshots.c.http_status == 200,
+            snapshots.c.content_type.startswith("text/html"), snapshots.c.url.in_(urls))
+            .order_by(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc()))
+        seen = set()
+        with self.ctx.db.engine.connect() as conn:
+            for url, raw in conn.execute(query):
+                if url not in seen:
+                    seen.add(url)
+                    yield url, gzip.decompress(raw)
+
+    def emit_supplement(self, unit, item, raw, site):
+        soup = BeautifulSoup(raw, "lxml")
+        name = item["title"]
+        heading = preferred(soup, site.get("name", ".arti_title, .teacher-name, .news_title, h1, .tec_name"))
+        body = preferred(soup, self.selectors["profile"]) or soup
+        if norm(name) not in norm(text_of(heading) + " " + text_of(body)[:500]):
+            return False
+        values = self.profile_values(soup, {"title": name}, unit["name"], department=True)
+        values["姓名"] = self.supplement_name(values["姓名"])
+        if norm(values["姓名"]) != norm(name) or not any(values.get(field) for field in FACULTY_DETAIL_FIELDS):
+            return False
+        campus, url = item["campus"], item["url"]
+        original = Original("page_html", url, f"{name}.html", raw)
+        self.ctx.emit(Entry("faculty", profile_key(campus or url), values, campus or url, org_id=unit["id"],
+                            aliases=(profile_key(url),), attachments=(original,), faculty_supplement=True,
+                            allow_new_faculty=bool(campus)))
+        return True
 
     def replay(self):
         table = records["faculty"]
@@ -493,6 +700,8 @@ class FacultyCollector(BaseCollector):
         return batch
 
     def department_pages(self, initial, config, seen_pages):
+        if initial in seen_pages:
+            return
         first_page = None
         if config.get("api"):
             api = config["api"]
@@ -503,11 +712,19 @@ class FacultyCollector(BaseCollector):
                 return
         url = initial
         host = urlsplit(initial).hostname
-        while url and url not in seen_pages and len(seen_pages) < 50:
+        chain = set()
+        while url and url not in chain and len(chain) < 50:
+            if url in seen_pages:
+                return
+            chain.add(url)
             seen_pages.add(url)
             page = first_page if url == initial and first_page is not None else self.html(url)
-            rows = [{"cnUrl": anchor.get("href"), "title": text_of(anchor) or clean(anchor.get("title"))}
-                    for anchor in page.select(config["links"])]
+            rows = []
+            for anchor in page.select(config["links"]):
+                name = anchor.select_one(config["link_name"]) if config.get("link_name") else anchor
+                photo = anchor.select_one("img[alt]")
+                rows.append({"cnUrl": anchor.get("href"), "title": text_of(name) or clean(anchor.get("title"))
+                             or (clean(photo.get("alt")) if photo else "")})
             yield url, rows
             following = page.select_one(config["next_page"]) if config.get("next_page") else None
             url = link(url, following.get("href"), host) if following else ""
@@ -595,6 +812,8 @@ class FacultyCollector(BaseCollector):
                     response_url = getattr(self, "response_url", url)
                 target = unit if department else self.canonical_unit(unit, url)
                 if urlsplit(response_url).hostname == "sso.ecnu.edu.cn":
+                    if not department:
+                        self.failed_campus_profile(unit, row, url)
                     name = person_name(row.get("title"))
                     rank = RANK.search(clean(row.get("career")))
                     self.ctx.log("info", "公开名录可见，教师详情需要登录", url)
@@ -613,9 +832,17 @@ class FacultyCollector(BaseCollector):
             except Cancelled:
                 raise
             except Exception as exc:
+                if not department:
+                    self.failed_campus_profile(unit, row, url)
                 batch.failed += 1
                 self.ctx.failure(f"教师主页解析失败：{exc}", url)
         return batch
+
+    def failed_campus_profile(self, unit, row, url):
+        if hasattr(self, "unavailable") and urlsplit(url).hostname == "faculty.ecnu.edu.cn":
+            name = norm(self.supplement_name(row.get("title")))
+            if name:
+                self.unavailable[unit["id"]][name].add(url)
 
     def emit_profile(self, values, url, unit_id, raw, *, match_alias=True):
         key, primary_url = profile_key(url), url

@@ -105,6 +105,77 @@ sources:
         url: https://saifs.ecnu.edu.cn/szdw/list.htm
         links: '.news_title a[href*="/page.htm"]'
         next_page: '.wp_paging a.next'
+    supplement_sources:
+      教育学部:
+        url: https://ed.ecnu.edu.cn/45881/list.htm
+        urls: [https://ed.ecnu.edu.cn/45882/list.htm]
+        links: '.news_title a[href*="/page.htm"]'
+        next_page: '.wp_paging a.next'
+      思勉人文高等研究院:
+        url: https://si-mian.ecnu.edu.cn/1619/list.htm
+        links: '.Article_Title a[href*="/page.htm"]'
+      马克思主义学院:
+        url: https://mks.ecnu.edu.cn/45912/list.htm
+        urls: [https://mks.ecnu.edu.cn/46423/list.htm]
+        links: '.news_imgs a[href*="/page.htm"]'
+      政治与国际关系学院:
+        url: https://polis.ecnu.edu.cn/tl/2?m2=5
+        urls:
+          - https://polis.ecnu.edu.cn/tl/6?m2=5
+          - https://polis.ecnu.edu.cn/tl/3?m2=5
+          - https://polis.ecnu.edu.cn/tl/8?m2=5
+          - https://polis.ecnu.edu.cn/tl/5?m2=5
+          - https://polis.ecnu.edu.cn/tl/9?m2=5
+        links: '.team-title a[href*="/t/"]'
+      数学科学学院:
+        url: https://math.ecnu.edu.cn/faculty.html
+        table_rows: 'table.faculty_NewTable tr'
+        table_fields: [姓名, 职称, 研究方向详述, null, null, 联系邮箱]
+      化学与分子工程学院:
+        url: https://chem.ecnu.edu.cn/26570/list.htm
+        urls:
+          - https://chem.ecnu.edu.cn/27522/list.htm
+          - https://chem.ecnu.edu.cn/27524/list.htm
+          - https://chem.ecnu.edu.cn/27526/list.htm
+          - https://chem.ecnu.edu.cn/27528/list.htm
+          - https://chem.ecnu.edu.cn/27530/list.htm
+          - https://chem.ecnu.edu.cn/27532/list.htm
+        links: 'a.sub-link[href*="/ybc/"], .news_text a[href*="/page.htm"]'
+        next_page: '.wp_paging a.next'
+      密码学院:
+        url: https://sc.ecnu.edu.cn/50350/list.htm
+        links: '.text a[href*="/page.htm"]'
+      美术学院:
+        url: https://art.ecnu.edu.cn/jsml/list.htm
+        urls: [https://art.ecnu.edu.cn/dsml/list.htm]
+        links: '.li-text a[href*="/page.htm"]'
+      上海国际首席技术官学院:
+        url: https://cto.ecnu.edu.cn/xysz_40997/list.htm
+        urls: [https://cto.ecnu.edu.cn/tpsjjs_40998/list.htm]
+        links: '.news_img a[href*="/page.htm"]'
+        next_page: '.wp_paging a.next'
+      老龄研究院:
+        url: https://aging.ecnu.edu.cn/yjtd/list.htm
+        links: '.img a[href*="/page.htm"]'
+        next_page: '.wp_paging a.next'
+      医学与健康研究院:
+        url: https://hsc.ecnu.edu.cn/zzjs/list.htm
+        urls: [https://hsc.ecnu.edu.cn/zzkyry_37114/list.htm]
+        links: '.news_imgs a[href*="/page.htm"]'
+      上海市野生动物疫源疫病研究院:
+        url: https://siwe.ecnu.edu.cn/szdw/list.htm
+        urls: [https://siwe.ecnu.edu.cn/qzPItd/list.htm]
+        links: '.news_imgs a[href*="/page.htm"]'
+      地理科学学院:
+        url: https://geo.ecnu.edu.cn/zcjb/list.htm
+        urls: [https://geo.ecnu.edu.cn/zzkyry/list.htm, https://geo.ecnu.edu.cn/bsh/list.htm]
+        links: '.news_title a[href*="/page.htm"], a.news_box[href*="/page.htm"]'
+        link_name: '.news_title, .title'
+      数据科学与工程学院:
+        url: https://dase.ecnu.edu.cn/szzk/list.htm
+        urls: [https://dase.ecnu.edu.cn/jsjkxjxb_41775/list.htm]
+        links: '.news_title a[href*="/page.htm"]'
+        next_page: '.pages a.pgNext:-soup-contains("下一页")'
     selectors:
       groups: .m2org_item_box
       group_name: .m2org_t span

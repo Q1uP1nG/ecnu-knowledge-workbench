@@ -1,6 +1,7 @@
 import argparse
 import json
 import sys
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urljoin
@@ -42,6 +43,27 @@ def probe_faculty(collector):
             _, rows = next(collector.department_pages(url, site, set()))
             print("  院系名录", name, url, f"首批 {len(rows)} 人")
         collector.collect_department({"id": 1, "name": name, "faculty_url": site["url"]}, site, 3)
+    probe_faculty_supplements(collector)
+
+
+def probe_faculty_supplements(collector):
+    for name, site in collector.config.get("supplement_sources", {}).items():
+        for initial in (site["url"], *site.get("urls", [])):
+            if selector := site.get("table_rows"):
+                raw, final = collector.fetch_campus_page(initial)
+                print("  二级师资表格", name, final, "命中", len(BeautifulSoup(raw, "lxml").select(selector)))
+                continue
+            pages = collector.department_pages(initial, site, set())
+            for listing, candidates in islice(pages, 2):
+                candidates = [row for row in candidates if row["title"]]
+                print("  二级师资目录", name, listing, "命中", len(candidates))
+                target = next((url for row in candidates if (url := link(listing, row["cnUrl"]))
+                               and collector.supplement_profile_allowed(url, listing, site)), None)
+                if target:
+                    raw, final = collector.fetch_campus_page(target)
+                    accepted = collector.supplement_profile_allowed(final, listing, site)
+                    parsed = bool(BeautifulSoup(raw, "lxml").select_one(".wp_articlecontent, main, article"))
+                    print("   详情", final, "所属站点", accepted, "正文", parsed)
 
 
 def probe_papers(collector):

@@ -9,6 +9,7 @@ from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx
 from app.maintenance import cleanup
 from app.paper_faculty import link_faculty_papers
+from app.patent_faculty import link_faculty_patents
 from app.runner import OPTIONS, STATUS_KEYS, RunManager, options_for
 from app.schema import SPECS
 from app.store import Conflict, list_tombstones, restore_tombstone
@@ -31,6 +32,8 @@ def parser():
     commands.add_parser("seed", help="写入可重复导入的本地示例")
     link_papers = commands.add_parser("link-faculty-papers", help="离线刷新论文与师资的作者关联")
     link_papers.add_argument("--dry-run", action="store_true", help="预检关联数量")
+    link_patents = commands.add_parser("link-faculty-patents", help="离线刷新专利与师资关联并补空白院系")
+    link_patents.add_argument("--dry-run", action="store_true", help="预检关联和院系回填")
     tombstones = commands.add_parser("tombstones", help="管理删除记录的重采拦截标记")
     tombstone_commands = tombstones.add_subparsers(dest="action", required=True)
     tombstone_commands.add_parser("list").add_argument("--kind", choices=tuple(SPECS))
@@ -58,6 +61,7 @@ def parser():
     run.add_argument("--sync-strategy", choices=("publication", "updated"))
     run.add_argument("--sort-order", choices=("asc", "desc"))
     run.add_argument("--replay-cache", action="store_true", default=None, help="使用已有原始快照重解析")
+    run.add_argument("--supplement-only", action="store_true", default=None, help="师资仅补采已验证的院系独立官网")
     run.add_argument("--download-attachments", action=argparse.BooleanOptionalAction, default=None)
     batch = commands.add_parser("run-all", help="依次执行多个采集源的增量任务")
     batch.add_argument("--scope", choices=("school", "all"), default="school")
@@ -92,18 +96,20 @@ def run_all(manager, scope, overrides):
     status = ("cancelled" if "cancelled" in statuses else
               "failed" if totals["failed"] or statuses & {"failed", "conflict"} else
               "partial" if "partial" in statuses else "succeeded")
-    if status == "cancelled":
-        paper_faculty = {"status": "skipped", "reason": "采集已中止"}
-    else:
+    related = {}
+    for label, refresh in (("paper_faculty", link_faculty_papers), ("patent_faculty", link_faculty_patents)):
+        if status == "cancelled":
+            related[label] = {"status": "skipped", "reason": "批次已中止"}
+            continue
         try:
-            paper_faculty = {"status": "succeeded", **link_faculty_papers(manager.db)}
+            related[label] = {"status": "succeeded", **refresh(manager.db)}
         except KeyboardInterrupt:
             status = "cancelled"
-            paper_faculty = {"status": "cancelled"}
+            related[label] = {"status": "cancelled"}
         except Exception as exc:
             status = "failed"
-            paper_faculty = {"status": "failed", "error": str(exc) or type(exc).__name__}
-    return {"scope": scope, "status": status, **totals, "sources": results, "paper_faculty": paper_faculty}
+            related[label] = {"status": "failed", "error": str(exc) or type(exc).__name__}
+    return {"scope": scope, "status": status, **totals, "sources": results, **related}
 
 
 def main():
@@ -111,15 +117,16 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     args = parser().parse_args()
     def execute(db):
-        if args.command == "link-faculty-papers" and args.dry_run:
-            return link_faculty_papers(db, dry_run=True)
+        if args.command in {"link-faculty-papers", "link-faculty-patents"}:
+            if not args.dry_run:
+                db.initialize()
+            refresh = link_faculty_papers if args.command == "link-faculty-papers" else link_faculty_patents
+            return refresh(db, dry_run=args.dry_run)
         if args.command == "faculty-merge":
             return merge_faculty(db, args.group, dry_run=args.dry_run)
         if args.command == "cleanup":
             return cleanup(db, keep_snapshots=args.keep_snapshots, dry_run=args.dry_run, vacuum=args.vacuum)
         db.initialize()
-        if args.command == "link-faculty-papers":
-            return link_faculty_papers(db)
         if args.command == "seed":
             return seed(db)
         if args.command == "tombstones":
