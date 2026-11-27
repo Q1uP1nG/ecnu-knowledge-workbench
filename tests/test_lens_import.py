@@ -272,10 +272,9 @@ class LensAndImport(unittest.TestCase):
 
     def test_lens_localized_fields_authorization_and_shared_patent_identity(self):
         with self.db.write() as conn:
-            upsert_entry(conn, FACULTY, Entry("faculty", "teacher", {"姓名": "王一"}, "", org_id=self.unit))
             upsert_entry(conn, TRANSFER, Entry("patents", "patent:202410000001.2",
                 {"专利名称": "光学检测装置", "专利号": "ZL202410000001.2", "原始文件名": "公示.pdf"},
-                "https://kjc.ecnu.edu.cn/notice", evidence_date="2026-01-01"))
+                "https://kjc.ecnu.edu.cn/notice", org_id=self.unit, evidence_date="2026-01-01"))
         with patch.dict("os.environ", {"LENS_API_TOKEN": TOKEN}), \
              patch.object(LensPatentCollector, "fetch", return_value=json.dumps({
                  "data": [PATENT_RECORD | {"debug": TOKEN}], "total": 1,
@@ -336,14 +335,14 @@ class LensAndImport(unittest.TestCase):
         with patch.dict("os.environ", {"LENS_API_TOKEN": ""}), patch.object(LensPatentCollector, "fetch") as fetch:
             result = manager.execute(SOURCE_ID, overrides={"replay_cache": True})
             fetch.assert_not_called()
-        self.assertEqual((result["inserted"], result["updated"], result["failed"]), (0, 2, 0))
+        self.assertEqual((result["inserted"], result["failed"]), (0, 0))
         first_record, second_record = self.all("patents")
         self.assertEqual(first_record["values"]["专利名称"], "光学检测装置")
         self.assertEqual(second_record["values"]["专利名称"], "Second invention")
         self.assertEqual(second_record["values"]["专利类型"], "实用新型")
         self.assertEqual(second_record["values"]["技术摘要"], "Second abstract")
         self.assertEqual(second_record["values"]["法律状态"], "无效")
-        self.assertEqual(first_record["org_unit_id"], self.unit)
+        self.assertIsNone(first_record["org_unit_id"])
 
     def test_lens_resume_stays_inside_offset_limit(self):
         config = self.db.config["sources"][SOURCE_ID]

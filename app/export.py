@@ -1,5 +1,6 @@
 import csv
 import json
+import re
 from collections import Counter, defaultdict
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
@@ -15,7 +16,7 @@ from sqlalchemy import func, select
 
 from .attachments import clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
-from .schema import AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, POLICY, RESEARCH, SERVICE, SPECS
+from .schema import AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, POLICY, RESEARCH, SERVICE, SPECS
 from .store import record_filters
 
 GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",),
@@ -27,6 +28,9 @@ EXCEL_NAMES = {"all": WORKBOOK_NAME, "research": SCHOOL_WORKBOOK_NAME,
                "patents": "华东师大授权专利.xlsx"} | {
                    kind: f"华东师大{SPECS[kind].label}.xlsx" for kind in SPECS if kind != "patents"}
 TRUNCATION_NOTE = "\n…[超长内容已截断，完整记录可在 JSONL 中取得]"
+MAX_DATA_ROW_HEIGHT = 66
+WIDE_FIELDS = LONG_FIELDS | {"研究方向关键词", "技术领域关键词", "成果简介"}
+WIDE_CHARACTERS = re.compile(r"[\u2e80-\uffef\U00020000-\U0003ffff]")
 
 
 def export_records(conn, kind, review, *, filters=()):
@@ -55,7 +59,24 @@ def horizontal_rows(kind, values):
         yield values
 
 
-def write_row(sheet, target, values, *, header=False, section=False):
+def data_row_height(values, widths):
+    max_lines = 1
+    for i, value in enumerate(values, 1):
+        if not isinstance(value, str):
+            continue
+        width = widths[i] - 2
+        lines = 0
+        for line in value.split("\n"):
+            length = len(line) + len(WIDE_CHARACTERS.findall(line))
+            lines += max(1, (length + width - 1) // width)
+            if lines >= 4:
+                return MAX_DATA_ROW_HEIGHT
+        max_lines = max(max_lines, lines)
+    return 18 + (max_lines - 1) * 16
+
+
+def write_row(sheet, target, values, *, header=False, section=False, widths=None):
+    sheet.row_dimensions[target].height = 26 if section else 24 if header else data_row_height(values, widths)
     for i, value in enumerate(values, 1):
         if isinstance(value, str):
             value = ILLEGAL_CHARACTERS_RE.sub("", value)
@@ -94,6 +115,10 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
         sheet = workbook.create_sheet(sheet_name)
         sheet.freeze_panes = "B3" if sheet_name == RESEARCH else "B2"
         widths = {}
+        for kind in kinds:
+            for i, field in enumerate(column_names(kind), 1):
+                width = 46 if field in WIDE_FIELDS else max(16, len(field) * 2 + 3)
+                widths[i] = max(widths.get(i, 0), width)
         row_index = 1
         for kind in kinds:
             fields = column_names(kind)
@@ -125,22 +150,19 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
                         sheet.cell(row_index, index).comment = Comment(hint, "知识库工作台")
             row_index += 1
             if template:
-                write_row(sheet, row_index, [None] * len(fields))
+                write_row(sheet, row_index, [None] * len(fields), widths=widths)
                 row_index += 1
             elif kinds_filter is None or kind in kinds_filter:
                 for row in export_records(conn, kind, review, filters=filters):
                     for entry in horizontal_rows(kind, row["values"]):
-                        write_row(sheet, row_index, [export_cell(entry.get(field), strict, affected, (kind, row["id"]))
-                                                    for field in fields])
+                        values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
+                        write_row(sheet, row_index, values, widths=widths)
                         url = row["source_url"] or ""
                         if kind == "policies" and url.startswith(("https://", "http://")):
                             cell = sheet.cell(row_index, fields.index("来源") + 1)
                             if cell.value:
                                 cell.hyperlink = url
                         row_index += 1
-            for i, field in enumerate(fields, 1):
-                width = 42 if field in {"文档正文", "章节原文", "摘要", "技术摘要", "需求详情"} else max(16, len(field) * 2 + 3)
-                widths[i] = max(widths.get(i, 0), width)
         if sheet_name != RESEARCH:
             sheet.auto_filter.ref = sheet.dimensions
         for i, width in widths.items():

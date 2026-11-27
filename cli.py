@@ -42,6 +42,7 @@ def parser():
     link_papers.add_argument("--dry-run", action="store_true", help="预检关联数量")
     link_patents = commands.add_parser("link-faculty-patents", help="离线刷新专利与师资关联并补空白院系")
     link_patents.add_argument("--dry-run", action="store_true", help="预检关联和院系回填")
+    link_patents.add_argument("--patent-code", action="append", help="仅刷新指定专利，可重复指定")
     tombstones = commands.add_parser("tombstones", help="管理删除记录的重采拦截标记")
     tombstone_commands = tombstones.add_subparsers(dest="action", required=True)
     tombstone_commands.add_parser("list").add_argument("--kind", choices=tuple(SPECS))
@@ -131,8 +132,9 @@ def main():
         if args.command in {"link-faculty-papers", "link-faculty-patents"}:
             if not args.dry_run:
                 db.initialize()
-            refresh = link_faculty_papers if args.command == "link-faculty-papers" else link_faculty_patents
-            return refresh(db, dry_run=args.dry_run)
+            if args.command == "link-faculty-papers":
+                return link_faculty_papers(db, dry_run=args.dry_run)
+            return link_faculty_patents(db, dry_run=args.dry_run, patent_codes=args.patent_code)
         if args.command == "faculty-merge":
             return merge_faculty(db, args.group, dry_run=args.dry_run)
         if args.command == "cleanup":

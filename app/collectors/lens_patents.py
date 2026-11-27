@@ -9,7 +9,7 @@ from ..lens_credential import windows_saved_token
 from ..patent_identity import patent_key, patent_number_key
 from ..store import Entry
 from .base import BaseCollector, FetchError, clean
-from .transfer import patent_affiliation, person_names
+from .transfer import person_names
 
 SOURCE_ID = "ecnu_lens_patents"
 MISSING_TOKEN = (
@@ -150,12 +150,14 @@ class LensPatentCollector(BaseCollector):
         aliases = tuple(dict.fromkeys(patent_key("", value) for value in (app, app_ref, publication) if value))
         if url:
             aliases += ("lens:" + lens_id,)
+        # Lens inventor names alone do not establish an ECNU department.
+        # The offline patent linkage uses independent evidence to assign one.
         self.ctx.emit(Entry("patents", patent_key(title, number), {
             "专利名称": title, "专利号": number, "专利类型": category,
             "技术领域关键词": "、".join(list(keywords)[:8]),
             "技术摘要": localized_text(patent.get("abstract")), "授权年份": int(year[0]) if year else None,
             "发明人": inventors, "法律状态": STATUSES.get(status) if status else ("授权" if document_type in GRANTED else None),
-        }, url, org_id=patent_affiliation(self.ctx.db, "", inventors), aliases=aliases, evidence_date=evidence))
+        }, url, aliases=aliases, evidence_date=evidence))
 
     def collect(self):
         if self.options.get("replay_cache"):

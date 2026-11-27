@@ -14,12 +14,14 @@ from sqlalchemy import select, update
 from app.collectors.faculty import FacultyCollector
 from app.db import Database, attachments, paper_faculty, paper_org, patent_faculty, records, tombstones
 from app.demo import seed
-from app.enrich import LOCAL_NOTE, enrich_records
+from app.enrich import LOCAL_NOTE, enrich_records, useful_tags
+from app.export import MAX_DATA_ROW_HEIGHT, excel_file
+from app.importer import import_xlsx
 from app.main import create_app
 from app.paper_faculty import link_faculty_papers
 from app.patent_faculty import link_faculty_patents
 from app.runner import RunManager
-from app.schema import RESEARCH, SPECS
+from app.schema import POLICY, RESEARCH, SPECS
 from app.store import Entry, Unit, sync_units, units, upsert_entry
 
 
@@ -131,6 +133,72 @@ class SchoolCompletion(unittest.TestCase):
                 return_value=fake({"研究方向详述": "关联成果涉及潮汐泥沙输运与图像分割。"})):
             profile = enrich_records(self.db, kind="faculty", mode="llm", ids=[linked])
         self.assertEqual(profile["items"][0]["values"]["研究方向详述"], "关联成果涉及潮汐泥沙输运与图像分割。")
+
+    def test_enrichment_restores_compound_openalex_labels_and_discards_fragments(self):
+        for keywords, expected in (
+            ("Gender, Achievement, and Academia, and Language, or Teaching", {"性别与学术成就"}),
+            ("Biochemistry,Genetics,and Molecular Biology, in, Marine Ecology",
+             {"生物化学与遗传及分子生物学", "Marine Ecology"}),
+            ("Research, Science, and Academia, ocean biogeochemistry", {"海洋生物地球化学"}),
+        ):
+            with self.subTest(keywords=keywords):
+                self.assertEqual(set(useful_tags([{"title": "", "keywords": keywords}])), expected)
+
+    def test_excel_wrap_height_is_capped_without_losing_text_or_round_trip(self):
+        summary = "政策申报支持条件和材料。" * 90
+        outcomes = "\n".join(f"代表性成果第 {i} 条" for i in range(120))
+        with self.db.write() as conn:
+            self.teacher(conn, "excel-long", "张老师", "x", 代表性成果=outcomes,
+                         研究方向详述="理论分析", 研究方向关键词="材料")
+            upsert_entry(conn, None, Entry("policies", "long-summary", {"政策名称": "长期支持",
+                "政策摘要": summary}, ""))
+            upsert_entry(conn, None, Entry("policies", "short-summary", {"政策名称": "短摘要"}, ""))
+        for kind in ("all", "faculty"):
+            with self.subTest(kind=kind):
+                data, truncations = excel_file(self.db, None, kind=kind, with_count=True)
+                self.assertEqual(truncations, 0)
+                workbook = load_workbook(BytesIO(data))
+                try:
+                    research = workbook[RESEARCH]
+                    self.assertEqual(research["G3"].value, outcomes)
+                    self.assertTrue(research["G3"].alignment.wrap_text)
+                    self.assertEqual(research["G3"].alignment.vertical, "top")
+                    self.assertEqual(research.row_dimensions[3].height, MAX_DATA_ROW_HEIGHT)
+                    self.assertEqual([research.row_dimensions[i].height for i in (1, 2)], [26, 24])
+                    for col in "EFG":
+                        self.assertGreaterEqual(research.column_dimensions[col].width, 40)
+                    if kind == "all":
+                        policy = workbook[POLICY]
+                        self.assertEqual(policy["E2"].value, summary)
+                        self.assertEqual(policy.row_dimensions[2].height, MAX_DATA_ROW_HEIGHT)
+                        self.assertLess(policy.row_dimensions[3].height, policy.row_dimensions[2].height)
+                        self.assertGreaterEqual(policy.column_dimensions["E"].width, 40)
+                finally:
+                    workbook.close()
+                result = import_xlsx(self.db, BytesIO(data), dry_run=True)
+                self.assertEqual(result["errors"], [])
+                self.assertTrue(all(row["will_insert"] == row["will_update"] == 0
+                                    for row in result["tables"].values()))
+
+    def test_scoped_patent_refresh_preserves_other_links_and_affiliations(self):
+        patents = records["patents"]
+        with self.db.write() as conn:
+            teacher = self.teacher(conn, "patent-untrusted", "王老师", "x", 研究方向关键词="古代文学")
+            first, second = [
+                upsert_entry(conn, None, Entry("patents", key, {"专利名称": title, "发明人": "王老师"}, ""),
+                             return_id=True)[1]
+                for key, title in (("target", "新型材料"), ("unrelated", "一种图像识别方法"))
+            ]
+            for id in (first, second):
+                conn.execute(patent_faculty.insert().values(patent_id=id, faculty_id=teacher,
+                    inventor_name="王老师", source_id="", evidence="patent_unit"))
+            code = conn.scalar(select(patents.c.record_code).where(patents.c.id == first))
+        preview = link_faculty_patents(self.db, patent_codes=[code], dry_run=True)
+        self.assertEqual((preview["removed"], preview["affiliations"]["total"]), (1, 1))
+        result = link_faculty_patents(self.db, patent_codes=[code])
+        self.assertEqual(result["removed"], 1)
+        with self.db.engine.connect() as conn:
+            self.assertEqual(conn.scalars(select(patent_faculty.c.patent_id)).all(), [second])
 
     def test_faculty_profile_filters_agree_between_list_excel_and_filtered_review(self):
         linked, empty, support, full, _ = self.academic_fixture()

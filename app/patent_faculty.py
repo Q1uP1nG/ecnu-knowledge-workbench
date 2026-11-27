@@ -168,9 +168,17 @@ def inventor_links(candidates, scoped, academic_teachers, domains, coworkers, co
     return matched
 
 
-def link_faculty_patents(db, *, dry_run=False):
+def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
     patents = records["patents"]
     with (db.engine.connect() if dry_run else db.write()) as conn:
+        record_ids = None
+        if patent_codes is not None:
+            codes = set(patent_codes)
+            targets = dict(conn.execute(select(patents.c.record_code, patents.c.id).where(
+                patents.c.record_code.in_(codes))).all())
+            if not codes or codes - targets.keys():
+                raise ValueError("请提供存在的专利编号")
+            record_ids = set(targets.values())
         valid, teacher_units, academic = active_affiliations(conn)
         academic_teachers = {teacher for teacher, unit in teacher_units.items() if unit in academic}
         faculty = records["faculty"]
@@ -210,6 +218,8 @@ def link_faculty_patents(db, *, dry_run=False):
         before = 0
         for row, candidates, scoped, signature in works:
             patent_id, unit_id = row["id"], row["org_unit_id"]
+            if record_ids is not None and patent_id not in record_ids:
+                continue
             before += unit_id in valid
             title, facts, classes, groups = signature
             teachers = set().union(*(matches for _, matches in candidates)) - set(scoped.values())
@@ -227,11 +237,12 @@ def link_faculty_patents(db, *, dry_run=False):
                 votes = [{teacher_units[matched[name][0]]} if name in matched else set() for name, _ in candidates]
                 if inferred := leading_affiliation(votes, academic):
                     updates[patent_id] = inferred
-        report = sync_faculty_links(conn, patent_faculty, "patent_id", desired, dry_run)
+        report = sync_faculty_links(conn, patent_faculty, "patent_id", desired, dry_run, record_ids=record_ids)
         if not dry_run:
             stamp = now()
             for patent_id, unit_id in updates.items():
                 conn.execute(update(patents).where(patents.c.id == patent_id).values(org_unit_id=unit_id, updated_at=stamp))
     return report | {"patents": len({patent for patent, _ in desired}),
-                     "affiliations": {"total": len(works), "before": before, "filled": len(updates),
+                     "affiliations": {"total": len(works) if record_ids is None else len(record_ids),
+                                      "before": before, "filled": len(updates),
                                       "after": before + len(updates)}}

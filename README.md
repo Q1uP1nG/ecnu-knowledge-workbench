@@ -126,6 +126,8 @@ Lens Scholar 补充源使用同一凭据，账户需开通 Scholar API。它按 
 
 单独采集论文或教师时，可用下列命令手动刷新。打开教师或论文的详情即可查阅关联记录及匹配依据。
 
+Lens 专利的院系由离线关联依据论文、研究领域和合作证据回填。核查单件专利时，可向 `link-faculty-patents` 传入 `--patent-code P001`，多个编号可重复传入。
+
 ```powershell
 .\.venv\Scripts\python.exe cli.py link-faculty-papers --dry-run
 .\.venv\Scripts\python.exe cli.py link-faculty-papers

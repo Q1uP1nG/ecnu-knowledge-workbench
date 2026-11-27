@@ -19,6 +19,7 @@ LOCAL_NOTE = "部分画像由本地关联论文/专利提炼"
 MODEL_NOTE = "研究方向详述由模型根据本地关联成果整理"
 GENERIC_TAGS = frozenset(term.replace("_", " ") for term in """
     study research analysis method system article patent science mathematics chemistry biology physics medicine
+    gene achievement
     psychology education engineering multidisciplinary china 中文 科学 研究 分析 方法 技术 系统 教育 中国
     materials humanities sociology geography environment computer_science materials_science
     physical_chemistry environmental_science artificial_intelligence graph_theory
@@ -44,8 +45,20 @@ TOPIC_NAMES = {
     "quantum information and cryptography": "量子信息与密码学", "chlorophyll a": "叶绿素 a",
     "chinese language teaching": "中文教学", "glocalization": "全球本土化", "pedagogy": "教学法",
     "phosphorus-32": "磷-32",
+    "ocean biogeochemistry": "海洋生物地球化学",
+    "marine plankton and biogeochemistry": "海洋浮游生物与生物地球化学",
+    "marine biology and ecology research": "海洋生物学与生态学",
+    "ocean governance": "海洋治理",
+    "quantum education": "量子教育",
 }
 CLASSIFICATION = re.compile(r"[A-HY]\d{2}[A-Z](?:\s*\d+(?:/\d+)?)?", re.I)
+TAG_SEPARATOR = re.compile(r"[,，、;；\n]")
+TAG_FRAGMENT = re.compile(r"^(?:and|or)\b|^(?:the|of|for|in|to|a|an)$", re.I)
+COMPOUND_TAGS = {
+    ("research", "science", "and academia"): "",
+    ("gender", "achievement", "and academia"): "性别与学术成就",
+    ("biochemistry", "genetics", "and molecular biology"): "生物化学与遗传及分子生物学",
+}
 TITLE_TOPICS = {
     "基因编辑": r"基因编辑|碱基编辑|CRISPR",
     "药物递送": r"药物递送|药物载体|抗体(?:药物)?偶联",
@@ -83,13 +96,28 @@ TITLE_TOPICS = {
 }
 
 
+def keyword_terms(value):
+    parts = [" ".join(part.split()).strip(" .。") for part in TAG_SEPARATOR.split(value)]
+    index = 0
+    while index < len(parts):
+        compound = COMPOUND_TAGS.get(tuple(term.casefold() for term in parts[index:index + 3]))
+        if compound is not None:
+            if compound:
+                yield compound
+            index += 3
+        else:
+            term = parts[index]
+            if term and not TAG_FRAGMENT.match(term):
+                yield term
+            index += 1
+
+
 def useful_tags(works):
     frequency, title_hits, labels = Counter(), Counter(), {}
     for work in works:
         seen = set()
         title_tags = [term for term, pattern in TITLE_TOPICS.items() if re.search(pattern, work["title"], re.I)]
-        for raw in re.split(r"[,，、;；\n]", work.get("keywords") or "") + title_tags:
-            term = " ".join(raw.split()).strip(" .。")
+        for term in (*keyword_terms(work.get("keywords") or ""), *title_tags):
             key = term.casefold()
             if (len(term) < 2 or len(term) > 58 or key in GENERIC_TAGS or CLASSIFICATION.fullmatch(term)
                     or not any(char.isalpha() for char in term)):

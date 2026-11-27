@@ -234,10 +234,11 @@ def build_links(conn, db):
     return links
 
 
-def sync_faculty_links(conn, table, key, desired, dry_run):
+def sync_faculty_links(conn, table, key, desired, dry_run, *, record_ids=None):
     exists = conn.exec_driver_sql(f"PRAGMA table_info({table.name})").first() is not None
+    query = select(table) if record_ids is None else select(table).where(table.c[key].in_(record_ids))
     existing = {(row[key], row["faculty_id"]): dict(row)
-                for row in conn.execute(select(table)).mappings()} if exists else {}
+                for row in conn.execute(query).mappings()} if exists else {}
     added = desired.keys() - existing.keys()
     removed = existing.keys() - desired.keys()
     changed = {pair for pair in existing.keys() & desired.keys() if existing[pair] != desired[pair]}
