@@ -1,9 +1,12 @@
+import json
 import unittest
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import select, update
@@ -11,6 +14,7 @@ from sqlalchemy import select, update
 from app.collectors.faculty import FacultyCollector
 from app.db import Database, attachments, paper_faculty, paper_org, patent_faculty, records, tombstones
 from app.demo import seed
+from app.enrich import LOCAL_NOTE, enrich_records
 from app.main import create_app
 from app.paper_faculty import link_faculty_papers
 from app.patent_faculty import link_faculty_patents
@@ -35,6 +39,120 @@ class SchoolCompletion(unittest.TestCase):
         return upsert_entry(conn, "ecnu_faculty", Entry(
             "faculty", key, {"姓名": name, "所属学院/系": "材料学院", **fields},
             f"https://faculty.ecnu.edu.cn/{key}", org_id=self.units[unit]), return_id=True)[1]
+
+    def test_department_supplement_ignores_navigation_rank_and_email(self):
+        context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})
+        collector = FacultyCollector(context)
+        site = {"profile": ".profile", "title": ".rank"}
+        for role, expected in (("华东师范大学教授", "教授"), ("副教授", "副教授"), ("", None)):
+            with self.subTest(role=role):
+                html = f"""<meta charset=utf-8><header><a class="rank">研究员</a></header>
+                <div role="navigation"><a href="mailto:office@example.test">研究员</a></div>
+                <div class="profile"><h1>张老师</h1><p class="rank">{role}</p>
+                <aside><li>职称：研究员</li><a href="mailto:office@example.test">办公室</a></aside>
+                <h2>研究方向</h2><p>区域政治</p><footer>研究员</footer></div>"""
+                values = collector.supplement_values({"name": "材料学院"}, {"title": "张老师"}, html.encode(), site)
+                self.assertEqual(values["职称"], expected)
+                self.assertIsNone(values["联系邮箱"])
+                self.assertEqual(values["研究方向详述"], "区域政治")
+                fallback = collector.supplement_values({"name": "材料学院"}, {"title": "张老师"}, html.encode(), {})
+                self.assertEqual(fallback["职称"], expected)
+
+    def academic_fixture(self):
+        with self.db.write() as conn:
+            linked = self.teacher(conn, "linked", "周老师", "x", 备注="历史备注")
+            empty = self.teacher(conn, "empty", "刘老师", "x")
+            support = self.teacher(conn, "support", "朱老师", "z")
+            full = self.teacher(conn, "full", "赵老师", "x", 职称="教授")
+            paper = upsert_entry(conn, None, Entry("papers", "p-current", {"论文标题": "Sediment transport",
+                "发表年份": 2023, "技术领域关键词": "Science,sediment transport", "技术摘要": "Measures tidal flux."}, ""),
+                return_id=True)[1]
+            patent = upsert_entry(conn, None, Entry("patents", "p-old", {"专利名称": "图像分割方法",
+                "授权年份": 2020, "技术领域关键词": "G06F17/00"}, ""), return_id=True)[1]
+            conn.execute(paper_faculty.insert().values(paper_id=paper, faculty_id=linked, author_name="",
+                source_id="", author_ref="", evidence="author_id"))
+            conn.execute(patent_faculty.insert().values(patent_id=patent, faculty_id=linked,
+                inventor_name="", source_id="", evidence="patent_unit"))
+        return linked, empty, support, full, paper
+
+    def test_offline_enrichment_preview_fills_only_unlocked_blanks(self):
+        linked, empty, _, full, _ = self.academic_fixture()
+        faculty = records["faculty"]
+        with self.db.write() as conn:
+            conn.execute(update(faculty).where(faculty.c.id == linked).values(
+                locked_fields=["研究方向关键词", "联系邮箱"], is_manual_locked=True, review_status="approved"))
+        with TestClient(create_app(self.path)) as client:
+            form = {"bare_only": True, "ids": [linked, empty, full]}
+            preview = client.post("/api/enrich/faculty", json=form)
+            self.assertEqual(preview.status_code, 200, preview.text)
+            result = preview.json()
+            self.assertEqual(result["updated"], 1)
+            values = result["items"][0]["values"]
+            self.assertEqual(values["备注"], "历史备注\n" + LOCAL_NOTE)
+            self.assertIn("泥沙输运", values["研究方向详述"])
+            self.assertNotIn("Science", values["研究方向详述"])
+            self.assertNotIn("研究方向关键词", values)
+            self.assertLess(values["代表性成果"].index("2023"), values["代表性成果"].index("2020"))
+            self.assertIsNone(client.get(f"/api/records/faculty/{linked}").json()["values"].get("代表性成果"))
+            self.assertEqual(client.post("/api/enrich/faculty", json=form | {"dry_run": False}).json()["updated"], 1)
+            final = client.get(f"/api/records/faculty/{linked}").json()
+            self.assertEqual((final["review_status"], final["locked_fields"], final["is_manual_locked"]),
+                             ("approved", ["研究方向关键词", "联系邮箱"], True))
+            self.assertEqual(final["values"]["代表性成果"], values["代表性成果"])
+            self.assertFalse(final["values"].get("职称"))
+            self.assertFalse(final["values"].get("联系邮箱"))
+            self.assertEqual(client.post("/api/enrich/faculty", json=form | {"dry_run": False}).json()["updated"], 0)
+
+    def test_llm_paper_enrichment_validates_whitelist_and_configuration(self):
+        linked, _, _, _, paper = self.academic_fixture()
+        with patch.dict("os.environ", {"LLM_API_KEY": ""}):
+            with self.assertRaisesRegex(ValueError, "未配置模型"):
+                enrich_records(self.db, kind="papers", mode="llm", ids=[paper])
+        config = {"LLM_API_BASE": "https://llm.example.test/v1", "LLM_API_KEY": "test-key", "LLM_MODEL": "test"}
+
+        def fake(reply):
+            def response(request):
+                self.assertEqual(request.url.path, "/v1/chat/completions")
+                payload = json.loads(request.content)
+                self.assertEqual(payload["response_format"], {"type": "json_object"})
+                evidence = json.loads(payload["messages"][1]["content"])
+                self.assertNotIn("联系邮箱", str(evidence))
+                return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(reply)}}]})
+            return httpx.Client(transport=httpx.MockTransport(response))
+
+        with patch.dict("os.environ", config), patch("app.enrich.httpx.Client", return_value=fake({"职称": "教授"})):
+            with self.assertRaisesRegex(ValueError, "非白名单"):
+                enrich_records(self.db, kind="papers", mode="llm", ids=[paper], dry_run=False)
+        with patch.dict("os.environ", config), patch("app.enrich.httpx.Client",
+                return_value=fake({"解决的核心问题": "量化潮汐泥沙输运。"})):
+            result = enrich_records(self.db, kind="papers", mode="llm", ids=[paper], dry_run=False)
+        self.assertEqual(result["fields"], {"解决的核心问题": 1})
+        with patch.dict("os.environ", config), patch("app.enrich.httpx.Client",
+                return_value=fake({"研究方向详述": "关联成果涉及潮汐泥沙输运与图像分割。"})):
+            profile = enrich_records(self.db, kind="faculty", mode="llm", ids=[linked])
+        self.assertEqual(profile["items"][0]["values"]["研究方向详述"], "关联成果涉及潮汐泥沙输运与图像分割。")
+
+    def test_faculty_profile_filters_agree_between_list_excel_and_filtered_review(self):
+        linked, empty, support, full, _ = self.academic_fixture()
+        with TestClient(create_app(self.path)) as client:
+            for state, expected in (("all", {linked, empty, full}), ("complete", {full}), ("bare", {linked, empty}),
+                                    ("bare_with_outputs", {linked}), ("bare_no_outputs", {empty})):
+                args = {"unit_scope": "academic", "profile_state": state}
+                payload = client.get("/api/records/faculty", params=args).json()
+                self.assertEqual({row["id"] for row in payload["items"]}, expected)
+            response = client.get("/api/export/xlsx", params=args | {"kind": "faculty", "q": "刘老师"})
+            workbook = load_workbook(BytesIO(response.content), read_only=True)
+            try:
+                rows = list(workbook[RESEARCH].values)
+                self.assertEqual([row[rows[1].index("姓名")] for row in rows[2:]], ["刘老师"])
+            finally:
+                workbook.close()
+            self.assertEqual(client.get("/api/records/faculty", params={"profile_state": "bare_no_outputs"})
+                             .json()["total"], 2)
+            result = client.post("/api/records/faculty/batch-review", json=args | {"target": "approved", "filtered": True})
+            self.assertEqual(result.json(), {"updated": 1})
+            self.assertEqual(client.get(f"/api/records/faculty/{support}").json()["review_status"], "pending")
+            self.assertEqual(client.get("/api/export/xlsx?kind=papers&unit_scope=academic").status_code, 422)
 
     def test_verified_supplement_only_fills_unlocked_blanks_without_duplicate(self):
         faculty = records["faculty"]

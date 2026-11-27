@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from os import getenv
+from typing import Literal
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -18,6 +19,7 @@ from .collectors import COLLECTORS
 from .collectors.faculty import is_campus_url
 from .db import ROOT, Database, attachments, logs, org, records, runs, snapshots, sources
 from .demo import seed
+from .enrich import enrich_records
 from .errors import NotFound
 from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
 from .importer import TEMPLATE_NAME, import_xlsx, template_xlsx
@@ -68,6 +70,16 @@ class BulkReviewForm(BaseModel):
     filtered: bool = False
     q: str = ""
     review: str | None = None
+    unit_scope: str = "all"
+    profile_state: str = "all"
+
+
+class EnrichForm(BaseModel):
+    mode: Literal["offline", "llm"] = "offline"
+    dry_run: bool = True
+    bare_only: bool = False
+    ids: list[int] | None = Field(default=None, max_length=500)
+    limit: int | None = Field(default=None, ge=1, le=5000)
 
 
 class RestoreTombstoneForm(BaseModel):
@@ -303,11 +315,13 @@ def create_app(db_path=None):
 
     @app.get("/api/records/{kind}")
     def get_records(kind: str, q: str = "", review: str | None = None, unit_id: int | None = None,
-                    limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0)):
+                    limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
+                    unit_scope: str = "all", profile_state: str = "all"):
         ensure_kind(kind)
         db = app.state.db
         found = descendants(units(db), unit_id) if unit_id is not None else None
-        return list_records(db, kind, query=q.strip(), review=filter_review(review), unit_ids=found, limit=limit, offset=offset)
+        return list_records(db, kind, query=q.strip(), review=filter_review(review), unit_ids=found,
+                            limit=limit, offset=offset, unit_scope=unit_scope, profile_state=profile_state)
 
     @app.post("/api/records/{kind}", status_code=201)
     @app.patch("/api/records/{kind}/{record_id}")
@@ -343,7 +357,12 @@ def create_app(db_path=None):
         if form.filtered == bool(form.ids) or form.ids is not None and (not form.ids or any(v <= 0 for v in form.ids)):
             raise ValueError("请选择记录或明确使用当前筛选条件")
         return {"updated": batch_review(app.state.db, kind, form.target, ids=form.ids,
-                    query=form.q.strip(), review=filter_review(form.review))}
+                    query=form.q.strip(), review=filter_review(form.review), unit_scope=form.unit_scope,
+                    profile_state=form.profile_state)}
+
+    @app.post("/api/enrich/{kind}")
+    def enrich_data(kind: str, form: EnrichForm):
+        return enrich_records(app.state.db, kind=kind, **form.model_dump())
 
     @app.delete("/api/records/{kind}/{record_id}", status_code=204)
     def remove_record(kind: str, record_id: int, expected_updated_at: str | None = None, block_recrawl: bool = True):
@@ -409,12 +428,14 @@ def create_app(db_path=None):
             file.file.close()
 
     @app.get("/api/export/xlsx")
-    def export_xlsx(review: str | None = None, strict: bool = False, scope: str = "all", kind: str | None = None):
+    def export_xlsx(review: str | None = None, strict: bool = False, scope: str = "all", kind: str | None = None,
+                    q: str = "", unit_scope: str = "all", profile_state: str = "all"):
         school = school_scope(scope)
         if kind is not None and kind not in EXCEL_NAMES:
             raise ValueError("无法识别 Excel 导出类别")
-        payload, count = excel_file(app.state.db, filter_review(review), strict=strict,
-                                    with_count=True, school=school, kind=kind)
+        payload, count = excel_file(app.state.db, filter_review(review), strict=strict, with_count=True,
+                                    school=school, kind=kind, query=q.strip(), unit_scope=unit_scope,
+                                    profile_state=profile_state)
         filename = EXCEL_NAMES[kind] if kind else SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME
         return Response(payload, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers=attachment(filename) | {"X-Truncated-Records": str(count)})

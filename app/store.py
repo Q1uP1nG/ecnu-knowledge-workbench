@@ -5,10 +5,11 @@ from datetime import datetime
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import String, cast, delete, func, or_, select, update
+from sqlalchemy import String, and_, cast, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
-from .db import attachments, digest, now, org, paper_keys, paper_org, patent_keys, records, sequences, tombstones
+from .db import (attachments, digest, now, org, paper_faculty, paper_keys, paper_org, patent_faculty, patent_keys,
+                 records, sequences, tombstones)
 from .errors import NotFound
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import REVIEW, SPECS, clean_values
@@ -34,6 +35,8 @@ class Entry:
 
 
 FACULTY_DETAIL_FIELDS = ("职称", "研究方向详述", "研究方向关键词", "代表性成果", "联系邮箱")
+UNIT_SCOPES = ("all", "academic")
+PROFILE_STATES = ("all", "complete", "bare", "bare_with_outputs", "bare_no_outputs")
 
 
 def norm(name):
@@ -354,18 +357,46 @@ def doi_key(value):
     return f"doi:{value}" if value.startswith("10.") and "/" in value else None
 
 
-def record_filters(table, query, review):
+def blank_field(table, field):
+    return func.trim(func.coalesce(func.json_extract(table.c["values"], f'$."{field}"'), ""),
+                     " \t\r\n\u3000") == ""
+
+
+def faculty_filters(unit_scope, profile_state):
+    if unit_scope not in UNIT_SCOPES or profile_state not in PROFILE_STATES:
+        raise ValueError("无法识别师资院系范围或画像状态")
+    table = records["faculty"]
+    filters = []
+    if unit_scope == "academic":
+        filters.append(table.c.org_unit_id.in_(select(org.c.id).where(
+            org.c.type.in_(("学部", "书院", "学院", "系", "研究机构")), ~org.c.archived)))
+    if profile_state != "all":
+        bare = and_(*(blank_field(table, field) for field in FACULTY_DETAIL_FIELDS))
+        filters.append(~bare if profile_state == "complete" else bare)
+        if profile_state in {"bare_with_outputs", "bare_no_outputs"}:
+            outputs = or_(*(select(1).where(link.c.faculty_id == table.c.id).exists()
+                            for link in (paper_faculty, patent_faculty)))
+            filters.append(outputs if profile_state == "bare_with_outputs" else ~outputs)
+    return filters
+
+
+def record_filters(table, query, review, *, unit_scope="all", profile_state="all"):
     filters = []
     if query:
         filters.append(cast(table.c["values"], String).contains(query, autoescape=True))
     if review:
         filters.append(table.c.review_status == review)
+    if unit_scope != "all" or profile_state != "all":
+        if table is not records["faculty"]:
+            raise ValueError("院系范围和画像状态仅用于师资")
+        filters.extend(faculty_filters(unit_scope, profile_state))
     return filters
 
 
-def list_records(db, kind, *, query="", review=None, unit_ids=None, limit=25, offset=0):
+def list_records(db, kind, *, query="", review=None, unit_ids=None, limit=25, offset=0,
+                 unit_scope="all", profile_state="all"):
     table = records[kind]
-    filters = record_filters(table, query, review)
+    filters = record_filters(table, query, review, unit_scope=unit_scope, profile_state=profile_state)
     if unit_ids is not None:
         match = table.c.org_unit_id.in_(unit_ids)
         if kind == "papers":
@@ -378,9 +409,10 @@ def list_records(db, kind, *, query="", review=None, unit_ids=None, limit=25, of
         return {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
 
 
-def batch_review(db, kind, target, *, ids=None, query="", review=None):
+def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scope="all", profile_state="all"):
     table = records[kind]
-    filters = [table.c.id.in_(ids)] if ids is not None else record_filters(table, query, review)
+    filters = [table.c.id.in_(ids)] if ids is not None else record_filters(
+        table, query, review, unit_scope=unit_scope, profile_state=profile_state)
     with db.write() as conn:
         result = conn.execute(update(table).where(table.c.review_status != target, *filters).values(
             review_status=target, updated_at=now()))

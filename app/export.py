@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from .attachments import clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
 from .schema import AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, POLICY, RESEARCH, SERVICE, SPECS
+from .store import record_filters
 
 GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",),
           RESEARCH: ("faculty", "patents", "papers", "projects")}
@@ -28,11 +29,10 @@ EXCEL_NAMES = {"all": WORKBOOK_NAME, "research": SCHOOL_WORKBOOK_NAME,
 TRUNCATION_NOTE = "\n…[超长内容已截断，完整记录可在 JSONL 中取得]"
 
 
-def export_records(conn, kind, review):
+def export_records(conn, kind, review, *, filters=()):
     table = records[kind]
-    query = select(table.c.id, table.c.record_code, table.c.source_url, table.c["values"]).order_by(table.c.id)
-    if review:
-        query = query.where(table.c.review_status == review)
+    query = (select(table.c.id, table.c.record_code, table.c.source_url, table.c["values"])
+             .where(*record_filters(table, "", review), *filters).order_by(table.c.id))
     yield from conn.execute(query).mappings()
 
 
@@ -82,7 +82,7 @@ def export_cell(value, strict, affected, key):
     return encoded[:65400].decode("utf-16-le", errors="ignore") + TRUNCATION_NOTE
 
 
-def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, compact=False):
+def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, compact=False, filters=()):
     workbook = Workbook()
     workbook.remove(workbook.active)
     affected = set()
@@ -128,7 +128,7 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
                 write_row(sheet, row_index, [None] * len(fields))
                 row_index += 1
             elif kinds_filter is None or kind in kinds_filter:
-                for row in export_records(conn, kind, review):
+                for row in export_records(conn, kind, review, filters=filters):
                     for entry in horizontal_rows(kind, row["values"]):
                         write_row(sheet, row_index, [export_cell(entry.get(field), strict, affected, (kind, row["id"]))
                                                     for field in fields])
@@ -148,16 +148,22 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
     workbook.save(target)
     return len(affected)
 
-def excel_file(db, review, *, strict=False, with_count=False, school=False, kind=None):
+def excel_file(db, review, *, strict=False, with_count=False, school=False, kind=None,
+               query="", unit_scope="all", profile_state="all"):
     target = BytesIO()
     kinds = SCHOOL_KINDS if kind == "research" or school and kind is None else None
     if kind not in (None, "all", "research"):
         if kind not in SPECS:
             raise ValueError("无法识别 Excel 导出类别")
         kinds = (kind,)
+    filters = ()
+    if query or unit_scope != "all" or profile_state != "all":
+        if kind != "faculty":
+            raise ValueError("师资筛选仅用于单独导出师资")
+        filters = record_filters(records["faculty"], query, None, unit_scope=unit_scope, profile_state=profile_state)
     with db.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
-        count = save_excel(conn, review, target, strict, kinds_filter=kinds, compact=kind is not None)
+        count = save_excel(conn, review, target, strict, kinds_filter=kinds, compact=kind is not None, filters=filters)
     content = target.getvalue()
     return (content, count) if with_count else content
 

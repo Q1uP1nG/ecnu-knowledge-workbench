@@ -5,6 +5,7 @@ import sys
 from app.collectors import COLLECTORS
 from app.db import Database
 from app.demo import seed
+from app.enrich import enrich_records
 from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx
 from app.maintenance import cleanup
@@ -30,6 +31,13 @@ def parser():
     app.add_argument("--db", help="SQLite 文件路径")
     commands = app.add_subparsers(dest="command", required=True)
     commands.add_parser("seed", help="写入可重复导入的本地示例")
+    enrich = commands.add_parser("enrich", help="从本地科研成果补全师资画像，或用模型整理论文核心问题")
+    enrich.add_argument("--kind", choices=("faculty", "papers"), default="faculty")
+    enrich.add_argument("--mode", choices=("offline", "llm"), default="offline")
+    enrich.add_argument("--dry-run", action="store_true", help="预览字段改动")
+    enrich.add_argument("--bare-only", action="store_true", help="仅处理核心字段全空的教师")
+    enrich.add_argument("--id", type=int, action="append", dest="ids", help="指定记录 ID，可重复使用")
+    enrich.add_argument("--limit", type=int, help="限制单次批量处理数量")
     link_papers = commands.add_parser("link-faculty-papers", help="离线刷新论文与师资的作者关联")
     link_papers.add_argument("--dry-run", action="store_true", help="预检关联数量")
     link_patents = commands.add_parser("link-faculty-patents", help="离线刷新专利与师资关联并补空白院系")
@@ -117,6 +125,9 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     args = parser().parse_args()
     def execute(db):
+        if args.command == "enrich":
+            return enrich_records(db, kind=args.kind, mode=args.mode, dry_run=args.dry_run,
+                                  bare_only=args.bare_only, ids=args.ids, limit=args.limit)
         if args.command in {"link-faculty-papers", "link-faculty-patents"}:
             if not args.dry_run:
                 db.initialize()

@@ -2,6 +2,7 @@ import gzip
 import json
 import re
 from collections import defaultdict
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import islice
@@ -27,6 +28,11 @@ RANK_LEVELS = (
 )
 RANK_WEIGHT = {rank: level for level, ranks in enumerate(RANK_LEVELS) for rank in ranks}
 RANK = re.compile("|".join(sorted(RANK_WEIGHT, key=len, reverse=True)))
+SUPPLEMENT_RANK = re.compile(r"紫江特聘教授|文科资深教授|" + RANK.pattern)
+PAGE_CHROME = (
+    "header, nav, footer, aside, script, style, [role=navigation], .navbar, .navigation, "
+    ".site-header, .site-footer, #header, #footer, #nav, .nav, .menu, .wp-menu, .breadcrumb, .sidebar"
+)
 CHINESE_NAME = r"[\u3400-\u9fff·]{2,8}"
 LATIN_NAME = r"[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ .’'\-]*"
 RANK_LABEL = re.compile(r"^(?:专业技术职务|职称)\s*[：:]\s*")
@@ -141,6 +147,26 @@ def profile_rank(body, name):
     ranks = (match.group() for match in RANK.finditer(overview)
              if not INCIDENTAL_RANK.search(overview[max(0, match.start() - 36):match.start()]))
     return max(ranks, key=RANK_WEIGHT.get, default=None)
+
+
+def supplement_rank(body, name, stated_role):
+    if match := SUPPLEMENT_RANK.search(stated_role):
+        return match.group()
+    ranks = set()
+    for line in islice(filter(None, (text_of(node) for node in body.select("li,p,h1,h2,h3,h4"))), 12):
+        for sentence in re.split(r"[。；;]", line):
+            value = sentence.strip()
+            if SUPPLEMENT_RANK.fullmatch(value):
+                ranks.add(value)
+                continue
+            if not (RANK_LABEL.match(value) or value.startswith(name) or
+                    (SCHOOL in value and (len(value) <= 65 or re.search(r"至今|迄今|现任", value)))):
+                continue
+            for match in SUPPLEMENT_RANK.finditer(value):
+                if (not INCIDENTAL_RANK.search(value[:match.start()])
+                        and not value[match.end():].startswith(("课", "过", "了", "的"))):
+                    ranks.add(match.group())
+    return next(iter(ranks)) if len(ranks) == 1 else None
 
 
 def research_keywords(research):
@@ -540,22 +566,43 @@ class FacultyCollector(BaseCollector):
                     yield url, gzip.decompress(raw)
 
     def emit_supplement(self, unit, item, raw, site):
-        soup = BeautifulSoup(raw, "lxml")
+        values = self.supplement_values(unit, item, raw, site)
+        if values is None:
+            return False
         name = item["title"]
-        heading = preferred(soup, site.get("name", ".arti_title, .teacher-name, .news_title, h1, .tec_name"))
-        body = preferred(soup, self.selectors["profile"]) or soup
-        if norm(name) not in norm(text_of(heading) + " " + text_of(body)[:500]):
-            return False
-        values = self.profile_values(soup, {"title": name}, unit["name"], department=True)
-        values["姓名"] = self.supplement_name(values["姓名"])
-        if norm(values["姓名"]) != norm(name) or not any(values.get(field) for field in FACULTY_DETAIL_FIELDS):
-            return False
         campus, url = item["campus"], item["url"]
         original = Original("page_html", url, f"{name}.html", raw)
         self.ctx.emit(Entry("faculty", profile_key(campus or url), values, campus or url, org_id=unit["id"],
                             aliases=(profile_key(url),), attachments=(original,), faculty_supplement=True,
                             allow_new_faculty=bool(campus)))
         return True
+
+    def supplement_values(self, unit, item, raw, site):
+        page = copy(BeautifulSoup(raw, "lxml"))
+        for node in page.select(PAGE_CHROME):
+            if node.parent is not None:
+                node.decompose()
+        name = item["title"]
+        heading = preferred(page, site.get("name", ".arti_title, .teacher-name, .news_title, h1, .tec_name"))
+        body = preferred(page, site.get("profile", self.selectors["profile"]))
+        if body is None:
+            if site.get("profile"):
+                return None
+            body = page
+        if norm(name) not in norm(text_of(heading) + " " + text_of(body)[:500]):
+            return None
+        role = text_of(preferred(page, site["title"])) if site.get("title") else text_of(
+            preferred(body, self.selectors["title"]))
+        rank = supplement_rank(body, name, role)
+        if not rank and site.get("named_title"):
+            pattern = re.compile(r"我院\s*" + re.escape(name) + r"\s*(" + SUPPLEMENT_RANK.pattern + r")")
+            mentions = {m[1] for node in page.select(site["named_title"]) if (m := pattern.search(text_of(node)))}
+            rank = next(iter(mentions)) if len(mentions) == 1 else None
+        values = self.profile_values(body, {"title": name}, unit["name"], department=True,
+                                     supplement=True, rank_override=rank)
+        values["姓名"] = self.supplement_name(values["姓名"])
+        if norm(values["姓名"]) == norm(name) and any(values.get(field) for field in FACULTY_DETAIL_FIELDS):
+            return values
 
     def replay(self):
         table = records["faculty"]
@@ -862,13 +909,13 @@ class FacultyCollector(BaseCollector):
         original = Original("page_html", url, f'{values["姓名"]}.html', raw, fetchable=raw is not None)
         self.ctx.emit(Entry("faculty", key, values, primary_url, org_id=unit_id, attachments=(original,)))
 
-    def profile_values(self, soup, row, unit_name, department=False):
-        body = preferred(soup, self.selectors["profile"]) or soup
+    def profile_values(self, soup, row, unit_name, department=False, *, supplement=False, rank_override=None):
+        body = soup if supplement else preferred(soup, self.selectors["profile"]) or soup
         name = clean(row.get("title")) or text_of(preferred(soup, self.selectors["name"]))
         rank = clean(row.get("career"))
         node_rank = text_of(preferred(soup, self.selectors["title"]))
         match = RANK.search(rank) or RANK.search(node_rank)
-        if department:
+        if department and not supplement:
             title = text_of(preferred(soup, ".arti_title, .teacher-name, .news_title"))
             if title and re.fullmatch(r"[\u3400-\u9fffA-Za-z·\s（）()]{2,28}", title):
                 name = title
@@ -880,7 +927,7 @@ class FacultyCollector(BaseCollector):
             if len(name) < 2:
                 raise ValueError("名录未提供可核对的教师姓名")
         stated_role = rank or node_rank
-        rank = match.group() if match else profile_rank(body, name)
+        rank = rank_override if supplement else match.group() if match else profile_rank(body, name)
         title_note = None if rank or not stated_role else f"主页职务：{stated_role}"
         email_node = body.select_one(self.selectors["email"])
         email = EMAIL.search(email_node.get("href", "") if email_node else text_of(body))

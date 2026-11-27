@@ -156,7 +156,22 @@ $env:LENS_API_TOKEN = [PSCredential]::new('lens', $token).GetNetworkCredential()
 - 科技园服务保留正文、章节与公开图片。企业技术特色要求报道中有明确的主营表述，培训通知的活动描述留在原文。[科技园官网](https://kjy.ecnu.edu.cn/)
 - 科技处公示同步填充专利和学院项目。专利号优先去重，原文未披露号码时使用规范化专利名。正文没有学院时，用本地唯一同名师资关联，归属不明确的留待审核。跳转到身份认证的公示跳过。[科技处信息公示](https://kjc.ecnu.edu.cn/tgzh/list.htm)
 - 扶持政策来自科技园的政策和申报公告。按公开的申报截止日标注有效性，截止日缺乏明确依据时留空。原文 HTML 自动保存，公开 PDF/Word 直链进入附件归档。二维码或小程序给出的附件线索随原文和政策附件字段保留。市科委、普陀区政府与上海市政府候选网页在直连探测时返回 HTTP 403。[园区政策栏目](https://kjy.ecnu.edu.cn/47074/list.htm) · [园区信息公告](https://kjy.ecnu.edu.cn/47068/list.htm)
-- 扩展接口位于 `app/enrich.py`。后续可实现 `BaseEnricher` 并传入 `RunManager(db, enricher=...)`。扩展器只补充空字段，写入仍遵循字段级锁。当前运行器采用默认参数，采集没有大模型 API 依赖。
+
+## 师资画像补全
+
+师资表按单位范围和画像状态筛选。「空壳」指职称、联系邮箱、研究方向关键词、研究方向详述和代表性成果全部留空。可按有无已关联论文或专利再筛一层。「导出当前师资表」沿用页面搜索、审核、单位和画像筛选。
+
+```powershell
+.\.venv\Scripts\python.exe cli.py enrich --bare-only --dry-run
+.\.venv\Scripts\python.exe cli.py enrich --bare-only --mode offline
+.\.venv\Scripts\python.exe cli.py enrich --kind papers --mode llm --limit 10 --dry-run
+```
+
+离线模式根据已关联的本地论文和专利整理教师的空白研究方向和代表性成果。重复传 `--id` 可指定多条记录。可选模型模式使用 `LLM_API_BASE`（如兼容服务的 `https://example.com/v1`）、`LLM_API_KEY`、`LLM_MODEL`，仅在明确调用时发送整理所需的成果信息。模型可整理空白的师资研究方向详述或根据论文摘要补空白的「解决的核心问题」，每批最多 50 条。日常采集仍独立运行。
+
+工作台后端的 `POST /api/enrich/faculty` 和 `POST /api/enrich/papers` 接受 JSON，字段包括 `ids`、`limit`、`mode`、`bare_only` 和 `dry_run`。默认预览，传 `dry_run: false` 执行写入。师资回填保留职称、邮箱、人工锁与审核状态。
+
+OpenAlex 历史采集可逐年指定，如 `run --source ecnu_openalex_papers --sync-strategy publication --publication-year 2023 --max-papers 200`。指定年份与日常发表窗口分开保存游标。
 
 ## Excel 批量导入
 

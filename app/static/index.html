@@ -259,6 +259,21 @@
                   <option v-for="item in reviews" :key="item" :value="item">{{ statusName(item) }}</option>
                 </select>
               </label>
+              <template v-if="kind === 'faculty'">
+                <label class="inline-field">单位范围
+                  <select v-model="unitScope" @change="offset = 0; loadRecords()">
+                    <option value="all">全部单位</option><option value="academic">仅教学科研院系</option>
+                  </select>
+                </label>
+                <label class="inline-field">画像状态
+                  <select v-model="profileState" @change="offset = 0; loadRecords()">
+                    <option value="all">全部</option><option value="complete">非空壳</option>
+                    <option value="bare">空壳</option><option value="bare_with_outputs">空壳且有产出</option>
+                    <option value="bare_no_outputs">空壳且无产出</option>
+                  </select>
+                </label>
+                <button type="button" class="button" @click="download('xlsx', true)">导出当前师资表</button>
+              </template>
               <button v-if="hasLibraryFilter" type="button" class="text-button muted" @click="clearLibraryFilters">清空筛选</button>
               <button type="button" class="text-button muted" @click="openTombstones">重采拦截</button>
             </div>
@@ -292,7 +307,7 @@
               </tr></tbody>
             </table>
           </div>
-          <div v-else class="empty"><p>{{ query || review ? '没有匹配的记录' : '该知识库暂无记录' }}</p>
+          <div v-else class="empty"><p>{{ hasLibraryFilter ? '没有匹配的记录' : '该知识库暂无记录' }}</p>
             <button v-if="hasLibraryFilter" class="button" @click="clearLibraryFilters">清空筛选条件</button>
           </div>
           <div class="table-foot">

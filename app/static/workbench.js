@@ -68,7 +68,8 @@ Vue.createApp({
       sources: [], runs: [], activeRun: null, runInfo: null, runLogs: [], polling: false, startingSources: [],
       library: "services", kind: "services", query: "", review: "", reviews: ["pending", "approved", "ignored"],
       offset: 0, records: blankList(), excelKind: "all", exportKind: "services", exportReview: "", exportScope: "all",
-      selectedRecords: [], appliedFilter: {}, strictExport: false, reviewingBulk: false,
+      selectedRecords: [], appliedFilter: {}, unitScope: "all", profileState: "all",
+      strictExport: false, reviewingBulk: false,
       importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
       dragImport: false, dragOriginal: false,
       originals: [], uploading: false, related: {},
@@ -195,7 +196,10 @@ Vue.createApp({
     totalPages() { return Math.max(1, Math.ceil((this.records.total || 0) / this.pageSize)); },
     unitCurrentPage() { return Math.floor(this.unitOffset / this.pageSize) + 1; },
     unitTotalPages() { return Math.max(1, Math.ceil((this.unitRecords.total || 0) / this.pageSize)); },
-    hasLibraryFilter() { return Boolean(this.query.trim() || this.review); },
+    hasLibraryFilter() {
+      return Boolean(this.query.trim() || this.review ||
+        this.kind === "faculty" && (this.unitScope !== "all" || this.profileState !== "all"));
+    },
     trendRange() {
       const values = this.dashboard.trend;
       return values?.length ? values[0].date.slice(5) + " 至 " + values.at(-1).date.slice(5) : "";
@@ -317,7 +321,10 @@ Vue.createApp({
     },
     isFieldLocked(name) { return Boolean(this.original?.locked_fields?.includes(name)); },
     lockedFieldCount(item) { return (item.locked_fields || []).filter(k => !k.startsWith("@")).length; },
-    clearLibraryFilters() { this.query = ""; this.review = ""; this.offset = 0; this.loadRecords(); },
+    clearLibraryFilters() {
+      this.query = ""; this.review = ""; this.unitScope = "all"; this.profileState = "all";
+      this.offset = 0; this.loadRecords();
+    },
     async toggleUnit() {
       try {
         const unit = this.activeUnit;
@@ -388,12 +395,21 @@ Vue.createApp({
     },
     chooseLibrary(group) { this.openLibrary(group); },
     chooseKind(kind) { this.kind = kind; this.query = ""; this.offset = 0; this.records = blankList(); this.loadRecords(); },
-    recordPosition() { return JSON.stringify([this.kind, this.query, this.review, this.offset]); },
+    libraryFilters() {
+      const filters = { q: this.query, review: this.review };
+      if (this.kind === "faculty") {
+        filters.unit_scope = this.unitScope;
+        filters.profile_state = this.profileState;
+      }
+      return filters;
+    },
+    recordPosition() { return JSON.stringify([this.kind, this.libraryFilters(), this.offset]); },
     async loadRecords() {
       const requested = this.recordPosition();
+      const filters = this.libraryFilters();
       try {
         const result = await api("records/" + this.kind + "?" + new URLSearchParams({
-          q: this.query, review: this.review, limit: this.pageSize, offset: this.offset,
+          ...filters, limit: this.pageSize, offset: this.offset,
         }));
         if (requested === this.recordPosition()) {
           if (result.total > 0 && !result.items.length && this.offset > 0) {
@@ -403,7 +419,7 @@ Vue.createApp({
           }
           this.records = result;
           this.selectedRecords = [];
-          this.appliedFilter = { q: this.query, review: this.review };
+          this.appliedFilter = filters;
         }
       } catch (err) { this.error = err.message; }
     },
@@ -674,11 +690,11 @@ Vue.createApp({
         this.importBusy = false;
       }
     },
-    async download(path) {
+    async download(path, currentFaculty = false) {
       this.error = "";
       try {
-        const filters = { review: this.exportReview };
-        if (path === "xlsx") filters.kind = this.excelKind;
+        const filters = currentFaculty ? { ...this.libraryFilters(), kind: "faculty" } : { review: this.exportReview };
+        if (path === "xlsx" && !currentFaculty) filters.kind = this.excelKind;
         if (path === "bundle") filters.scope = this.exportScope;
         if (path === "xlsx" || path === "bundle") {
           if (this.strictExport) filters.strict = "true";

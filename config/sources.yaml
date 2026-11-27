@@ -127,6 +127,10 @@ sources:
           - https://polis.ecnu.edu.cn/tl/5?m2=5
           - https://polis.ecnu.edu.cn/tl/9?m2=5
         links: '.team-title a[href*="/t/"]'
+        profile: '#content .entry-content.lq-content'
+        name: '#content .heading-block h3'
+        title: '#content .heading-block > span'
+        named_title: '#content .entry-title a'
       数学科学学院:
         url: https://math.ecnu.edu.cn/faculty.html
         table_rows: 'table.faculty_NewTable tr'
