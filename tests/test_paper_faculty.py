@@ -5,15 +5,131 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
-from app.db import Database, digest, now, paper_faculty, records, snapshots
+from app.db import Database, digest, now, paper_faculty, paper_org, patent_faculty, records, snapshots, sources
 from app.main import create_app
+from app.paper_authors import author_name_updates
+from app.paper_cnki import CNKI, CNKI_KEY
 from app.paper_faculty import OPENALEX, link_faculty_papers
-from app.store import Entry, Unit, sync_units, units, upsert_entry
+from app.store import Entry, Unit, norm, sync_units, units, upsert_entry
 
 
 class PaperFacultyLinks(unittest.TestCase):
+    def school_fixture(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        db = Database(Path(temp.name) / "trial.sqlite3")
+        self.addCleanup(db.engine.dispose)
+        db.initialize()
+        sync_units(db, [Unit("school", "测试校", "学校"),
+                        Unit("optics", "测试物理学院", "学院", "school"),
+                        Unit("bio", "测试生物学院", "学院", "school")])
+        return db, {row["name"]: row["id"] for row in units(db)}
+
+    def test_cnki_uses_unique_local_names_and_independent_coauthors(self):
+        db, unit = self.school_fixture()
+        optics, biology = unit["测试物理学院"], unit["测试生物学院"]
+        with db.write() as conn:
+            conn.execute(sources.insert().values(id=CNKI, label="知网", cron=""))
+
+            def add(kind, key, values, *, dept=None, departments=(), source=None):
+                return upsert_entry(conn, source, Entry(kind, key, values, "", org_id=dept,
+                                                        org_ids=departments), return_id=True)[1]
+
+            teacher, other, peer_a, peer_b, outsider, *_ = [
+                add("faculty", f"f{index}", {"姓名": name}, dept=department)
+                for index, (name, department) in enumerate((("王一", optics), ("王一", biology), ("陈二", optics),
+                    ("孙三", optics), ("赵五", biology), ("李四", optics), ("李四", optics)))
+            ]
+            scoped = add("papers", "direct", {"论文标题": "有院系", "作者": "王一；陈二,赵五、李四"},
+                         departments=(optics,), source=CNKI)
+            unsupported = add("papers", "unscoped", {"论文标题": "无佐证", "作者": "赵五;陌生人"}, source=CNKI)
+            grouped_title = "有合作佐证"
+            inferred = add("papers", CNKI_KEY + digest(norm(grouped_title)),
+                           {"论文标题": grouped_title, "作者": "错误拼写"}, source=CNKI)
+            original = ("SrcDatabase-来源库: 期刊\nTitle-题名: 有合作佐证\n"
+                        "Author-作者: 王一;陈二;孙三;赵五\nOrgan-单位: 华东师范大学\n")
+            stamp = now()
+            conn.execute(snapshots.insert().values(source_id=CNKI, url="urn:cnki:test", request_key="local:test",
+                content_hash=digest(original), content_type="text/plain", http_status=0, fetched_at=stamp,
+                last_seen_at=stamp, content_gzip=gzip.compress(original.encode())))
+            for index, academic in enumerate((peer_a, peer_b)):
+                patent_id = add("patents", f"p{index}", {"专利名称": f"已有发明{index}"}, dept=optics)
+                for faculty_id in (teacher, academic):
+                    conn.execute(patent_faculty.insert().values(patent_id=patent_id, faculty_id=faculty_id,
+                        inventor_name="已有", source_id="test", evidence="patent_unit"))
+
+        preview = link_faculty_papers(db, dry_run=True)
+        self.assertEqual((preview["cnki"]["links"], preview["affiliations"]["filled"]), (3, 1))
+        with db.engine.connect() as conn:
+            self.assertEqual(conn.execute(select(paper_faculty)).all(), [])
+        link_faculty_papers(db)
+        after = link_faculty_papers(db, dry_run=True)
+        self.assertEqual((after["added"], after["removed"], after["updated"], after["affiliations"]["filled"]), (0, 0, 0, 0))
+        with db.engine.connect() as conn:
+            self.assertEqual({(row.paper_id, row.faculty_id): row.evidence for row in conn.execute(select(paper_faculty))},
+                             {(scoped, teacher): "cnki_unit", (scoped, peer_a): "cnki_unit",
+                              (inferred, teacher): "cnki_coauthors"})
+            self.assertEqual(conn.execute(select(paper_org.c.unit_id).where(paper_org.c.paper_id == inferred)).scalar_one(),
+                             optics)
+            self.assertFalse(conn.execute(select(paper_faculty).where(
+                (paper_faculty.c.paper_id == unsupported) | paper_faculty.c.faculty_id.in_((other, outsider)))).all())
+
+    def test_author_display_preserves_order_foreign_names_and_doubtful_matches(self):
+        linked = [(1, "Yang Chen", "陈阳"), (2, "Hai-Bo Yang", "杨海波"), (3, "Fang Zhiwei", "方致伟"),
+                  (4, "John Author", "John Author"), (5, "Z. Wang", "王卓"), (6, "Z. Wang", "王哲")]
+        before = {"作者": "Chen, YANG; Hai‐Bo Yang、方致伟 Fang Zhiwei, John Author;Z. Wang;Alice Doe",
+                  "第一作者": "Chen, Yang", "通讯作者/联系人": "HAI-BO YANG、Alice Doe"}
+        revisions, skipped = author_name_updates(before, (), linked)
+        self.assertEqual(revisions, {"作者": "陈阳; 杨海波、方致伟, John Author;Z. Wang;Alice Doe",
+                                     "第一作者": "陈阳", "通讯作者/联系人": "杨海波、Alice Doe"})
+        self.assertEqual(skipped["ambiguous_items"], 1)
+        self.assertEqual(author_name_updates(before | revisions, (), linked)[0], {})
+        repeated = {"作者": "Yang Chen, Yang Chen;Alice Doe", "第一作者": "Yang Chen"}
+        revisions, skipped = author_name_updates(repeated, (), linked)
+        self.assertEqual((revisions, skipped["ambiguous_items"]), ({}, 3))
+        revisions, skipped = author_name_updates(before, ("第一作者",), linked)
+        self.assertNotIn("第一作者", revisions)
+        self.assertEqual(skipped["locked_items"], 1)
+
+    def test_author_display_survives_paper_upsert_without_creating_locks(self):
+        db, unit = self.school_fixture()
+        optics = unit["测试物理学院"]
+        table = records["papers"]
+        values = {"论文标题": "Optical Design", "作者": "Yue Li,Jane Doe", "第一作者": "Yue Li",
+                  "通讯作者/联系人": "Yue Li"}
+        entry = Entry("papers", "openalex:W15", values, "https://openalex.org/W15")
+        with db.write() as conn:
+            _, teacher = upsert_entry(conn, "ecnu_faculty", Entry("faculty", "teacher", {"姓名": "李玥"},
+                                                               "", org_id=optics), return_id=True)
+            _, paper = upsert_entry(conn, OPENALEX, entry, return_id=True)
+            author = {"raw_author_name": "Yue Li", "author": {"id": "A15"},
+                      "affiliations": [{"raw_affiliation_string": "华东师范大学测试物理学院"}]}
+            data = json.dumps({"results": [{"id": "W15", "authorships": [author]}]})
+            stamp = now()
+            conn.execute(snapshots.insert().values(source_id=OPENALEX, url="https://api.openalex.org/works",
+                request_key=digest("works"), content_hash=digest(data), content_type="application/json",
+                http_status=200, fetched_at=stamp, last_seen_at=stamp, content_gzip=gzip.compress(data.encode())))
+            conn.execute(update(table).where(table.c.id == paper).values(
+                locked_fields=["通讯作者/联系人"], is_manual_locked=True, review_status="approved"))
+        self.assertEqual(link_faculty_papers(db, dry_run=True)["author_names"]["updated"], 1)
+        with db.engine.connect() as conn:
+            self.assertEqual(conn.scalar(select(table.c["values"]).where(table.c.id == paper))["作者"], "Yue Li,Jane Doe")
+        self.assertEqual(link_faculty_papers(db)["author_names"]["updated"], 1)
+        with db.write() as conn:
+            self.assertEqual(upsert_entry(conn, OPENALEX, entry), "skipped")
+            refreshed = Entry("papers", entry.key, values | {"发表年份": 2026}, entry.url)
+            self.assertEqual(upsert_entry(conn, OPENALEX, refreshed), "updated")
+            row = conn.execute(select(table).where(table.c.id == paper)).mappings().one()
+            self.assertEqual(row["values"]["作者"], "李玥,Jane Doe")
+            self.assertEqual(row["values"]["第一作者"], "李玥")
+            self.assertEqual(row["values"]["通讯作者/联系人"], "Yue Li")
+            self.assertEqual((row["locked_fields"], row["is_manual_locked"], row["review_status"]),
+                             (["通讯作者/联系人"], True, "approved"))
+            self.assertEqual(conn.scalar(select(paper_faculty.c.faculty_id)), teacher)
+        self.assertEqual(link_faculty_papers(db, dry_run=True)["author_names"]["updated"], 0)
+
     def test_links_use_author_affiliation_and_preserve_existing_records(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

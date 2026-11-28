@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import select, update
@@ -59,6 +60,91 @@ class SchoolCompletion(unittest.TestCase):
                 self.assertEqual(values["研究方向详述"], "区域政治")
                 fallback = collector.supplement_values({"name": "材料学院"}, {"title": "张老师"}, html.encode(), {})
                 self.assertEqual(fallback["职称"], expected)
+
+    def test_faculty_profile_reads_history_section_labels_and_obfuscated_email(self):
+        context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})
+        collector = FacultyCollector(context)
+        page = BeautifulSoup("""
+            <div class="wp_articlecontent">
+              <li>职称：副教授</li><li>邮箱：wang#history.example.edu.cn</li>
+              <h4>专业方向</h4><ul><li><p>历史文献学/史学理论</p></li><li>中国近现代史学史</li></ul>
+              <h4>开设课程</h4><p>历史文献学专题</p>
+              <h4>主要成果</h4><p>1、《地方档案研究》</p><p>2、《近现代史学史》</p>
+            </div>""", "lxml")
+        values = collector.profile_values(page, {"title": "王老师"}, "历史学系", department=True)
+        self.assertEqual(values["研究方向详述"], "历史文献学/史学理论\n中国近现代史学史")
+        self.assertEqual(values["研究方向关键词"], "历史文献学,史学理论,中国近现代史学史")
+        self.assertEqual(values["代表性成果"], "1、《地方档案研究》\n2、《近现代史学史》")
+        self.assertEqual(values["联系邮箱"], "wang@history.example.edu.cn")
+        unlabeled = BeautifulSoup("<main><p>项目编号 wang#history.example.edu.cn</p></main>", "lxml")
+        self.assertIsNone(collector.profile_values(unlabeled, {"title": "王老师"}, "历史学系")["联系邮箱"])
+
+    def test_faculty_profile_reads_formatted_paragraphs_and_respects_section_boundaries(self):
+        context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})
+        collector = FacultyCollector(context)
+        page = BeautifulSoup("""
+            <div class="wp_articlecontent">
+              <p><span><strong>研究领域：</strong></span></p>
+              <p>行政法、政府信息公开制度</p><p><b>开设课程</b></p><p>比较行政法专题</p>
+              <p><strong>学术成果</strong></p><p>一、专著</p>
+              <p>《行政法专题研究》，某大学出版社，2024年。</p>
+              <p><b>论文</b></p><p>《政府信息公开》，《法学研究》2025年第2期。</p>
+              <p><b>科研项目</b></p><p>2026 年主持某项目</p>
+            </div>""", "lxml")
+        values = collector.profile_values(page, {"title": "王老师"}, "法学院", department=True)
+        self.assertEqual(values["研究方向详述"], "行政法、政府信息公开制度")
+        self.assertIn("行政法专题研究", values["代表性成果"])
+        self.assertIn("政府信息公开》", values["代表性成果"])
+        self.assertNotIn("主持某项目", values["代表性成果"])
+
+    def test_faculty_profile_collects_distinct_publication_sections(self):
+        context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})
+        collector = FacultyCollector(context)
+        page = BeautifulSoup("""
+            <main><div><h4>著作</h4><ul><li>《历史文献整理》，2024年。</li></ul></div>
+            <div><h4>学术论文</h4><ul><li>《地方史资料研究》，2025年。</li></ul></div>
+            <p><strong>研究方向</strong></p></main>""", "lxml")
+        values = collector.profile_values(page, {"title": "王老师"}, "历史学系", department=True)
+        self.assertIsNone(values["研究方向详述"])
+        self.assertEqual(values["代表性成果"], "《历史文献整理》，2024年。\n《地方史资料研究》，2025年。")
+
+    def test_campus_profile_recovers_keywords_and_publications_from_biography(self):
+        context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})
+        collector = FacultyCollector(context)
+        page = BeautifulSoup("""
+            <div class="mainbox wp_articlecontent">
+              <div class="tt"><h3 class="tit">个人简介</h3></div>
+              <div class="con"><p>曾获教学奖，目前主要从事声乐教学。</p>
+                <p><b>主要学术论文如下：</b></p>
+                <p>1. 歌剧教学研究，《音乐艺术》，2025年。</p></div>
+              <div class="tt"><h3 class="tit">研究方向</h3></div>
+              <div class="con"><p>主要研究方向：晚清民国词学与女性文学研究。</p></div>
+              <div class="tt"><h3 class="tit">学术成果</h3></div><div class="con"><p></p></div>
+            </div>""", "lxml")
+        values = collector.profile_values(page, {"title": "李老师"}, "音乐学院")
+        self.assertEqual(values["研究方向关键词"], "晚清民国词学与女性文学研究")
+        self.assertEqual(values["代表性成果"], "1. 歌剧教学研究，《音乐艺术》，2025年。")
+
+    def test_department_publications_survive_heading_tags_and_stop_at_projects(self):
+        context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})
+        collector = FacultyCollector(context)
+        page = BeautifulSoup("""
+            <div class="wp_articlecontent">
+              <p>研究领域</p><p>比较政治</p>
+              <p>荣誉与获奖</p><p>2023年教学奖</p>
+              <p>著作及部分参考</p><p>专著：《区域治理》，大学出版社，2020年。</p>
+              <p>近年来的主要学术研究成果:</p><p>《公共政策研究》，2022年。</p>
+              <h3>《国际组织研究》，2024年。</h3><p>《当代比较政治》，2025年。</p>
+              <p>主持并参加的各类科研项目：</p><p>1. 主持某科研项目《公共政策》。</p>
+            </div>""", "lxml")
+        values = collector.profile_values(page, {"title": "赵老师"}, "政治学系", department=True)
+        self.assertEqual(values["研究方向详述"], "比较政治")
+        results = values["代表性成果"]
+        self.assertEqual(results.count("区域治理"), 1)
+        self.assertIn("国际组织研究", results)
+        self.assertIn("当代比较政治", results)
+        self.assertNotIn("主要学术研究成果", results)
+        self.assertNotIn("主持某科研项目", results)
 
     def academic_fixture(self):
         with self.db.write() as conn:
@@ -133,6 +219,43 @@ class SchoolCompletion(unittest.TestCase):
                 return_value=fake({"研究方向详述": "关联成果涉及潮汐泥沙输运与图像分割。"})):
             profile = enrich_records(self.db, kind="faculty", mode="llm", ids=[linked])
         self.assertEqual(profile["items"][0]["values"]["研究方向详述"], "关联成果涉及潮汐泥沙输运与图像分割。")
+
+    def test_deepseek_paper_enrichment_asks_for_the_problem_without_the_solution(self):
+        _, _, _, _, paper = self.academic_fixture()
+        config = {"LLM_API_BASE": "https://api.deepseek.com", "LLM_API_KEY": "test-key",
+                  "LLM_MODEL": "deepseek-flash"}
+        question = "如何量化潮汐条件下的泥沙输运？"
+
+        def respond(request, effort, max_tokens):
+            self.assertEqual(request.url.path, "/chat/completions")
+            payload = json.loads(request.content)
+            self.assertEqual(payload["thinking"], {"type": "enabled"})
+            self.assertEqual(payload["reasoning_effort"], effort)
+            self.assertEqual(payload["max_tokens"], max_tokens)
+            self.assertNotIn("temperature", payload)
+            prompt = payload["messages"][0]["content"]
+            self.assertIn("提出 X 来解决 Y", prompt)
+            self.assertIn("保留被评价对象、主要对照和评价目的", prompt)
+            self.assertIn("不把疾病诊断、筛查或治疗前景写进问题", prompt)
+            self.assertIn("证据梳理或历史回顾", prompt)
+            self.assertIn("证据不足时返回空对象", prompt)
+            return httpx.Response(200, json={"choices": [{
+                "message": {"content": json.dumps({"解决的核心问题": question})}}]})
+
+        for setting, effort, max_tokens in (("", "low", 1800), ("high", "high", 4096)):
+            with self.subTest(effort=effort):
+                transport = httpx.MockTransport(lambda request: respond(request, effort, max_tokens))
+                client = httpx.Client(transport=transport)
+                with patch.dict("os.environ", config | {"LLM_PAPER_REASONING_EFFORT": setting}), patch(
+                        "app.enrich.httpx.Client", return_value=client):
+                    preview = enrich_records(self.db, kind="papers", mode="llm", ids=[paper], dry_run=True)
+                self.assertEqual(preview["items"][0]["values"], {"解决的核心问题": question})
+        with patch.dict("os.environ", config | {"LLM_PAPER_REASONING_EFFORT": "unknown"}):
+            with self.assertRaisesRegex(ValueError, "只支持 low 或 high"):
+                enrich_records(self.db, kind="papers", mode="llm", ids=[paper], dry_run=True)
+        with self.db.engine.connect() as conn:
+            self.assertFalse(conn.scalar(select(records["papers"].c["values"])
+                                        .where(records["papers"].c.id == paper)).get("解决的核心问题"))
 
     def test_enrichment_restores_compound_openalex_labels_and_discards_fragments(self):
         for keywords, expected in (

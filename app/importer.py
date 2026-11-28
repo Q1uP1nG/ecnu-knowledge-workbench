@@ -1,3 +1,4 @@
+import os
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -18,7 +19,7 @@ from .db import digest, org, paper_keys, patent_keys, records
 from .export import GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import DATES, RESEARCH, SPECS, clean_values
-from .store import doi_key, find_patent, unit_links, write_record
+from .store import Conflict, doi_key, find_patent, unit_links, write_record
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_EXPANDED_BYTES = 150 * 1024 * 1024
@@ -30,6 +31,15 @@ STATS = ("will_insert", "will_update", "will_skip")
 
 class RollbackImport(Exception):
     pass
+
+
+def excel_import_write_enabled():
+    return os.environ.get("KB_ENABLE_EXCEL_IMPORT_WRITES") == "1"
+
+
+def require_excel_import_write_enabled():
+    if not excel_import_write_enabled():
+        raise Conflict("Excel 批量入库已暂时封存，可使用预检查看预计改动")
 
 
 @dataclass
@@ -370,6 +380,8 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
 
 
 def import_xlsx(db, stream, *, dry_run=True, review_status="pending", overwrite_review=False):
+    if not dry_run:
+        require_excel_import_write_enabled()
     if review_status not in {"pending", "approved"}:
         raise ValueError("导入审核状态须为待审核或已通过")
     errors = []

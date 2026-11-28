@@ -41,8 +41,26 @@ INCIDENTAL_RANK = re.compile(
     r"(?:曾任|曾兼任)[^，,。；;]{0,28}$|(?:兼职|客座|访问|外国人|博士后|责任|实习)\s*$"
 )
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", re.ASCII)
-RESEARCH = re.compile(r"研究方向|研究领域|研究兴趣|Research (?:Interests?|Areas?)", re.I)
-RESULTS = re.compile(r"代表性成果|代表性论文|代表论文|代表著作|科研成果|学术成果|Selected Publications", re.I)
+OBFUSCATED_EMAIL = re.compile(
+    r"(?:电子邮箱|邮箱|E-?mail)\s*[：:]\s*([\w.+-]+)\s*[#＃]\s*([\w.-]+\.[A-Za-z]{2,})", re.I | re.ASCII
+)
+RESEARCH = re.compile(r"研究方向|研究领域|研究兴趣|Research (?:Interests?|Areas?)|^专业方向[：:]?$", re.I)
+RESULTS = re.compile(r"代表性成果|代表性论文|代表论文|代表著作|科研成果|学术成果|Selected Publications|^主要成果[：:]?$", re.I)
+RESEARCH_LABEL = r"(?:主要)?(?:研究方向|研究领域|研究兴趣|专业方向|科研方向|学术专长)|Research (?:Interests?|Areas?)"
+RESULTS_LABEL = (r"(?:主要|近期|代表性|学术|发表|期刊|会议)?(?:论文|成果|论著|著作)|科研成果|"
+                 r"(?:近年来的)?主要学术(?:研究成果|论文(?:如下)?)|"
+                 r"著作及部分参考|古籍整理著作|编著或教材|所著论述|报刊及媒体论文|"
+                 r"专著(?:与参编著作、教材|和译著)?|译著|著作书籍|计算机会议论文|近期发表|学术发表|"
+                 r"(?:(?:selected|recent) )?publications")
+INLINE_RESEARCH = re.compile(rf"^(?:{RESEARCH_LABEL})\s*[：:]\s*(\S.*)$", re.I)
+INLINE_RESULTS = re.compile(rf"^(?:{RESULTS_LABEL})\s*[：:]\s*(\S.*)$", re.I)
+STANDALONE_RESEARCH = re.compile(rf"(?:{RESEARCH_LABEL})", re.I)
+STANDALONE_RESULTS = re.compile(rf"(?:{RESULTS_LABEL})", re.I)
+BLOCK_HEADING = re.compile(r"^h[1-6]$")
+RESULTS_EVIDENCE = re.compile(
+    r"(?:19|20)\d{2}|《[^》]{2,}》|doi\s*:|\b(?:journal|proceedings|vol\.|pp\.)|"
+    r"出版社|出版|发表|卷[，,]|第\s*\d+\s*期", re.I
+)
 OTHER_SECTION_HEADING = re.compile(
     r"(?:个人简介|教育经历|工作经历|社会兼职|学术兼职|教学(?:工作|经历)|招生(?:与培养|招聘|信息|要求)?|"
     r"联系方式|(?:团队|实验室|课题组)成员|新闻动态|新闻|"
@@ -59,14 +77,28 @@ RESEARCH_END_HEADING = re.compile(
     re.I,
 )
 OTHER_SECTION_PREFIX = re.compile(r"^(?:学习和工作经历|教育经历|工作经历|联系方式)\s*[：:]")
+SECTION_BOUNDARY = re.compile(
+    r"(?:教育背景|教育(?:与)?工作经历|工作与研究经历|学术经历|学术兼职|社会兼职|个人资料|基本情况|开设课程|"
+    r"开授课程|教授课程|所教课程|主讲课程|教学|主要教学活动|科研项目|研究项目|主持(?:科研)?项目|"
+    r"主持并参加的各类科研项目|参与项目|在研项目|项目经历|"
+    r"(?:主持|参与|科研|主要)(?:科研)?课题|荣誉(?:与获奖|及奖励)|科研获奖|学术荣誉|获奖情况|实验室信息|"
+    r"招生信息|加入我们|联系方式|(?:联系|电子)?邮箱|Email|联系电话|办公地址|研究标签)", re.I
+)
+PROFILE_NONRESEARCH = re.compile(
+    r"^(?:(?:19|20)\d{2}(?:\s*[.．年]\s*\d{1,2}\s*月?)?\s*[-－—–至~～]|"
+    r"教育\s*(?:与\s*)?工\s*作\s*经\s*历|\[?\d{1,3}[.．、）)\]]\s*[A-Z][A-Za-z .-]{3,},|"
+    r"(?:主持|参与).{0,32}(?:项目|课题|基金)|[\u3400-\u9fff]{2,35}(?:学会|协会|研究会).{0,18}(?:理事|委员|会长|秘书长))"
+)
+PROJECT_ONLY = re.compile(r"^(?:\d+[、.．]\s*)?(?:主持|参与|承担|(?:国家|国)社科|教育部项目).{0,60}(?:项目|课题|基金)")
 RECRUITMENT_LINE = re.compile(
     r"^(?:(?:updated|更新)\s*20\d{2}\s*[：:]\s*)?"
     r"(?:招收\s*(?:20\d{2}\s*级\s*)?(?:本科生|硕士生|博士生|研究生)|欢迎[^。！？]{0,55}(?:报考|申请)|非常欢迎)",
     re.I,
 )
 KEYWORD_LEAD = re.compile(
-    r"^(?:近年来(?:的)?研究兴趣主要涉及|研究兴趣主要涉及|目前主要研究|一直致力于|主要从事|主要研究|"
-    r"具体方向涉及|重点关注|依托[^，,；;。]{0,35}?团队|(?:主要)?(?:研究方向|研究兴趣|研究领域))\s*(?:[：:]|为|包括)?\s*"
+    r"^(?:近年来(?:的)?研究兴趣主要涉及|研究兴趣主要涉及|(?:主要)?(?:研究方向|研究兴趣|研究领域)|"
+    r"目前主要研究|一直致力于|主要从事|主要研究|具体方向涉及|重点关注|"
+    r"依托[^，,；;。]{0,35}?团队)\s*(?:[：:]|为|包括)?\s*"
 )
 
 
@@ -171,7 +203,9 @@ def supplement_rank(body, name, stated_role):
 
 def research_keywords(research):
     keywords = []
-    for term in re.split(r"[、，,；;。\n]|(?<=\S)\s*聚焦\s*(?=\S)|(?<=的研究)(?:\s*[（(]\s*|\s+(?=[\u3400-\u9fff]))", research):
+    separator = (r"[、，,；;。\n]|(?<=[\u3400-\u9fff])[/／](?=[\u3400-\u9fff])"
+                 r"|(?<=\S)\s*聚焦\s*(?=\S)|(?<=的研究)(?:\s*[（(]\s*|\s+(?=[\u3400-\u9fff]))")
+    for term in re.split(separator, research):
         term = KEYWORD_LEAD.sub("", clean(term).lstrip("·•- "))
         term = re.sub(r"^(?:[（(]\d+[)）]|\d+[.、．)]|[①-⑳]|[一二三四五六七八九十]+、)\s*", "", term)
         term = KEYWORD_LEAD.sub("", balanced_brackets(term).strip())
@@ -190,6 +224,7 @@ def research_keywords(research):
 
 def subsection_text(nodes, *, research):
     parts = []
+    seen = set()
     for node in nodes:
         text = text_of(node)
         if not text:
@@ -198,8 +233,66 @@ def subsection_text(nodes, *, research):
         if OTHER_SECTION_HEADING.fullmatch(label) or OTHER_SECTION_PREFIX.match(text) or (
                 research and (RESEARCH_END_HEADING.fullmatch(label) or RECRUITMENT_LINE.match(text))):
             break
-        parts.append(text)
+        if text not in seen:
+            seen.add(text)
+            parts.append(text)
     return parts
+
+
+def section_label(text):
+    label = re.sub(r"^(?:[一二三四五六七八九十]+[、.．]|\d{1,2}[、.．]|[（(][一二三四五六七八九十\d]+[）)])\s*",
+                   "", text.strip(" \t：:【】")).strip()
+    label = re.sub(r"\s*[（(][^（）()]{1,20}(?:作者|节选|部分)[）)]$", "", label)
+    return re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", label)
+
+
+def adjacent_section(node, *, research):
+    parts = []
+    for sibling in node.find_next_siblings():
+        if BLOCK_HEADING.fullmatch(sibling.name) and (research or not text_of(sibling).startswith("《")):
+            break
+        for block in sibling.select("li, p") or [sibling]:
+            text = text_of(block)
+            label = section_label(text)
+            label_prefix = section_label(re.split(r"[：:]", text, maxsplit=1)[0])
+            if (SECTION_BOUNDARY.fullmatch(label_prefix) or OTHER_SECTION_HEADING.fullmatch(label_prefix)
+                    or STANDALONE_RESEARCH.fullmatch(label_prefix)):
+                return list(dict.fromkeys(parts))
+            if research and (STANDALONE_RESULTS.fullmatch(label_prefix) or RESEARCH_END_HEADING.fullmatch(label)
+                             or RECRUITMENT_LINE.match(text) or PROFILE_NONRESEARCH.match(text)
+                             or RESULTS_EVIDENCE.search(text) and "《" in text):
+                return list(dict.fromkeys(parts))
+            if text and not STANDALONE_RESULTS.fullmatch(label):
+                parts.append(text)
+    return list(dict.fromkeys(parts))
+
+
+def expanded_sections(body, *, want_research, want_results):
+    research, results = "", {}
+    for node in body.select("h1, h2, h3, h4, h5, h6, p, dt, td"):
+        if node.find(["p", "td", "dt"], recursive=True):
+            continue
+        text = text_of(node)
+        label = section_label(text)
+        if want_research and not research:
+            if match := INLINE_RESEARCH.fullmatch(text):
+                research = match[1]
+            elif STANDALONE_RESEARCH.fullmatch(label):
+                parts = adjacent_section(node, research=True)
+                if parts:
+                    research = "\n".join(parts)
+        if want_results:
+            if match := INLINE_RESULTS.fullmatch(text):
+                parts = [match[1], *adjacent_section(node, research=False)]
+            elif STANDALONE_RESULTS.fullmatch(label):
+                parts = adjacent_section(node, research=False)
+            else:
+                continue
+            if any(RESULTS_EVIDENCE.search(part) and not PROJECT_ONLY.match(part) for part in parts):
+                for part in parts:
+                    inline = INLINE_RESULTS.fullmatch(part)
+                    results.setdefault(inline[1] if inline else part, part)
+    return research, "\n".join(results.values())
 
 
 def unit_type(name, group=""):
@@ -930,7 +1023,11 @@ class FacultyCollector(BaseCollector):
         rank = rank_override if supplement else match.group() if match else profile_rank(body, name)
         title_note = None if rank or not stated_role else f"主页职务：{stated_role}"
         email_node = body.select_one(self.selectors["email"])
-        email = EMAIL.search(email_node.get("href", "") if email_node else text_of(body))
+        email = EMAIL.search(email_node.get("href", "")) if email_node else None
+        if not email:
+            contact_text = text_of(body)
+            obfuscated = OBFUSCATED_EMAIL.search(contact_text)
+            email = EMAIL.fullmatch("@".join(obfuscated.groups())) if obfuscated else EMAIL.search(contact_text)
         research, results = self.section_values(body)
         return {
             "姓名": name, "职称": rank, "所属学院/系": unit_name, "研究方向详述": research or None,
@@ -969,4 +1066,7 @@ class FacultyCollector(BaseCollector):
                 if match:
                     research = match.group(1)
                     break
+        if not research or not results:
+            extra_research, extra_results = expanded_sections(body, want_research=not research, want_results=not results)
+            research, results = research or extra_research, results or extra_results
         return research, results

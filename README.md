@@ -126,6 +126,8 @@ Lens Scholar 补充源使用同一凭据，账户需开通 Scholar API。它按 
 
 单独采集论文或教师时，可用下列命令手动刷新。打开教师或论文的详情即可查阅关联记录及匹配依据。
 
+知网手工题录也纳入离线关联。有署名院系时按院系内唯一中文姓名匹配。无署名院系时，需有至少两位同院系同篇作者与候选教师的既有合作记录作佐证。刷新时也会将已核实教师在论文中的署名统一为档案里的中文名，保留合作者原名和手工锁。OpenAlex 和 Lens 仍使用原始快照建立关联。
+
 Lens 专利的院系由离线关联依据论文、研究领域和合作证据回填。核查单件专利时，可向 `link-faculty-patents` 传入 `--patent-code P001`，多个编号可重复传入。
 
 ```powershell
@@ -171,11 +173,15 @@ $env:LENS_API_TOKEN = [PSCredential]::new('lens', $token).GetNetworkCredential()
 
 离线模式根据已关联的本地论文和专利整理教师的空白研究方向和代表性成果。重复传 `--id` 可指定多条记录。可选模型模式使用 `LLM_API_BASE`（如兼容服务的 `https://example.com/v1`）、`LLM_API_KEY`、`LLM_MODEL`，仅在明确调用时发送整理所需的成果信息。模型可整理空白的师资研究方向详述或根据论文摘要补空白的「解决的核心问题」，每批最多 50 条。日常采集仍独立运行。
 
+使用 DeepSeek 官方 API 和 `deepseek-flash` 整理论文时，推理强度默认 `low`。可在启动工作台或运行 CLI 前设置 `LLM_PAPER_REASONING_EFFORT=high`。在 PowerShell 中使用 `$env:LLM_PAPER_REASONING_EFFORT = 'high'`。
+
 工作台后端的 `POST /api/enrich/faculty` 和 `POST /api/enrich/papers` 接受 JSON，字段包括 `ids`、`limit`、`mode`、`bare_only` 和 `dry_run`。默认预览，传 `dry_run: false` 执行写入。师资回填保留职称、邮箱、人工锁与审核状态。
 
 OpenAlex 历史采集可逐年指定，如 `run --source ecnu_openalex_papers --sync-strategy publication --publication-year 2023 --max-papers 200`。指定年份与日常发表窗口分开保存游标。
 
 ## Excel 批量导入
+
+批量入库当前默认封存。工作台和 CLI 可预检，预检结果不会保存到工作库。需要恢复写入时，在启动工作台或运行导入命令的终端显式设置 `KB_ENABLE_EXCEL_IMPORT_WRITES=1`。PowerShell 可用 `$env:KB_ENABLE_EXCEL_IMPORT_WRITES = '1'`。
 
 工作台「导入与导出」可下载四张工作表的空白标准模板，也可上传编辑过的导出工作簿。支持仅保留需导入的工作表或科研分区。科研成果可在分区表头右侧加「院系」列，师资也可直接填写「所属学院/系」。老师的内部联络手机号可填在备注。
 

@@ -321,10 +321,14 @@
       <template v-if="page === 'export'">
         <section class="panel import-panel">
           <div class="panel-head">
-            <div><h2>Excel 批量导入</h2><p>支持标准模板、精简单表及编辑后的导出文件。空白单元格保留原值，遇错整批回滚。</p></div>
+            <div><h2>Excel 批量导入</h2>
+              <p v-if="importPolicy.can_write">确认导入可新增记录，也可用工作簿里的非空值更新匹配到的记录。空白单元格保留原值，遇错整批回滚。</p>
+              <p v-else-if="importPolicy.can_preview">批量入库已暂时封存。可下载模板、预检文件，预检结果不会保存到工作库。</p>
+              <p v-else>当前页面仅可下载导入模板。</p>
+            </div>
             <a class="button" href="/api/import/template" download>下载标准模板</a>
           </div>
-          <div class="export-body">
+          <div v-if="importPolicy.can_preview" class="export-body">
             <label class="import-dropzone" :class="{ dragging: dragImport, 'has-file': !!importFile }"
                    @dragenter.prevent="dragImport = true" @dragover.prevent="dragImport = true"
                    @dragleave.prevent="dragImport = false"
@@ -334,21 +338,21 @@
               <svg class="drop-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <div class="drop-copy">
                 <strong>{{ importFile ? importFile.name : '点击选择或将 .xlsx 工作簿拖放到此处' }}</strong>
-                <small>{{ importFile ? '点击可重新选择文件 · 建议先执行预检再确认写入' : '支持完整 4 表工作簿或单张科研分区表（最大 25 MiB）' }}</small>
+                <small>{{ importFile ? '点击可重新选择文件' : '支持完整 4 表工作簿或单张科研分区表（最大 25 MiB）' }}</small>
               </div>
               <button v-if="importFile && !importBusy" type="button" class="text-button muted" @click.prevent="chooseImportFile(null)">清除</button>
             </label>
             <div class="import-controls">
-              <label class="inline-field">新记录审核状态
+              <label v-if="importPolicy.can_write" class="inline-field">新记录审核状态
                 <select v-model="importReview" :disabled="importBusy" @change="importResult = null">
                   <option value="pending">待审核</option><option value="approved">已通过</option>
                 </select>
               </label>
-              <label class="checkbox"><input type="checkbox" v-model="overwriteReview" :disabled="importBusy"
+              <label v-if="importPolicy.can_write" class="checkbox"><input type="checkbox" v-model="overwriteReview" :disabled="importBusy"
                 @change="importResult = null">同时更改已有记录的审核状态</label>
               <div class="actions import-actions">
                 <button class="button" :disabled="!importFile || importBusy" @click="submitImport(true)">预检文件</button>
-                <button class="button primary" :disabled="importBusy || !importResult?.dry_run || !!importResult.errors.length"
+                <button v-if="importPolicy.can_write" class="button primary" :disabled="importBusy || !importResult?.dry_run || !!importResult.errors.length"
                   @click="submitImport(false)">确认导入</button>
               </div>
             </div>
@@ -356,7 +360,7 @@
             <p v-if="importError" role="alert" class="alert">{{ importError }}</p>
             <div v-if="importResult" class="import-report" aria-live="polite">
               <p class="import-status" :class="importResult.committed ? 'committed' : importResult.errors.length ? 'has-error' : 'ready'">
-                {{ importResult.committed ? '导入完成，已写入工作库' : importResult.errors.length ? '发现 ' + importResult.errors.length + ' 处问题，工作库未写入' : '预检通过，确认无误后点击「确认导入」' }}
+                {{ importResult.committed ? '导入完成，已写入工作库' : importResult.errors.length ? '发现 ' + importResult.errors.length + ' 处问题，工作库未写入' : importPolicy.can_write ? '预检通过，确认无误后点击「确认导入」' : '预检通过，以下为预计改动' }}
               </p>
               <p v-for="(columns, sheet) in importResult.ignored_columns" :key="sheet" class="form-hint">
                 {{ sheet }}已忽略辅助列 {{ columns.join('、') }}

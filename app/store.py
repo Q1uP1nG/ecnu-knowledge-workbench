@@ -11,6 +11,7 @@ from sqlalchemy.dialects.sqlite import insert
 from .db import (attachments, digest, now, org, paper_faculty, paper_keys, paper_org, patent_faculty, patent_keys,
                  records, sequences, tombstones)
 from .errors import NotFound
+from .paper_authors import AUTHOR_FIELDS, author_name_updates, linked_author_names
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import REVIEW, SPECS, clean_values
 
@@ -169,6 +170,11 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
             return (result, found["id"]) if return_id else result
         if not values.get("技术摘要") and previous.get("技术摘要"):
             values.pop("技术摘要", None)
+        if any(values.get(field) for field in AUTHOR_FIELDS):
+            linked = [(faculty_id, credited, name)
+                      for _, faculty_id, credited, name in linked_author_names(conn, found["id"])]
+            revisions, _ = author_name_updates(values, found["locked_fields"], linked)
+            values.update(revisions)
     if entry.kind == "faculty" and found:
         for field in FACULTY_DETAIL_FIELDS:
             if not values.get(field) and found["values"].get(field):

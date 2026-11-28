@@ -71,6 +71,7 @@ Vue.createApp({
       selectedRecords: [], appliedFilter: {}, unitScope: "all", profileState: "all",
       strictExport: false, reviewingBulk: false,
       importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
+      importPolicy: { can_preview: false, can_write: false },
       dragImport: false, dragOriginal: false,
       originals: [], uploading: false, related: {},
       allowRecrawl: false, tombstoneRows: [], tombstoneBusy: false,
@@ -271,6 +272,11 @@ Vue.createApp({
       if (target === "units") await this.loadUnits();
       if (target === "sources") await this.loadSources();
       if (target === "library") await this.loadRecords();
+      if (target === "export") {
+        this.importPolicy = { can_preview: false, can_write: false };
+        try { this.importPolicy = await api("import/status"); }
+        catch (err) { this.error = err.message; }
+      }
     },
     async loadDashboard() {
       try { this.dashboard = await api("dashboard"); } catch (err) { this.error = err.message; }
@@ -667,7 +673,8 @@ Vue.createApp({
       this.importFile = this.importError ? null : file;
     },
     async submitImport(dryRun) {
-      if (!this.importFile || this.importBusy) return;
+      if (!this.importFile || this.importBusy || !this.importPolicy.can_preview ||
+          (!dryRun && !this.importPolicy.can_write)) return;
       this.importBusy = true;
       this.importError = "";
       this.importResult = null;

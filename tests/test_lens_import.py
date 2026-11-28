@@ -1,5 +1,6 @@
 import gzip
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -71,6 +72,7 @@ def one_sheet(name, rows):
 
 class LensAndImport(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict("os.environ", {"KB_ENABLE_EXCEL_IMPORT_WRITES": "1"}))
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "workbench.sqlite3"
@@ -444,6 +446,38 @@ class LensAndImport(unittest.TestCase):
             self.assertEqual(saved.status_code, 200, saved.text)
             self.assertTrue(saved.json()["committed"], saved.text)
         self.assertEqual(self.all("services")[0]["review_status"], "approved")
+
+    def test_excel_writes_are_sealed_by_default_but_preview_still_works(self):
+        with self.db.write() as conn:
+            upsert_entry(conn, None, Entry("papers", "paper", {"论文标题": "已有论文"}, ""))
+        existing = self.all("papers")
+        data = one_sheet(RESEARCH, [("论文",), ("成果编号", "论文标题", "解决的核心问题"),
+                                    (existing[0]["record_code"], "已有论文", "新增内部备注")])
+        file = self.path.parent / "test.xlsx"
+        file.write_bytes(data.getvalue())
+        with patch.dict("os.environ"):
+            os.environ.pop("KB_ENABLE_EXCEL_IMPORT_WRITES", None)
+            with TestClient(create_app(self.path)) as client:
+                status = client.get("/api/import/status").json()
+                self.assertEqual(status, {"can_preview": True, "can_write": False})
+                files = {"file": ("test.xlsx", data.getvalue())}
+                preview = client.post("/api/import/xlsx", files=files)
+                self.assertEqual(preview.status_code, 200)
+                self.assertEqual(preview.json()["tables"]["papers"]["will_update"], 1)
+                self.assertFalse(preview.json()["committed"])
+                sealed = client.post("/api/import/xlsx", files=files,
+                                     data={"dry_run": "false", "overwrite_review": "true"})
+                self.assertEqual(sealed.status_code, 409)
+                self.assertIn("暂时封存", sealed.json()["detail"])
+            unused_db = self.path.parent / "unused.sqlite3"
+            completed = subprocess.run([sys.executable, "cli.py", "--db", str(unused_db), "import",
+                                        "--file", str(file)], cwd=ROOT, capture_output=True,
+                                       text=True, encoding="utf-8", timeout=15,
+                                       env=os.environ | {"PYTHONIOENCODING": "utf-8"})
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("暂时封存", completed.stderr)
+            self.assertFalse(unused_db.exists())
+        self.assertEqual(self.all("papers"), existing)
 
     def test_excel_preview_pinpoints_errors_and_commit_is_atomic(self):
         workbook = Workbook()

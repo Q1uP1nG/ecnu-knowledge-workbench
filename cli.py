@@ -7,7 +7,7 @@ from app.db import Database
 from app.demo import seed
 from app.enrich import enrich_records
 from app.faculty_merge import merge_faculty
-from app.importer import import_xlsx
+from app.importer import import_xlsx, require_excel_import_write_enabled
 from app.maintenance import cleanup
 from app.paper_faculty import link_faculty_papers
 from app.patent_faculty import link_faculty_patents
@@ -38,8 +38,8 @@ def parser():
     enrich.add_argument("--bare-only", action="store_true", help="仅处理核心字段全空的教师")
     enrich.add_argument("--id", type=int, action="append", dest="ids", help="指定记录 ID，可重复使用")
     enrich.add_argument("--limit", type=int, help="限制单次批量处理数量")
-    link_papers = commands.add_parser("link-faculty-papers", help="离线刷新论文与师资的作者关联")
-    link_papers.add_argument("--dry-run", action="store_true", help="预检关联数量")
+    link_papers = commands.add_parser("link-faculty-papers", help="离线刷新论文与师资关联及已核实的作者姓名")
+    link_papers.add_argument("--dry-run", action="store_true", help="预检关联数量、院系回填和作者姓名改动")
     link_patents = commands.add_parser("link-faculty-patents", help="离线刷新专利与师资关联并补空白院系")
     link_patents.add_argument("--dry-run", action="store_true", help="预检关联和院系回填")
     link_patents.add_argument("--patent-code", action="append", help="仅刷新指定专利，可重复指定")
@@ -125,6 +125,9 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     args = parser().parse_args()
+    if args.command == "import" and not args.dry_run:
+        require_excel_import_write_enabled()
+
     def execute(db):
         if args.command == "enrich":
             return enrich_records(db, kind=args.kind, mode=args.mode, dry_run=args.dry_run,

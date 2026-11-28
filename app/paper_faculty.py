@@ -15,6 +15,8 @@ from .collectors.openalex import paper_unit_names
 from .collectors.transfer import TEACHING_UNITS
 from .db import now, org, paper_faculty, paper_keys, paper_org, patent_faculty, records, snapshots
 from .errors import NotFound
+from .paper_authors import AUTHOR_FIELDS, author_name_updates
+from .paper_cnki import CNKI, cnki_links
 from .store import doi_key
 
 OPENALEX = "ecnu_openalex_papers"
@@ -231,7 +233,7 @@ def build_links(conn, db):
         if key not in links or RANK[evidence] > RANK[links[key]["evidence"]]:
             links[key] = dict(paper_id=author.paper_id, faculty_id=faculty_id, author_name=author.name,
                               source_id=author.source_id, author_ref=author.ref, evidence=evidence)
-    return links
+    return links | cnki_links(conn, links)
 
 
 def sync_faculty_links(conn, table, key, desired, dry_run, *, record_ids=None):
@@ -296,7 +298,39 @@ def link_faculty_papers(db, *, dry_run=False):
         desired = build_links(conn, db)
         report = sync_faculty_links(conn, paper_faculty, "paper_id", desired, dry_run)
         report["affiliations"] = infer_paper_affiliations(conn, desired, dry_run)
+        report["author_names"] = sync_paper_author_names(conn, desired, dry_run)
+        cnki = [(paper, faculty) for (paper, faculty), row in desired.items() if row["source_id"] == CNKI]
+        report["cnki"] = {"links": len(cnki), "papers": len({paper for paper, _ in cnki}),
+                          "faculty": len({faculty for _, faculty in cnki})}
     return report | {"papers": len({paper for paper, _ in desired})}
+
+
+def sync_paper_author_names(conn, links, dry_run):
+    faculty, papers = records["faculty"], records["papers"]
+    names = dict(conn.execute(select(faculty.c.id, faculty.c["values"]["姓名"].as_string())).all())
+    linked = defaultdict(list)
+    for (paper_id, faculty_id), row in links.items():
+        linked[paper_id].append((faculty_id, row["author_name"], names.get(faculty_id)))
+    counts = dict.fromkeys(AUTHOR_FIELDS, 0)
+    stats = Counter()
+    changes = []
+    for paper_id, values, locks in conn.execute(select(papers.c.id, papers.c["values"], papers.c.locked_fields)):
+        if paper_id not in linked:
+            continue
+        revisions, skipped = author_name_updates(values, locks, linked[paper_id])
+        stats.update(skipped)
+        if skipped["ambiguous_items"]:
+            stats["ambiguous_papers"] += 1
+        if revisions:
+            for field in revisions:
+                counts[field] += 1
+            changes.append({"paper_id": paper_id, "new_values": values | revisions})
+    if changes and not dry_run:
+        statement = update(papers).where(papers.c.id == bindparam("paper_id")).values(
+            values=bindparam("new_values", type_=papers.c["values"].type), updated_at=now())
+        conn.execute(statement, changes)
+    return {"updated": len(changes), "fields": counts,
+            **{key: stats[key] for key in ("ambiguous_items", "ambiguous_papers", "locked_items")}}
 
 
 def related_records(db, kind, record_id, limit, offset, target=None):

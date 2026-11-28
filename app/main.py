@@ -22,7 +22,7 @@ from .demo import seed
 from .enrich import enrich_records
 from .errors import NotFound
 from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
-from .importer import TEMPLATE_NAME, import_xlsx, template_xlsx
+from .importer import TEMPLATE_NAME, excel_import_write_enabled, import_xlsx, template_xlsx
 from .paper_faculty import related_records
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
@@ -409,6 +409,10 @@ def create_app(db_path=None):
         return FileResponse(path, filename=file["filename"], media_type=file["mime_type"] if preview else "application/octet-stream",
                             content_disposition_type="inline" if preview else "attachment",
                             headers={"X-Content-Type-Options": "nosniff"})
+
+    @app.get("/api/import/status")
+    def import_status():
+        return {"can_preview": True, "can_write": excel_import_write_enabled()}
 
     @app.get("/api/import/template")
     def import_template():
