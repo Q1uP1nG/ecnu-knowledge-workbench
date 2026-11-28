@@ -7,6 +7,7 @@ from sqlalchemy import select, update
 from .collectors.faculty import person_name
 from .collectors.transfer import leading_affiliation, person_names
 from .db import now, paper_faculty, patent_faculty, records
+from .faculty_identity import canonical_faculty, faculty_groups, unique_faculty
 from .paper_faculty import active_affiliations, sync_faculty_links
 from .store import norm
 
@@ -73,12 +74,12 @@ def candidate_rows(inventors, names):
     return [(name, names.get(norm(person_name(name)), set())) for name in person_names(inventors)]
 
 
-def scoped_candidates(candidates, unit, teacher_units):
+def scoped_candidates(candidates, unit, teacher_units, groups):
     result = {}
     for name, teachers in candidates:
         colocated = {teacher for teacher in teachers if teacher_units[teacher] == unit}
-        if len(colocated) == 1:
-            result[name] = next(iter(colocated))
+        if (faculty_id := unique_faculty(groups, colocated)) is not None:
+            result[name] = faculty_id
     return result
 
 
@@ -136,7 +137,7 @@ def co_inventor_evidence(works, academic_teachers):
     return witnessed
 
 
-def inventor_links(candidates, scoped, academic_teachers, domains, coworkers, co_patents, patent_id, known_unit):
+def inventor_links(candidates, scoped, academic_teachers, domains, coworkers, co_patents, patent_id, known_unit, groups):
     matched = {name: (teacher, "patent_unit") for name, teacher in scoped.items()}
     pending = []
     for name, matches in candidates:
@@ -144,8 +145,7 @@ def inventor_links(candidates, scoped, academic_teachers, domains, coworkers, co
             continue
         pool = comparable_candidates(matches, academic_teachers)
         verified = pool & domains.keys()
-        if len(verified) == 1:
-            teacher = next(iter(verified))
+        if (teacher := unique_faculty(groups, verified)) is not None:
             matched[name] = (teacher, domains[teacher])
         else:
             pending.append((name, pool))
@@ -162,9 +162,8 @@ def inventor_links(candidates, scoped, academic_teachers, domains, coworkers, co
                 history = co_patents.get(pair, {})
                 if all(history.get(member, set()) - {patent_id} for member in pair):
                     proof[teacher] = "co_inventors"
-        if len(proof) == 1:
-            teacher, evidence = next(iter(proof.items()))
-            matched[name] = (teacher, evidence)
+        if (teacher := unique_faculty(groups, proof.keys())) is not None:
+            matched[name] = (teacher, proof[teacher])
     return matched
 
 
@@ -180,6 +179,7 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
                 raise ValueError("请提供存在的专利编号")
             record_ids = set(targets.values())
         valid, teacher_units, academic = active_affiliations(conn)
+        groups_by_faculty = faculty_groups(conn)
         academic_teachers = {teacher for teacher, unit in teacher_units.items() if unit in academic}
         faculty = records["faculty"]
         writings, coworkers = paper_evidence(conn)
@@ -197,8 +197,11 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
             facts = " ".join(filter(None, (title, values.get("技术摘要"), values.get("技术领域关键词"))))
             classes, groups = classification(values.get("技术领域关键词"))
             candidates = candidate_rows(values.get("发明人"), names)
-            scoped = scoped_candidates(candidates, row["org_unit_id"], teacher_units)
-            works.append((row, candidates, scoped, (title, facts, classes, groups)))
+            confirmed_unit = row["org_unit_id"] if row["org_unit_basis"] in {"source", "manual"} or (
+                "@org_unit_id" in row["locked_fields"]) else None
+            scoped = scoped_candidates(candidates, confirmed_unit, teacher_units, groups_by_faculty)
+            works.append((dict(row) | {"confirmed_unit": confirmed_unit}, candidates, scoped,
+                          (title, facts, classes, groups)))
         profiles = {}
         frequencies = Counter()
         for teacher in teacher_units:
@@ -215,7 +218,8 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
         co_patents = co_inventor_evidence(works, academic_teachers)
 
         desired, updates = {}, {}
-        before = 0
+        legacy_candidates = {}
+        before = filled = removed = 0
         for row, candidates, scoped, signature in works:
             patent_id, unit_id = row["id"], row["org_unit_id"]
             if record_ids is not None and patent_id not in record_ids:
@@ -229,20 +233,42 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
                 if groups & ipc_groups[teacher] or any(ipc_classes[teacher][code] >= 2 for code in classes):
                     domains[teacher] = "ipc_match"
             matched = inventor_links(candidates, scoped, academic_teachers, domains,
-                                     coworkers, co_patents, patent_id, unit_id in valid)
+                                     coworkers, co_patents, patent_id, row["confirmed_unit"] in valid, groups_by_faculty)
+            seen_people = set()
             for name, (teacher, evidence) in matched.items():
+                person = canonical_faculty(groups_by_faculty, teacher)
+                if person in seen_people:
+                    continue
+                seen_people.add(person)
                 desired.setdefault((patent_id, teacher), dict(patent_id=patent_id, faculty_id=teacher,
                     inventor_name=name, source_id=row["source_id"] or "", evidence=evidence))
-            if unit_id not in valid and "@org_unit_id" not in row["locked_fields"]:
+            if row["org_unit_basis"] == "legacy" and unit_id in valid and "@org_unit_id" not in row["locked_fields"]:
+                legacy_candidates[patent_id] = {teacher for name, teachers in candidates if name not in matched
+                                                for teacher in teachers}
+            if "@org_unit_id" not in row["locked_fields"] and (
+                    row["org_unit_basis"] == "inferred" or unit_id not in valid):
                 votes = [{teacher_units[matched[name][0]]} if name in matched else set() for name, _ in candidates]
-                if inferred := leading_affiliation(votes, academic):
+                inferred = leading_affiliation(votes, academic)
+                if inferred != unit_id:
                     updates[patent_id] = inferred
+                    filled += unit_id not in valid and inferred in valid
+                    removed += unit_id in valid and inferred not in valid
+        legacy_retained = 0
+        if legacy_candidates:
+            for link in conn.execute(select(patent_faculty).where(
+                    patent_faculty.c.patent_id.in_(legacy_candidates))).mappings():
+                patent_id, teacher = link["patent_id"], link["faculty_id"]
+                if (patent_id, teacher) not in desired and teacher in legacy_candidates[patent_id]:
+                    # Keep unresolved historical links without using their unit to establish new matches.
+                    desired[patent_id, teacher] = dict(link)
+                    legacy_retained += 1
         report = sync_faculty_links(conn, patent_faculty, "patent_id", desired, dry_run, record_ids=record_ids)
         if not dry_run:
             stamp = now()
             for patent_id, unit_id in updates.items():
-                conn.execute(update(patents).where(patents.c.id == patent_id).values(org_unit_id=unit_id, updated_at=stamp))
-    return report | {"patents": len({patent for patent, _ in desired}),
+                conn.execute(update(patents).where(patents.c.id == patent_id).values(
+                    org_unit_id=unit_id, org_unit_basis="inferred" if unit_id else None, updated_at=stamp))
+    return report | {"patents": len({patent for patent, _ in desired}), "legacy_retained": legacy_retained,
                      "affiliations": {"total": len(works) if record_ids is None else len(record_ids),
-                                      "before": before, "filled": len(updates),
-                                      "after": before + len(updates)}}
+                                      "before": before, "filled": filled, "removed": removed,
+                                      "after": before + filled - removed}}

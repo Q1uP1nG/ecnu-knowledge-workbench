@@ -183,6 +183,19 @@
       </template>
 
       <template v-if="page === 'sources'">
+        <section class="panel" v-if="researchRefresh.status">
+          <div class="panel-head">
+            <h2>科研关联 · {{ researchStatusName(researchRefresh.status) }}</h2>
+            <button type="button" class="button" @click="retryResearch"
+                    :disabled="retryingResearch || ['pending', 'running'].includes(researchRefresh.status)">
+              {{ ['failed', 'cancelled'].includes(researchRefresh.status) ? '重试刷新' : '刷新科研关联' }}
+            </button>
+          </div>
+          <p v-if="researchRefresh.finished_at">最近结束 {{ formatTime(researchRefresh.finished_at) }}</p>
+          <template v-for="(result, key) in researchRefresh.status === 'failed' ? researchRefresh.results : {}" :key="key">
+            <p v-if="result.error" class="alert">{{ result.error }}</p>
+          </template>
+        </section>
         <div class="source-grid">
           <section class="panel source-card" :class="{ 'is-running': isRunning(source.id) }" v-for="source in sources" :key="source.id">
             <div class="panel-head">
@@ -272,7 +285,7 @@
                     <option value="bare_no_outputs">空壳且无产出</option>
                   </select>
                 </label>
-                <button type="button" class="button" @click="download('xlsx', true)">导出当前师资表</button>
+                <button type="button" class="button" :disabled="appliedKind !== 'faculty'" @click="download('xlsx', true)">导出当前师资表</button>
               </template>
               <button v-if="hasLibraryFilter" type="button" class="text-button muted" @click="clearLibraryFilters">清空筛选</button>
               <button type="button" class="text-button muted" @click="openTombstones">重采拦截</button>
@@ -530,6 +543,7 @@
         <div v-if="modal === 'source'" class="form-grid">
           <label class="checkbox wide"><input type="checkbox" v-model="draft.enabled">启用定时采集</label>
           <label class="form-field wide">Cron（Asia/Shanghai）<input v-model="draft.cron" required placeholder="10 4 * * *"></label>
+          <button type="button" class="text-button" @click="restoreSourceDefaults">恢复默认采集参数</button>
           <label v-for="key in Object.keys(draft.options)" :key="key" class="form-field">
             {{ optionLabels[key] || key }}
             <select v-if="key === 'sync_strategy'" v-model="draft.options[key]"><option value="publication">发表日期</option><option value="updated">更新日期（Daily Sync）</option></select>

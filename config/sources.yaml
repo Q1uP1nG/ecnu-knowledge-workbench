@@ -15,6 +15,16 @@ http:
   retries: 2
   backoff_seconds: 1.0
   max_response_bytes: 12000000
+  private_dns_hosts: [ecnu.edu.cn]
+  private_host_networks: {}
+  source_hosts:
+    ecnu_faculty: [ecnu.edu.cn]
+    ecnu_openalex_papers: [api.openalex.org]
+    ecnu_lens_patents: [api.lens.org]
+    ecnu_lens_scholar: [api.lens.org]
+    ecnu_science_park: [kjy.ecnu.edu.cn, ecnu.edu.cn]
+    ecnu_kjc_transfer: [kjc.ecnu.edu.cn, ecnu.edu.cn]
+    shanghai_policies: [kjy.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn]
 sources:
   ecnu_lens_patents:
     label: 华东师大专利 · Lens

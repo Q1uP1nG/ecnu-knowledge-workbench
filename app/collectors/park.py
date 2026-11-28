@@ -1,5 +1,4 @@
 import re
-import unicodedata
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
@@ -8,7 +7,8 @@ from sqlalchemy.dialects.sqlite import insert
 
 from ..attachments import Original
 from ..db import digest, news_items
-from ..store import Entry
+from ..errors import Cancelled
+from ..store import Entry, company_name_key
 from .base import BaseCollector, clean, link, preferred, text_of
 
 DATE = re.compile(r"\b(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})(?:日|\b)")
@@ -198,32 +198,59 @@ class ScienceParkCollector(BaseCollector):
         cap = self.options.get("max_news_items") or None
         page_cap = self.options.get("max_news_pages") or None
         seen_urls = set()
-        url, page_count = self.config["news_url"], 0
+        root = self.config["news_url"]
+        prior = self.ctx.previous_cursor.get("park_news") or {}
+        persist = bool(cap or page_cap or prior)
+        if self.ctx.mode == "full" or prior.get("root") != root:
+            prior = {}
+        url = link(root, prior.get("page"), "kjy.ecnu.edu.cn") or root
+        completed = set(prior.get("completed", []))
+        visited = set(prior.get("visited", []))
+        page_count = 0
+
+        def save_position(page, urls):
+            self.ctx.checkpoint("park_news", {"root": root, "page": page, "completed": sorted(urls),
+                                             "visited": sorted(visited)} if page else None)
+
         while url:
+            if url in visited or len(visited) >= 250:
+                raise ValueError("科技园动态分页停止推进")
             soup = self.html(url)
             links = soup.select(self.selectors["news_link"])
-            if not links and page_count == 0:
+            if not links and url == root:
                 raise ValueError("科技园动态列表没有匹配到文章链接")
             for anchor in links:
                 article_url = link(url, anchor.get("href"), "kjy.ecnu.edu.cn")
-                if not article_url or article_url in seen_urls:
+                if not article_url or article_url in seen_urls or article_url in completed:
                     continue
+                if cap and len(seen_urls) >= cap:
+                    self.ctx.partial = True
+                    save_position(url, completed)
+                    return
                 seen_urls.add(article_url)
                 context = anchor.find_parent("li")
                 evidence_date = read_date(text_of(context))
                 try:
                     self.news_article(article_url, evidence_date)
+                except Cancelled:
+                    raise
                 except Exception as exc:
                     self.ctx.failure(f"园区动态解析异常：{exc}", article_url)
-                if cap and len(seen_urls) >= cap:
-                    return
+                completed.add(article_url)
+                if cap:
+                    save_position(url, completed)
             page_count += 1
-            if page_cap and page_count >= page_cap:
-                return
             next_link = next((a for a in soup.select(self.selectors["next_page"]) if "下一页" in text_of(a)), None)
             next_url = link(url, next_link.get("href"), "kjy.ecnu.edu.cn") if next_link else ""
-            if next_url == url or page_count >= 250:
+            visited.add(url)
+            completed = set()
+            if next_url in visited:
                 raise ValueError("科技园动态分页停止推进")
+            if persist:
+                save_position(next_url, completed)
+            if next_url and (page_cap and page_count >= page_cap or cap and len(seen_urls) >= cap):
+                self.ctx.partial = True
+                return
             url = next_url
 
     def news_article(self, url, evidence_date, raw=None, replay=False):
@@ -241,8 +268,7 @@ class ScienceParkCollector(BaseCollector):
         companies = self.company_values(article, title)
         for values in companies:
             name = values["企业名称"]
-            key = re.sub(r"\s+", "", unicodedata.normalize("NFKC", name)).casefold()
-            self.ctx.emit(Entry("companies", f"name:{key}", values | {"数据来源URL": url}, url,
+            self.ctx.emit(Entry("companies", company_name_key(name), values | {"数据来源URL": url}, url,
                                 evidence_date=evidence_date,
                                 attachments=(Original("page_html", url, f"{title}.html", raw),)))
         if not self.ctx.dry_run:

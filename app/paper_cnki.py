@@ -6,7 +6,8 @@ from itertools import combinations
 from sqlalchemy import or_, select
 
 from .collectors.transfer import TEACHING_UNITS
-from .db import digest, org, paper_faculty, paper_org, patent_faculty, records, snapshots
+from .db import digest, org, paper_org, patent_faculty, records, snapshots
+from .faculty_identity import unique_faculty
 from .paper_authors import HAN_NAME, name_key
 
 
@@ -35,8 +36,10 @@ def collaboration_graph(conn, links):
     works = defaultdict(set)
     for paper_id, faculty_id in links:
         works[("paper", paper_id)].add(faculty_id)
+    patents = records["patents"]
     for patent_id, faculty_id in conn.execute(select(patent_faculty.c.patent_id, patent_faculty.c.faculty_id)
-                                             .where(patent_faculty.c.evidence == "patent_unit")):
+            .join(patents, patents.c.id == patent_faculty.c.patent_id)
+            .where(patent_faculty.c.evidence == "patent_unit", patents.c.org_unit_basis.in_(("source", "manual")))):
         works[("patent", patent_id)].add(faculty_id)
     neighbors = defaultdict(set)
     for ids in works.values():
@@ -46,14 +49,15 @@ def collaboration_graph(conn, links):
     return neighbors
 
 
-def network_candidate(candidates, author, departments, neighbors):
-    peers = {next(iter(matches)) for other, matches in candidates.items() if other != author and len(matches) == 1}
+def network_candidate(candidates, author, departments, neighbors, groups):
+    peers = {peer for other, matches in candidates.items()
+             if other != author and (peer := unique_faculty(groups, matches)) is not None}
     corroborated = {faculty_id for faculty_id in candidates[author]
                     if sum(departments[peer] == departments[faculty_id] for peer in peers & neighbors[faculty_id]) >= 2}
-    return next(iter(corroborated)) if len(corroborated) == 1 else None
+    return unique_faculty(groups, corroborated)
 
 
-def cnki_links(conn, verified):
+def cnki_links(conn, verified, groups):
     faculty, papers = records["faculty"], records["papers"]
     query = select(papers.c.id, papers.c.unique_key, papers.c.org_unit_id, papers.c.locked_fields,
                    papers.c["values"]["作者"].as_string()).where(
@@ -76,13 +80,11 @@ def cnki_links(conn, verified):
             departments[faculty_id], teacher_names[faculty_id] = unit_id, name
 
     paper_ids = {paper_id for paper_id, *_ in papers_to_link}
-    unit_links = defaultdict(set)
-    for paper_id, unit_id in conn.execute(select(paper_org.c.paper_id, paper_org.c.unit_id)
-                                         .where(paper_org.c.paper_id.in_(paper_ids))):
+    unit_links, legacy_links = defaultdict(set), defaultdict(set)
+    for paper_id, unit_id, basis in conn.execute(select(paper_org)
+            .where(paper_org.c.paper_id.in_(paper_ids), paper_org.c.basis != "inferred")):
         if unit_types.get(unit_id) in TEACHING_UNITS:
-            unit_links[paper_id].add(unit_id)
-    previously_inferred = set(conn.scalars(select(paper_faculty.c.paper_id)
-                                          .where(paper_faculty.c.evidence == "cnki_coauthors")))
+            (legacy_links if basis == "legacy" else unit_links)[paper_id].add(unit_id)
     verified_names = defaultdict(set)
     for (paper_id, faculty_id), link in verified.items():
         if paper_id in paper_ids and (name := teacher_names.get(faculty_id)):
@@ -95,24 +97,23 @@ def cnki_links(conn, verified):
         authors, affiliations = originals.get(key, (stored_authors, ""))
         names = chinese_author_names(authors)
         candidates = {name: by_name[name] for name in names}
-        scopes = unit_links[paper_id] | ({unit_id} if unit_types.get(unit_id) in TEACHING_UNITS else set())
-        if "@org_unit_id" not in locks:
-            if key in originals:
-                # A previous inferred unit cannot become fresh affiliation evidence.
-                source_units = set().union(*(units[name_key(text.strip().removeprefix(SCHOOL))]
-                                             for text in NAME_SPLIT.split(affiliations) if text.strip().startswith(SCHOOL)))
-                scopes &= source_units
-            elif paper_id in previously_inferred:
-                scopes = set()
+        scalar_unit = {unit_id} if unit_types.get(unit_id) in TEACHING_UNITS else set()
+        scopes = unit_links[paper_id]
+        if "@org_unit_id" in locks:
+            scopes = scopes | legacy_links[paper_id] | scalar_unit
+        elif key in originals:
+            source_units = set().union(*(units[name_key(text.strip().removeprefix(SCHOOL))]
+                                         for text in NAME_SPLIT.split(affiliations) if text.strip().startswith(SCHOOL)))
+            scopes = (scopes | legacy_links[paper_id] | scalar_unit) & source_units
         for name in names:
             if name in verified_names[paper_id]:
                 continue
             if scopes:
                 scoped = {faculty_id for faculty_id in candidates[name] if departments[faculty_id] in scopes}
-                faculty_id = next(iter(scoped)) if len(scoped) == 1 else None
+                faculty_id = unique_faculty(groups, scoped)
                 evidence = "cnki_unit"
             else:
-                faculty_id = network_candidate(candidates, name, departments, neighbors)
+                faculty_id = network_candidate(candidates, name, departments, neighbors, groups)
                 evidence = "cnki_coauthors"
             if faculty_id is not None and (paper_id, faculty_id) not in verified:
                 links[paper_id, faculty_id] = dict(paper_id=paper_id, faculty_id=faculty_id,

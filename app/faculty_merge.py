@@ -2,8 +2,31 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from .collectors.faculty import norm, person_name, profile_key
-from .db import attachments, now, records, runs, tombstones
+from .db import attachments, faculty_profile_checks, now, paper_faculty, patent_faculty, records, runs, tombstones
+from .faculty_identity import combine_memberships
+from .paper_faculty import RANK as PAPER_EVIDENCE_RANK
 from .store import Conflict
+
+PATENT_EVIDENCE_RANK = {"patent_unit": 4, "coauthor": 3, "co_inventors": 3, "topic_match": 2, "ipc_match": 1}
+
+
+def merge_research_links(conn, table, work_key, rank, keep, remove, dry_run):
+    query = select(table).where(table.c.faculty_id.in_((keep, *remove))).order_by(
+        table.c.faculty_id != keep, table.c.faculty_id)
+    original, best = {}, {}
+    for row in conn.execute(query).mappings():
+        work = row[work_key]
+        if row["faculty_id"] == keep:
+            original[work] = row
+        if work not in best or rank.get(row["evidence"], 0) > rank.get(best[work]["evidence"], 0):
+            best[work] = row
+    replacements = [dict(row) | {"faculty_id": keep} for work, row in best.items() if row != original.get(work)]
+    if replacements and not dry_run:
+        stmt = insert(table)
+        conn.execute(stmt.on_conflict_do_update(index_elements=[work_key, "faculty_id"],
+            set_={column.name: stmt.excluded[column.name] for column in table.c
+                  if column.name not in {work_key, "faculty_id"}}), replacements)
+    return len(replacements)
 
 
 def merge_faculty(db, groups, *, dry_run=False):
@@ -54,12 +77,21 @@ def merge_faculty(db, groups, *, dry_run=False):
                 keys.discard(profile_key(main["source_url"]))
             if conn.scalar(select(table.c.id).where(table.c.unique_key.in_(keys), table.c.id.not_in(remove)).limit(1)):
                 raise Conflict(f"旧主页仍属于其他师资记录：{group}")
+            paper_links = merge_research_links(conn, paper_faculty, "paper_id", PAPER_EVIDENCE_RANK, keep, remove, dry_run)
+            patent_links = merge_research_links(conn, patent_faculty, "patent_id", PATENT_EVIDENCE_RANK, keep, remove, dry_run)
             changes.append({"name": values["姓名"], "org_unit_id": main["org_unit_id"], "kept": keep,
-                            "removed": remove, "attachments_moved": len(moved), "tombstones": sorted(keys)})
+                            "removed": remove, "attachments_moved": len(moved), "tombstones": sorted(keys),
+                            "paper_links_migrated": paper_links, "patent_links_migrated": patent_links})
             if dry_run:
                 continue
+            combine_memberships(conn, group, create=False)
             conn.execute(delete(attachments).where(attachments.c.id.in_(redundant)))
             conn.execute(update(attachments).where(attachments.c.id.in_(moved)).values(record_id=keep))
+            conn.execute(update(faculty_profile_checks).where(faculty_profile_checks.c.faculty_id.in_(remove))
+                         .values(faculty_id=keep))
+            conn.execute(update(tombstones).where(tombstones.c.kind == "faculty",
+                tombstones.c.record_key.in_([row["unique_key"] for row in duplicates]))
+                .values(record_key=main["unique_key"]))
             if keys:
                 conn.execute(insert(tombstones).on_conflict_do_nothing(),
                              [{"kind": "faculty", "key": key, "record_key": main["unique_key"]} for key in sorted(keys)])

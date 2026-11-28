@@ -1,9 +1,11 @@
 import gzip
 import hashlib
+import os
 import random
 import re
 import time
 from abc import ABC, abstractmethod
+from contextlib import closing, contextmanager
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -12,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
 from ..db import digest, now, snapshots
+from ..network import CheckedHTTPTransport, NetworkBoundary, host_allowed
 
 
 def public_url(url):
@@ -63,15 +66,41 @@ class BaseCollector(ABC):
         self.host_times = {}
 
     def __enter__(self):
-        self.client = httpx.Client(
-            headers={"User-Agent": self.http["user_agent"], "Accept-Encoding": "gzip, deflate"},
-            timeout=self.http["timeout_seconds"],
-            follow_redirects=True, max_redirects=5,
-        )
+        proxy = (os.environ.get("KB_HTTP_PROXY") or self.http.get("proxy") or "").strip() or None
+        use_env_proxy = os.environ.get("KB_USE_ENV_PROXY") == "1" or bool(self.http.get("use_env_proxy"))
+        kwargs = {
+            "headers": {"User-Agent": self.http["user_agent"], "Accept-Encoding": "gzip, deflate"},
+            "timeout": self.http["timeout_seconds"],
+            "trust_env": use_env_proxy and proxy is None,
+        }
+        if proxy:
+            kwargs["proxy"] = proxy
+        elif not use_env_proxy:
+            kwargs["transport"] = CheckedHTTPTransport(self.http)
+        self.client = httpx.Client(**kwargs)
         return self
 
     def __exit__(self, *_):
         self.client.close()
+
+    @contextmanager
+    def response(self, request, *, follow_redirects):
+        hosts = self.http["source_hosts"].get(self.ctx.source_id, ())
+        previous_scheme = request.url.scheme
+        for _ in range(6):
+            url = request.url
+            valid_port = url.port is None or url.port == (443 if url.scheme == "https" else 80)
+            if (url.scheme not in {"http", "https"} or previous_scheme == "https" and url.scheme != "https" or
+                    url.userinfo or not valid_port or not host_allowed(url.host, hosts)):
+                raise FetchError("采集请求地址超出来源允许范围")
+            self.ctx.heartbeat()
+            with closing(self.client.send(request, stream=True, follow_redirects=False)) as response:
+                if not follow_redirects or response.next_request is None:
+                    yield response
+                    return
+                previous_scheme = url.scheme
+                request = response.next_request
+        raise FetchError("采集请求重定向次数过多")
 
     def fetch(self, url, *, params=None, data=None, json_body=None, headers=None, follow_redirects=True,
               cache_response=True):
@@ -86,8 +115,9 @@ class BaseCollector(ABC):
             self.host_times[host] = time.monotonic()
             retry_after = 0
             try:
-                with self.client.stream(method, url, params=params, data=data, json=json_body, headers=headers,
-                                        follow_redirects=follow_redirects) as response:
+                request = self.client.build_request(method, url, params=params, data=data, json=json_body, headers=headers)
+                request_url = public_url(request.url)
+                with self.response(request, follow_redirects=follow_redirects) as response:
                     self.response_url = public_url(response.url)
                     self.response_location = response.headers.get("location")
                     chunks, size = [], 0
@@ -98,8 +128,6 @@ class BaseCollector(ABC):
                         chunks.append(chunk)
                     body = b"".join(chunks)
                     if cache_response:
-                        first = response.history[0] if response.history else response
-                        request_url = public_url(first.request.url)
                         request = [method, request_url, data]
                         if json_body is not None:
                             request.append(json_body)
@@ -126,6 +154,8 @@ class BaseCollector(ABC):
                         retry_after = int(retry)
                         if retry_after > 60:
                             raise error
+            except NetworkBoundary as exc:
+                raise FetchError(str(exc)) from None
             except httpx.RequestError as exc:
                 error = FetchError(f"网络请求失败（{type(exc).__name__}）")
             if attempt == retries:

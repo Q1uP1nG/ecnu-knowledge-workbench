@@ -5,11 +5,12 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
 from sqlalchemy import (
     JSON, Boolean, Column, ForeignKey, Index, Integer, LargeBinary, MetaData,
-    String, Table, Text, UniqueConstraint, create_engine, event, select,
+    String, Table, Text, UniqueConstraint, create_engine, event, select, update,
 )
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import URL
@@ -26,12 +27,19 @@ def paper_keys_need_cascade(conn):
     return any(row[2] == "kb_papers" and row[6] != "CASCADE"
                for row in conn.exec_driver_sql("PRAGMA foreign_key_list(paper_keys)"))
 
+def research_schema_needs_migration(execute):
+    return (not list(execute("PRAGMA table_info(paper_doi_conflicts)")) or
+            not list(execute("PRAGMA table_info(faculty_profile_checks)")) or
+            "basis" not in {row[1] for row in execute("PRAGMA table_info(paper_org_units)")} or
+            not {"org_unit_basis", "number_key"} <= {row[1] for row in execute("PRAGMA table_info(kb_patents)")})
+
 
 def schema_backup_needed(conn):
     snapshot_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(raw_snapshots)")}
     return (bool(snapshot_columns) and ("request_url" not in snapshot_columns or
             not conn.exec_driver_sql("PRAGMA table_info(paper_faculty_links)").first() or
-            not conn.exec_driver_sql("PRAGMA table_info(patent_faculty_links)").first())) or paper_keys_need_cascade(conn)
+            not conn.exec_driver_sql("PRAGMA table_info(patent_faculty_links)").first() or
+            research_schema_needs_migration(conn.exec_driver_sql))) or paper_keys_need_cascade(conn)
 
 
 def now():
@@ -109,6 +117,27 @@ paper_keys = Table("paper_keys", metadata,
     Column("key", String, primary_key=True),
     Column("record_id", ForeignKey("kb_papers.id", ondelete="CASCADE"), nullable=False, index=True),
 )
+paper_doi_conflicts = Table("paper_doi_conflicts", metadata,
+    Column("key", String, primary_key=True),
+    Column("record_id", ForeignKey("kb_papers.id", ondelete="CASCADE"), primary_key=True, index=True),
+)
+paper_authorship_evidence = Table("paper_authorship_evidence", metadata,
+    Column("source_id", ForeignKey("crawl_sources.id"), primary_key=True),
+    Column("work_key", String, primary_key=True),
+    Column("observed_at", String, nullable=False),
+    Column("snapshot_id", Integer, nullable=False),
+    Column("content_gzip", LargeBinary, nullable=False),
+)
+research_refresh = Table("research_refresh", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("requested", Integer, nullable=False, default=0),
+    Column("completed", Integer, nullable=False, default=0),
+    Column("status", String, nullable=False, default="idle"),
+    Column("started_at", String),
+    Column("finished_at", String),
+    Column("owner", String),
+    Column("results", JSON, nullable=False, default=dict),
+)
 news_items = Table("park_news_items", metadata,
     Column("url", Text, primary_key=True),
     Column("content_hash", String, nullable=False),
@@ -149,6 +178,7 @@ records = {
         Column("values", JSON, nullable=False),
         Column("record_code", String, unique=True),
         Column("org_unit_id", ForeignKey("org_units.id", ondelete="SET NULL"), index=True),
+        *([Column("org_unit_basis", String), Column("number_key", String)] if kind == "patents" else []),
         Column("evidence_date", String, nullable=False, default=""),
         Column("created_at", String, nullable=False),
         Column("updated_at", String, nullable=False),
@@ -158,6 +188,7 @@ records = {
 paper_org = Table("paper_org_units", metadata,
     Column("paper_id", ForeignKey("kb_papers.id", ondelete="CASCADE"), primary_key=True),
     Column("unit_id", ForeignKey("org_units.id", ondelete="CASCADE"), primary_key=True, index=True),
+    Column("basis", String, nullable=False, default="source", server_default="legacy"),
 )
 paper_faculty = Table("paper_faculty_links", metadata,
     Column("paper_id", ForeignKey("kb_papers.id", ondelete="CASCADE"), primary_key=True),
@@ -178,13 +209,24 @@ patent_keys = Table("patent_keys", metadata,
     Column("key", String, primary_key=True),
     Column("record_id", ForeignKey("kb_patents.id", ondelete="CASCADE"), nullable=False, index=True),
 )
+patent_number_index = Index("ix_kb_patents_number_key", records["patents"].c.number_key)
+faculty_profile_checks = Table("faculty_profile_checks", metadata,
+    Column("profile_key", String, primary_key=True),
+    Column("faculty_id", ForeignKey("kb_faculty.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("checked_at", String, nullable=False),
+)
+faculty_people = Table("faculty_people", metadata, Column("id", Integer, primary_key=True))
+faculty_person_profiles = Table("faculty_person_profiles", metadata,
+    Column("faculty_id", ForeignKey("kb_faculty.id", ondelete="CASCADE"), primary_key=True),
+    Column("person_id", ForeignKey("faculty_people.id", ondelete="CASCADE"), nullable=False, index=True),
+)
 
 
 class Database:
     def __init__(self, path=None, config_path=CONFIG):
-        self.config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+        self.config_path = Path(config_path)
+        self.config = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
         path = Path(path or os.environ.get("KB_DB_PATH") or ROOT / "data" / "workbench.sqlite3").resolve()
-        path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.attachment_root = path.parent / ("attachments" if path.name == "workbench.sqlite3" else f"{path.stem}-attachments")
         self.engine = create_engine(URL.create("sqlite", database=str(path)), connect_args={"timeout": 30},
@@ -197,12 +239,16 @@ class Database:
             conn.execute("PRAGMA journal_mode=WAL")
 
     def initialize(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.write(backup_schema=True) as conn:
+            migrate_dois = not conn.exec_driver_sql("PRAGMA table_info(paper_doi_conflicts)").first()
+            migrate_source_options = not conn.exec_driver_sql("PRAGMA table_info(research_refresh)").first()
             new_patent_index = conn.exec_driver_sql(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='patent_keys'"
             ).scalar_one_or_none() is None
             rebuild_paper_keys = paper_keys_need_cascade(conn)
             metadata.create_all(conn)
+            self._migrate_affiliations_and_patent_numbers(conn)
             if rebuild_paper_keys:
                 conn.exec_driver_sql("CREATE TABLE paper_keys_new (key VARCHAR NOT NULL PRIMARY KEY, "
                                      "record_id INTEGER NOT NULL REFERENCES kb_papers(id) ON DELETE CASCADE)")
@@ -210,6 +256,8 @@ class Database:
                 conn.exec_driver_sql("DROP TABLE paper_keys")
                 conn.exec_driver_sql("ALTER TABLE paper_keys_new RENAME TO paper_keys")
                 conn.exec_driver_sql("CREATE INDEX ix_paper_keys_record_id ON paper_keys (record_id)")
+            if migrate_dois:
+                self._normalize_paper_dois(conn)
             if new_patent_index:
                 by_number = {}
                 duplicates = set()
@@ -234,7 +282,7 @@ class Database:
                     "DELETE FROM paper_org_units WHERE paper_id IN (SELECT id FROM kb_papers p "
                     "WHERE EXISTS (SELECT 1 FROM json_each(p.locked_fields) WHERE value='@org_unit_id'))")
                 conn.exec_driver_sql(
-                    "INSERT OR IGNORE INTO paper_org_units(paper_id,unit_id) SELECT p.id,p.org_unit_id "
+                    "INSERT OR IGNORE INTO paper_org_units(paper_id,unit_id,basis) SELECT p.id,p.org_unit_id,'manual' "
                     "FROM kb_papers p WHERE p.org_unit_id IS NOT NULL "
                     "AND EXISTS (SELECT 1 FROM json_each(p.locked_fields) WHERE value='@org_unit_id')")
             conn.exec_driver_sql(
@@ -244,6 +292,63 @@ class Database:
             for key, config in self.config["sources"].items():
                 stmt = insert(sources).values(id=key, label=config["label"], cron=config["cron"], options={})
                 conn.execute(stmt.on_conflict_do_update(index_elements=["id"], set_={"label": config["label"]}))
+            if migrate_source_options:
+                for key, options in conn.execute(select(sources.c.id, sources.c.options)).all():
+                    defaults = self.config["sources"].get(key, {}).get("options", {})
+                    overrides = {name: value for name, value in options.items()
+                                 if name not in defaults or value != defaults[name]}
+                    if overrides != options:
+                        conn.execute(update(sources).where(sources.c.id == key).values(options=overrides))
+
+    def _normalize_paper_dois(self, conn):
+        from .store import doi_key
+
+        papers = records["papers"]
+        current = {record_id: doi_key(values.get("DOI/链接")) for record_id, values in conn.execute(
+            select(papers.c.id, papers.c["values"]))}
+        owners = {}
+        for record_id, canonical in current.items():
+            if canonical:
+                owners.setdefault(canonical, set()).add(record_id)
+        for key, record_id in conn.execute(select(paper_keys)):
+            canonical = doi_key(key)
+            if canonical and "%" in canonical:
+                decoded = doi_key("https://doi.org/" + canonical.removeprefix("doi:"))
+                if decoded == current.get(record_id):
+                    canonical = decoded
+            if canonical:
+                owners.setdefault(canonical, set()).add(record_id)
+        existing = dict(conn.execute(select(paper_keys)).all())
+        new, conflicts = [], []
+        for key, ids in owners.items():
+            if len(ids) > 1:
+                conflicts.extend(dict(key=key, record_id=record_id) for record_id in ids)
+            elif key not in existing:
+                new.append(dict(key=key, record_id=next(iter(ids))))
+        if new:
+            conn.execute(insert(paper_keys), new)
+        if conflicts:
+            conn.execute(insert(paper_doi_conflicts), conflicts)
+
+    def _migrate_affiliations_and_patent_numbers(self, conn):
+        paper_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(paper_org_units)")}
+        if "basis" not in paper_columns:
+            conn.exec_driver_sql("ALTER TABLE paper_org_units ADD COLUMN basis VARCHAR NOT NULL DEFAULT 'legacy'")
+        patent_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(kb_patents)")}
+        if "org_unit_basis" not in patent_columns:
+            conn.exec_driver_sql("ALTER TABLE kb_patents ADD COLUMN org_unit_basis VARCHAR")
+            conn.exec_driver_sql("UPDATE kb_patents SET org_unit_basis=CASE WHEN EXISTS "
+                                 "(SELECT 1 FROM json_each(locked_fields) WHERE value='@org_unit_id') "
+                                 "THEN 'manual' ELSE 'legacy' END WHERE org_unit_id IS NOT NULL")
+        if "number_key" not in patent_columns:
+            conn.exec_driver_sql("ALTER TABLE kb_patents ADD COLUMN number_key VARCHAR")
+            patents = records["patents"]
+            keys = [(patent_key("", number), record_id)
+                    for record_id, values in conn.execute(select(patents.c.id, patents.c["values"]))
+                    if (number := values.get("专利号")) and patent_key("", number).startswith("patent:")]
+            if keys:
+                conn.exec_driver_sql("UPDATE kb_patents SET number_key=? WHERE id=?", keys)
+        patent_number_index.create(conn, checkfirst=True)
 
     def backup_before_migration(self):
         folder = self.path.parent / "backups"
@@ -257,6 +362,44 @@ class Database:
         except BaseException:
             target.unlink(missing_ok=True)
             raise
+
+    @contextmanager
+    def preview_copy(self, *, require_existing=False):
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / self.path.name
+            if self.path.is_file():
+                with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as source, \
+                     closing(sqlite3.connect(target)) as copy:
+                    source.backup(copy)
+            elif require_existing:
+                raise ValueError("数据库文件不存在")
+            preview = Database(target, self.config_path)
+            try:
+                yield preview
+            finally:
+                preview.engine.dispose()
+
+    @contextmanager
+    def research_preview(self):
+        if not self.path.is_file():
+            raise ValueError("数据库文件不存在")
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / self.path.name
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as source:
+                needs_migration = research_schema_needs_migration(source.execute)
+                if needs_migration:
+                    with closing(sqlite3.connect(target)) as copy:
+                        source.backup(copy)
+            if not needs_migration:
+                yield self
+                return
+            preview = Database(target, self.config_path)
+            # Merge previews use the sizes recorded in SQLite. They do not need the attachment files.
+            try:
+                preview.initialize()
+                yield preview
+            finally:
+                preview.engine.dispose()
 
     def _begin_schema_write(self, conn):
         for _ in range(3):
@@ -291,4 +434,7 @@ class Database:
         if row is None:
             raise ValueError(f"未知采集源：{source_id}")
         config = self.config["sources"][source_id]
-        return dict(row) | {"options": config.get("options", {}) | row["options"]}
+        defaults = config.get("options", {})
+        overrides = row["options"]
+        return dict(row) | {"options": defaults | overrides, "default_options": defaults,
+                            "option_overrides": overrides}

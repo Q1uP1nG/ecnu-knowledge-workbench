@@ -66,9 +66,10 @@ Vue.createApp({
       unitTypes: ["学部", "书院", "学院", "系", "研究机构", "直属单位", "学校"],
       unitKind: "faculty", unitOffset: 0, unitRecords: blankList(), pageSize: 20, unitQuery: "", pickerQuery: "",
       sources: [], runs: [], activeRun: null, runInfo: null, runLogs: [], polling: false, startingSources: [],
+      researchRefresh: {}, retryingResearch: false, sourceDefaults: {}, sourceOverrides: {}, sourceInitialOptions: {},
       library: "services", kind: "services", query: "", review: "", reviews: ["pending", "approved", "ignored"],
       offset: 0, records: blankList(), excelKind: "all", exportKind: "services", exportReview: "", exportScope: "all",
-      selectedRecords: [], appliedFilter: {}, unitScope: "all", profileState: "all",
+      selectedRecords: [], appliedFilter: {}, appliedKind: "", recordRequest: 0, unitScope: "all", profileState: "all",
       strictExport: false, reviewingBulk: false,
       importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
       importPolicy: { can_preview: false, can_write: false },
@@ -342,11 +343,26 @@ Vue.createApp({
       if (this.polling) return;
       this.polling = true;
       try {
-        [this.sources, this.runs] = await Promise.all([api("sources"), api("runs")]);
+        [this.sources, this.runs, this.researchRefresh] = await Promise.all([api("sources"), api("runs"), api("research-refresh")]);
         if (!this.activeRun && this.runs.length) this.activeRun = this.runs[0].id;
         if (this.activeRun) await this.loadLogs(this.activeRun);
       } catch (err) { this.error = err.message; }
       finally { this.polling = false; }
+    },
+    async retryResearch() {
+      this.retryingResearch = true;
+      try {
+        await api("research-refresh", "POST");
+        this.researchRefresh = { ...this.researchRefresh, status: "pending" };
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.retryingResearch = false;
+      }
+    },
+    researchStatusName(status) {
+      return { idle: "尚未刷新", pending: "等待刷新", running: "正在刷新", succeeded: "已刷新",
+        failed: "刷新失败", cancelled: "已取消" }[status] || "—";
     },
     async loadLogs(id) {
       const cursor = this.runLogs.at(-1)?.id || 0;
@@ -397,10 +413,14 @@ Vue.createApp({
       this.library = group;
       this.kind = group === "research" ? "faculty" : group;
       this.query = ""; this.review = ""; this.offset = 0; this.records = blankList();
+      this.appliedKind = "";
       await this.navigate("library");
     },
     chooseLibrary(group) { this.openLibrary(group); },
-    chooseKind(kind) { this.kind = kind; this.query = ""; this.offset = 0; this.records = blankList(); this.loadRecords(); },
+    chooseKind(kind) {
+      this.kind = kind; this.query = ""; this.offset = 0; this.records = blankList(); this.appliedKind = "";
+      this.loadRecords();
+    },
     libraryFilters() {
       const filters = { q: this.query, review: this.review };
       if (this.kind === "faculty") {
@@ -412,12 +432,13 @@ Vue.createApp({
     recordPosition() { return JSON.stringify([this.kind, this.libraryFilters(), this.offset]); },
     async loadRecords() {
       const requested = this.recordPosition();
+      const request = ++this.recordRequest;
       const filters = this.libraryFilters();
       try {
         const result = await api("records/" + this.kind + "?" + new URLSearchParams({
           ...filters, limit: this.pageSize, offset: this.offset,
         }));
-        if (requested === this.recordPosition()) {
+        if (request === this.recordRequest && requested === this.recordPosition()) {
           if (result.total > 0 && !result.items.length && this.offset > 0) {
             this.offset = Math.max(0, Math.floor((result.total - 1) / this.pageSize) * this.pageSize);
             await this.loadRecords();
@@ -426,8 +447,9 @@ Vue.createApp({
           this.records = result;
           this.selectedRecords = [];
           this.appliedFilter = filters;
+          this.appliedKind = this.kind;
         }
-      } catch (err) { this.error = err.message; }
+      } catch (err) { if (request === this.recordRequest) this.error = err.message; }
     },
     toggleSelection() { this.selectedRecords = this.selectedPage ? [] : this.records.items.map(item => item.id); },
     async bulkReview(target, filtered = false) {
@@ -526,8 +548,23 @@ Vue.createApp({
     },
     openSource(source) {
       this.editingId = source.id;
+      this.sourceDefaults = clone(source.default_options || {});
+      this.sourceOverrides = clone(source.option_overrides || {});
+      this.sourceInitialOptions = clone(source.options);
       this.draft = clone({ enabled: source.enabled, cron: source.cron, options: source.options });
       this.showDialog("source", source.label + " · 采集配置");
+    },
+    restoreSourceDefaults() {
+      this.sourceOverrides = {};
+      this.sourceInitialOptions = clone(this.sourceDefaults);
+      this.draft.options = clone(this.sourceDefaults);
+    },
+    sourceChanges() {
+      const options = { ...this.sourceOverrides };
+      for (const [key, value] of Object.entries(this.draft.options)) {
+        if (!compare(value, this.sourceInitialOptions[key])) options[key] = value;
+      }
+      return { enabled: this.draft.enabled, cron: this.draft.cron, options };
     },
     confirmFull(source) {
       this.editingId = source.id;
@@ -645,7 +682,7 @@ Vue.createApp({
         const mode = this.modal;
         const routes = { unit: "units", record: "records/" + this.editKind, source: "sources" };
         await api(routes[mode] + (existing ? "/" + existing : ""), existing ? "PATCH" : "POST",
-                  mode === "record" ? this.recordChanges() : this.draft);
+                  mode === "record" ? this.recordChanges() : mode === "source" ? this.sourceChanges() : this.draft);
         this.$refs.dialog.close();
         if (mode === "source") await this.loadSources();
         if (mode === "unit" || this.page === "units") await this.loadUnits();
@@ -698,9 +735,10 @@ Vue.createApp({
       }
     },
     async download(path, currentFaculty = false) {
+      if (currentFaculty && this.appliedKind !== "faculty") return;
       this.error = "";
       try {
-        const filters = currentFaculty ? { ...this.libraryFilters(), kind: "faculty" } : { review: this.exportReview };
+        const filters = currentFaculty ? { ...this.appliedFilter, kind: "faculty" } : { review: this.exportReview };
         if (path === "xlsx" && !currentFaculty) filters.kind = this.excelKind;
         if (path === "bundle") filters.scope = this.exportScope;
         if (path === "xlsx" || path === "bundle") {

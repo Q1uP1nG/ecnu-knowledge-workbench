@@ -10,13 +10,15 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import insert, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .collectors import COLLECTORS
 from .collectors.base import public_url
 from .attachments import register_original
-from .db import logs, now, runs, sources
+from .db import faculty_profile_checks, logs, now, runs, sources
 from .enrich import BaseEnricher
 from .errors import Cancelled, NotFound
+from .research_refresh import RESEARCH_SOURCES, refresh_links, refresh_status, request_refresh
 from .schema import SPECS
 from .store import Conflict, upsert_entry
 
@@ -168,8 +170,16 @@ class RunContext:
         with self.db.write() as conn:
             self.active(conn)
             result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True)
+            if entry.kind in {"faculty", "papers", "patents"} and result in {"inserted", "updated"}:
+                request_refresh(conn)
             self.counts[result] += 1
             stamp = now()
+            if entry.kind == "faculty" and record_id and entry.checked_profile_keys:
+                for key in entry.checked_profile_keys:
+                    stmt = sqlite_insert(faculty_profile_checks).values(
+                        profile_key=key, faculty_id=record_id, checked_at=stamp)
+                    conn.execute(stmt.on_conflict_do_update(index_elements=["profile_key"],
+                        set_={"faculty_id": record_id, "checked_at": stamp}))
             conn.execute(update(runs).where(runs.c.id == self.run_id).values(**self.counts, heartbeat_at=stamp))
             if result != "skipped":
                 conn.execute(insert(logs).values(run_id=self.run_id, level="info", created_at=stamp,
@@ -274,6 +284,8 @@ class RunManager:
                     if status == "succeeded" and not options.get("unit_ids"):
                         timestamps["last_synced_at"] = stamp
                     conn.execute(update(sources).where(sources.c.id == source_id).values(**timestamps))
+                if source_id in RESEARCH_SOURCES and status in {"succeeded", "partial"}:
+                    request_refresh(conn)
         return {"id": run_id, "status": status, "elapsed_ms": elapsed, **ctx.counts,
                 **({"error": fatal_error} if fatal_error else {}),
                 **({"logs": ctx.messages} if dry_run else {})}
@@ -312,13 +324,14 @@ class Scheduler:
     def start(self):
         self.manager.reap_stale_runs()
         self.cron.add_job(self.manager.reap_stale_runs, "interval", seconds=30, coalesce=True)
+        self.cron.add_job(self.run_research, "interval", seconds=15, coalesce=True)
         self.cron.start()
         for key in COLLECTORS:
             self.configure(self.manager.db.source(key))
 
     def close(self):
-        self.cron.shutdown(wait=False)
         self.manager.stop.set()
+        self.cron.shutdown(wait=True)
         self.pool.shutdown(wait=True)
 
     def configure(self, source):
@@ -341,6 +354,15 @@ class Scheduler:
         self.pool.submit(self.manager.execute, source_id, mode, overrides=overrides, unlimited=unlimited,
                          trigger=trigger, claim=claim)
         return claim[0]
+
+    def run_research(self):
+        if not self.manager.stop.is_set() and refresh_status(self.manager.db)["status"] == "pending":
+            refresh_links(self.manager.db)
+
+    def retry_research(self):
+        with self.manager.db.write() as conn:
+            request_refresh(conn, retry=True)
+        return self.pool.submit(refresh_links, self.manager.db)
 
     def next_run(self, key):
         job = self.cron.get_job(key)

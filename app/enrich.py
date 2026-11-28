@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from sqlalchemy import select, update
 
 from .db import now, paper_faculty, patent_faculty, records, tombstones
 from .errors import NotFound
+from .faculty_identity import faculty_groups
 from .store import blank_field, faculty_filters, norm
 
 FACULTY_FIELDS = ("研究方向关键词", "研究方向详述", "代表性成果")
@@ -161,28 +163,34 @@ def year_of(value):
 
 
 def teacher_works(conn, ids):
-    grouped = defaultdict(list)
+    grouped = defaultdict(dict)
+    identities = faculty_groups(conn)
+    recipients = defaultdict(set)
+    for faculty_id in ids:
+        for member in identities.get(faculty_id, (faculty_id,)):
+            recipients[member].add(faculty_id)
     for kind, links, foreign_key in (("papers", paper_faculty, paper_faculty.c.paper_id),
                                      ("patents", patent_faculty, patent_faculty.c.patent_id)):
         table = records[kind]
         for fid, rid, values, evidence, evidence_date in conn.execute(
                 select(links.c.faculty_id, table.c.id, table.c["values"], links.c.evidence, table.c.evidence_date)
-                .join(table, table.c.id == foreign_key).where(links.c.faculty_id.in_(ids))
+                .join(table, table.c.id == foreign_key).where(links.c.faculty_id.in_(recipients))
                 .order_by(links.c.faculty_id, table.c.id)):
             paper = kind == "papers"
             title = values.get("论文标题" if paper else "专利名称")
             if not title:
                 continue
-            grouped[fid].append({
+            work = {
                 "kind": kind, "id": rid, "title": title, "evidence": evidence,
                 "year": year_of(values.get("发表年份" if paper else "授权年份"))
                 or (year_of((evidence_date or "")[:4]) if not paper else 0),
                 "keywords": values.get("技术领域关键词"),
                 "venue": values.get("发表期刊/会议" if paper else "专利号"),
-            })
-    for works in grouped.values():
-        works.sort(key=lambda work: (-work["year"], work["kind"], work["id"]))
-    return grouped
+            }
+            for faculty_id in recipients[fid]:
+                grouped[faculty_id][kind, rid] = work
+    return {faculty_id: sorted(works.values(), key=lambda work: (-work["year"], work["kind"], work["id"]))
+            for faculty_id, works in grouped.items()}
 
 
 class BaseEnricher(ABC):
@@ -226,8 +234,16 @@ class LLMEnricher(BaseEnricher):
         if not all((self.base, self.key, self.model)):
             raise ValueError("未配置模型。请设置 LLM_API_BASE、LLM_API_KEY、LLM_MODEL，或使用离线模式补全师资")
         url = urlsplit(self.base)
-        if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.query or url.fragment:
+        if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None or
+                url.query or url.fragment):
             raise ValueError("LLM_API_BASE 须为无凭据和查询参数的 HTTP(S) API 基础地址")
+        if url.scheme == "http":
+            try:
+                loopback = ipaddress.ip_address(url.hostname).is_loopback
+            except ValueError:
+                loopback = url.hostname == "localhost"
+            if not loopback:
+                raise ValueError("外部模型服务须使用 HTTPS，本机回环地址可使用 HTTP")
         self.client = client
 
     def enrich(self, kind, evidence, source_url=""):
@@ -283,7 +299,7 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
         raise ValueError("模型模式每批最多处理 50 条记录")
     table = records[kind]
     fields = FACULTY_FIELDS if kind == "faculty" else (PAPER_FIELD,)
-    with httpx.Client(timeout=30) if mode == "llm" else nullcontext() as client:
+    with httpx.Client(timeout=30, trust_env=False) if mode == "llm" else nullcontext() as client:
         model = LLMEnricher(client) if mode == "llm" else None
         with db.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")

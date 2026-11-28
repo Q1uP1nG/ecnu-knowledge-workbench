@@ -1,3 +1,4 @@
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from os import getenv
@@ -13,6 +14,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import distinct, func, insert, select, update
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
+from starlette.formparsers import MultiPartException
 
 from .attachments import IMAGE_TYPES, list_attachments, original_path, upload_original
 from .collectors import COLLECTORS
@@ -22,8 +25,9 @@ from .demo import seed
 from .enrich import enrich_records
 from .errors import NotFound
 from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
-from .importer import TEMPLATE_NAME, excel_import_write_enabled, import_xlsx, template_xlsx
+from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enabled, import_xlsx, template_xlsx
 from .paper_faculty import related_records
+from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
 from .store import (Conflict, batch_review, delete_record, descendants, list_records, list_tombstones, local_date,
@@ -31,6 +35,54 @@ from .store import (Conflict, batch_review, delete_record, descendants, list_rec
 
 STATIC = ROOT / "app" / "static"
 UNIT_TYPES = ("学校", "学部", "书院", "学院", "系", "研究机构", "直属单位")
+MULTIPART_OVERHEAD = 64 * 1024
+ATTACHMENT_UPLOAD = re.compile(r"/api/records/[^/]+/[^/]+/attachments/?")
+
+
+class UploadBodyLimit:
+    def __init__(self, app, db_for):
+        self.app = app
+        self.db_for = db_for
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        path = scope["path"]
+        root = scope.get("root_path", "")
+        if root and path.startswith(root + "/"):
+            path = path[len(root):]
+        if path.rstrip("/") == "/api/import/xlsx":
+            limit = MAX_UPLOAD_BYTES
+        elif ATTACHMENT_UPLOAD.fullmatch(path):
+            limit = self.db_for().config["attachments"]["max_bytes"]
+        else:
+            return await self.app(scope, receive, send)
+        limit += MULTIPART_OVERHEAD
+        response = JSONResponse(status_code=413, content={"detail": "上传请求超过大小上限"})
+        length = Headers(scope=scope).get("content-length", "")
+        if length.isascii() and length.isdecimal() and (len(length) > 20 or int(length) > limit):
+            return await response(scope, receive, send)
+        received = 0
+        exceeded = False
+
+        async def limited_receive():
+            nonlocal received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    exceeded = True
+                    # Starlette closes spooled files when the multipart parser receives this exception.
+                    raise MultiPartException("上传请求超过大小上限")
+            return message
+
+        async def send_response(message):
+            if not exceeded:
+                await send(message)
+            elif message["type"] == "http.response.start":
+                await response(scope, receive, send)
+
+        await self.app(scope, limited_receive, send_response)
 
 
 class RecordForm(BaseModel):
@@ -54,7 +106,7 @@ class UnitForm(BaseModel):
 class SourceForm(BaseModel):
     enabled: bool
     cron: str
-    options: dict = Field(default_factory=dict)
+    options: dict | None = None
 
 
 class RunForm(BaseModel):
@@ -144,6 +196,7 @@ def create_app(db_path=None):
     hosts = ["127.0.0.1", "localhost", "[::1]", "testserver"]
     hosts.extend(host.strip().lower() for host in getenv("KB_ALLOWED_HOSTS", "").split(",") if host.strip())
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts, www_redirect=False)
+    app.add_middleware(UploadBodyLimit, db_for=lambda: app.state.db)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     @app.middleware("http")
@@ -268,10 +321,13 @@ def create_app(db_path=None):
         if source_id not in COLLECTORS:
             raise NotFound("采集源不存在")
         cron_trigger(form.cron, scheduler.timezone)
-        options = options_for(source_id, form.options)
+        changes = {"cron": form.cron.strip(), "enabled": form.enabled}
+        if form.options is not None:
+            defaults = db.config["sources"][source_id].get("options", {})
+            changes["options"] = {key: value for key, value in options_for(source_id, form.options).items()
+                                  if key not in defaults or defaults[key] != value}
         with db.write() as conn:
-            conn.execute(update(sources).where(sources.c.id == source_id).values(
-                cron=form.cron.strip(), enabled=form.enabled, options=options))
+            conn.execute(update(sources).where(sources.c.id == source_id).values(**changes))
         source = db.source(source_id)
         scheduler.configure(source)
         return source | {"next_run": scheduler.next_run(source_id)}
@@ -299,6 +355,15 @@ def create_app(db_path=None):
     def history(limit: int = Query(30, ge=1, le=100)):
         with app.state.db.engine.connect() as conn:
             return [dict(row) for row in conn.execute(select(runs).order_by(runs.c.id.desc()).limit(limit)).mappings()]
+
+    @app.get("/api/research-refresh")
+    def research_refresh_status():
+        return refresh_status(app.state.db)
+
+    @app.post("/api/research-refresh", status_code=202)
+    def retry_research_refresh():
+        app.state.scheduler.retry_research()
+        return {"status": "pending"}
 
     @app.get("/api/runs/{run_id}/logs")
     def run_logs(run_id: int, after: int = 0):

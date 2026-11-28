@@ -6,11 +6,13 @@ from app.collectors import COLLECTORS
 from app.db import Database
 from app.demo import seed
 from app.enrich import enrich_records
+from app.faculty_identity import confirm_identity, detach_profile, identity_candidates
 from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx, require_excel_import_write_enabled
 from app.maintenance import cleanup
 from app.paper_faculty import link_faculty_papers
 from app.patent_faculty import link_faculty_patents
+from app.research_refresh import RESEARCH_SOURCES, refresh_links
 from app.runner import OPTIONS, STATUS_KEYS, RunManager, options_for
 from app.schema import SPECS
 from app.store import Conflict, list_tombstones, restore_tombstone
@@ -52,6 +54,12 @@ def parser():
     merge = commands.add_parser("faculty-merge", help="合并已确认同人的同院系师资")
     merge.add_argument("--group", type=faculty_group, action="append", required=True, metavar="ID,ID")
     merge.add_argument("--dry-run", action="store_true", help="预览主记录与附件迁移")
+    identity = commands.add_parser("faculty-identity", help="核对多院系师资身份并保留各任职档案")
+    identity_commands = identity.add_subparsers(dest="action", required=True)
+    identity_commands.add_parser("candidates", help="列出同名、同邮箱的跨院系候选")
+    identity_commands.add_parser("confirm", help="为已人工确认同人的师资档案建立共同身份").add_argument(
+        "--group", type=faculty_group, required=True, metavar="ID,ID")
+    identity_commands.add_parser("detach", help="撤销单条师资档案的共同身份").add_argument("id", type=int)
     maintain = commands.add_parser("cleanup", help="裁剪旧快照并清理无引用的附件")
     maintain.add_argument("--keep-snapshots", type=int, default=1, metavar="N")
     maintain.add_argument("--dry-run", action="store_true", help="仅统计待裁剪快照和孤儿文件")
@@ -105,19 +113,19 @@ def run_all(manager, scope, overrides):
     status = ("cancelled" if "cancelled" in statuses else
               "failed" if totals["failed"] or statuses & {"failed", "conflict"} else
               "partial" if "partial" in statuses else "succeeded")
-    related = {}
-    for label, refresh in (("paper_faculty", link_faculty_papers), ("patent_faculty", link_faculty_patents)):
-        if status == "cancelled":
-            related[label] = {"status": "skipped", "reason": "批次已中止"}
-            continue
-        try:
-            related[label] = {"status": "succeeded", **refresh(manager.db)}
-        except KeyboardInterrupt:
-            status = "cancelled"
-            related[label] = {"status": "cancelled"}
-        except Exception as exc:
-            status = "failed"
-            related[label] = {"status": "failed", "error": str(exc) or type(exc).__name__}
+    if status == "cancelled":
+        related = {key: {"status": "skipped", "reason": "批次已中止"}
+                   for key in ("paper_faculty", "patent_faculty")}
+    else:
+        related = refresh_links(manager.db, force=True)
+        refresh_state = related.pop("status")
+        if refresh_state in {"failed", "cancelled"}:
+            status = refresh_state
+        if refresh_state in {"running", "pending"}:
+            related = {key: {"status": "pending", "reason": "另一任务正在刷新"}
+                       for key in ("paper_faculty", "patent_faculty")}
+            if status == "succeeded":
+                status = "partial"
     return {"scope": scope, "status": status, **totals, "sources": results, **related}
 
 
@@ -129,18 +137,33 @@ def main():
         require_excel_import_write_enabled()
 
     def execute(db):
+        if args.command == "faculty-identity":
+            if args.action == "candidates":
+                with db.preview_copy(require_existing=True) as preview:
+                    preview.initialize()
+                    return {"candidates": identity_candidates(preview)}
+            db.initialize()
+            return detach_profile(db, args.id) if args.action == "detach" else confirm_identity(db, args.group)
         if args.command == "enrich":
             return enrich_records(db, kind=args.kind, mode=args.mode, dry_run=args.dry_run,
                                   bare_only=args.bare_only, ids=args.ids, limit=args.limit)
         if args.command in {"link-faculty-papers", "link-faculty-patents"}:
-            if not args.dry_run:
-                db.initialize()
-            if args.command == "link-faculty-papers":
-                return link_faculty_papers(db, dry_run=args.dry_run)
-            return link_faculty_patents(db, dry_run=args.dry_run, patent_codes=args.patent_code)
+            command = link_faculty_papers if args.command == "link-faculty-papers" else link_faculty_patents
+            options = {"patent_codes": args.patent_code} if command is link_faculty_patents else {}
+            if args.dry_run:
+                with db.research_preview() as preview:
+                    return command(preview, dry_run=True, **options)
+            db.initialize()
+            return command(db, **options)
         if args.command == "faculty-merge":
+            if args.dry_run:
+                with db.research_preview() as preview:
+                    return merge_faculty(preview, args.group, dry_run=True)
+            db.initialize()
             return merge_faculty(db, args.group, dry_run=args.dry_run)
         if args.command == "cleanup":
+            if not args.dry_run and db.path.is_file():
+                db.initialize()
             return cleanup(db, keep_snapshots=args.keep_snapshots, dry_run=args.dry_run, vacuum=args.vacuum)
         db.initialize()
         if args.command == "seed":
@@ -161,23 +184,20 @@ def main():
                                    overwrite_review=args.overwrite_review)
         options = {k: v for k, v in vars(args).items()
                    if v is not None and k not in {"db", "command", "source", "mode", "dry_run", "unlimited"}}
-        return RunManager(db).execute(args.source, args.mode, overrides=options,
-                                      unlimited=args.unlimited, dry_run=args.dry_run)
-    if args.command == "run" and args.dry_run and not args.db and not args.replay_cache:
-        from pathlib import Path
-        from tempfile import TemporaryDirectory
-        with TemporaryDirectory() as directory:
-            db = Database(Path(directory) / "dry.sqlite3")
-            try:
-                result = execute(db)
-            finally:
-                db.engine.dispose()
-    else:
-        db = Database(args.db)
-        try:
+        result = RunManager(db).execute(args.source, args.mode, overrides=options,
+                                        unlimited=args.unlimited, dry_run=args.dry_run)
+        if not args.dry_run and args.source in RESEARCH_SOURCES and result["status"] != "cancelled":
+            result["research_refresh"] = refresh_links(db)
+        return result
+    db = Database(args.db)
+    try:
+        if args.command in {"import", "run"} and args.dry_run:
+            with db.preview_copy(require_existing=args.command == "run" and bool(args.replay_cache)) as preview:
+                result = execute(preview)
+        else:
             result = execute(db)
-        finally:
-            db.engine.dispose()
+    finally:
+        db.engine.dispose()
     print(json.dumps(result, ensure_ascii=False, indent=2))
     status = result.get("status")
     return 130 if status == "cancelled" else 1 if result.get("failed") or status == "failed" else 0

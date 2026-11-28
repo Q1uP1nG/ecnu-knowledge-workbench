@@ -137,6 +137,10 @@ def leading_affiliation(choices, academic):
 
 
 def patent_affiliation(db, text, people, *, fallback=""):
+    return affiliation_evidence(db, text, people, fallback=fallback)[0]
+
+
+def affiliation_evidence(db, text, people, *, fallback=""):
     faculty = records["faculty"]
     names = tuple(dict.fromkeys(person_name(name).casefold() for name in person_names(people, fallback)))
     with db.engine.connect() as conn:
@@ -146,16 +150,17 @@ def patent_affiliation(db, text, people, *, fallback=""):
         specific = {name for name in mentioned if not any(name != other and name in other for other in mentioned)}
         explicit = [unit_id for unit_id, (name, _) in units.items() if name in specific]
         if len(explicit) == 1:
-            return explicit[0]
+            return explicit[0], "source"
         if not names:
-            return None
+            return None, None
         column = func.lower(faculty.c["values"]["姓名"].as_string())
         matches = defaultdict(set)
         for name, unit_id in conn.execute(select(column, faculty.c.org_unit_id).where(
                 column.in_(names), faculty.c.org_unit_id.in_(units))):
             matches[name].add(unit_id)
-    return leading_affiliation([matches[name] for name in names],
+    unit = leading_affiliation([matches[name] for name in names],
                                {unit_id for unit_id, (_, kind) in units.items() if kind in TEACHING_UNITS})
+    return unit, "inferred" if unit else None
 
 
 class TransferCollector(NoticeCollector):
@@ -235,10 +240,11 @@ class TransferCollector(NoticeCollector):
                 status = ""
             year = re.search(r"20\d{2}", item.get("year", ""))
             inventors = "、".join(person_names(item.get("people")))
-            unit = self.affiliation(item.get("unit") or common.get("unit") or body, inventors or responsible)
+            unit, basis = affiliation_evidence(self.ctx.db, item.get("unit") or common.get("unit") or body,
+                                               inventors or responsible)
             yield Entry("patents", patent_key(name, number), {
                 "专利名称": name, "专利号": number, "专利类型": kind, "发明人": inventors,
                 "技术摘要": item.get("summary") or common.get("summary"), "法律状态": status,
                 "授权年份": int(year[0]) if year else None, "原始文件名": originals[0].filename,
-            }, url, org_id=unit, evidence_date=published, attachments=originals,
+            }, url, org_id=unit, org_unit_basis=basis, evidence_date=published, attachments=originals,
                 aliases=(patent_key("", publication),) if publication and publication != number else ())

@@ -136,9 +136,9 @@ class LensScholarCollector(BaseCollector):
         ror = self.config["ror_id"]
         done = 0
 
-        def emit_page(works, *, replay=False):
+        def emit_page(works, *, replay=False, request_key=None):
             nonlocal done
-            retained = []
+            planned = []
             for work in works:
                 key = work_doi(work)
                 if not key or replay and year and work.get("year_published") != year:
@@ -160,20 +160,21 @@ class LensScholarCollector(BaseCollector):
                 if limit and done >= limit:
                     self.ctx.partial = True
                     break
-                self.ctx.emit(entry)
+                retained = work | {"year_published": old.get("发表年份")} if old else work
+                planned.append((entry, retained))
                 done += 1
-                retained.append(work | {"year_published": old.get("发表年份")} if old else work)
                 existing[key] = (old or {}) | entry.values
                 titles.add(norm(entry.values["论文标题"]))
                 known_keys.update(entry.aliases)
-            return retained
+            if request_key is not None and planned:
+                data = json.dumps({"data": [work for _, work in planned]}, ensure_ascii=False).encode()
+                self.snapshot(URL, request_key, data, "application/json", 200)
+            for entry, _ in planned:
+                self.ctx.emit(entry)
 
         def collect_pages(payload, credential):
-            for page in self.pages(payload, credential):
-                retained = emit_page(page)
-                if retained:
-                    data = json.dumps({"data": retained}, ensure_ascii=False).encode()
-                    self.snapshot(URL, digest(retained), data, "application/json", 200)
+            for page_number, page in enumerate(self.pages(payload, credential)):
+                emit_page(page, request_key=digest(payload | {"from": page_number * payload["size"]}))
                 if self.ctx.partial:
                     return
 

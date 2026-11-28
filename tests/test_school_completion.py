@@ -457,7 +457,7 @@ class SchoolCompletion(unittest.TestCase):
         preview = link_faculty_patents(self.db, dry_run=True)
         self.assertEqual(preview["affiliations"]["filled"], 1)
         result = link_faculty_patents(self.db)
-        self.assertEqual(result["affiliations"], {"before": 2, "after": 3, "filled": 1, "total": 5})
+        self.assertEqual(result["affiliations"], {"before": 2, "after": 3, "filled": 1, "removed": 0, "total": 5})
         self.assertEqual(result["by_evidence"]["co_inventors"], 1)
         desired = {(p, f): {"paper_id": p, "faculty_id": f, "author_name": "作者", "source_id": "",
                              "author_ref": "", "evidence": "email"}
@@ -499,6 +499,33 @@ class SchoolCompletion(unittest.TestCase):
             self.assertEqual(conn.scalar(select(patent.c.org_unit_id).where(patent.c.id == unknown)), self.units["x"])
             self.assertEqual(set(conn.execute(select(patent_faculty.c.patent_id, patent_faculty.c.faculty_id))),
                              {(unknown, mentor), (known, mentor)})
+
+    def test_inferred_affiliations_are_replaceable_and_do_not_confirm_themselves(self):
+        patents, faculty = records["patents"], records["faculty"]
+        with self.db.write() as conn:
+            first = self.teacher(conn, "first", "王一", "x", 研究方向详述="铁电材料")
+            second = self.teacher(conn, "second", "赵二", "y")
+            patent = upsert_entry(conn, None, Entry("patents", "derived", {
+                "专利名称": "铁电器件", "发明人": "王一"}, ""), return_id=True)[1]
+            paper = upsert_entry(conn, None, Entry("papers", "derived", {"论文标题": "推断归属"}, ""),
+                                 return_id=True)[1]
+        for teacher, unit in ((first, self.units["x"]), (second, self.units["y"])):
+            desired = {(paper, teacher): dict(paper_id=paper, faculty_id=teacher,
+                author_name="署名", author_ref="", evidence="email", source_id="")}
+            with patch("app.paper_faculty.build_links", return_value=desired):
+                link_faculty_papers(self.db)
+            with self.db.engine.connect() as conn:
+                self.assertEqual(conn.execute(select(paper_org.c.unit_id, paper_org.c.basis)).one(),
+                                 (unit, "inferred"))
+        with patch("app.paper_faculty.build_links", return_value={}):
+            self.assertEqual(link_faculty_papers(self.db)["affiliations"]["inferred_removed"], 1)
+        self.assertEqual(link_faculty_patents(self.db)["by_evidence"], {"topic_match": 1})
+        with self.db.write() as conn:
+            conn.execute(update(faculty).where(faculty.c.id == first).values(values={"姓名": "王一", "研究方向详述": "历史学"}))
+        result = link_faculty_patents(self.db)
+        self.assertEqual((result["links"], result["affiliations"]["removed"]), (0, 1))
+        with self.db.engine.connect() as conn:
+            self.assertIsNone(conn.scalar(select(patents.c.org_unit_id).where(patents.c.id == patent)))
 
     def test_real_cross_department_patent_keeps_two_coworkers_and_no_dominant_unit(self):
         with self.db.write() as conn:

@@ -11,8 +11,8 @@ app/
   schema.py              Excel 原始字段、顺序与填写提示
   store.py               业务记录、编号、字段锁和院系关系
   runner.py              采集任务、日志、游标与 APScheduler
-  collectors/            统一 HTTP 入口与六个来源
-  enrich.py              BaseEnricher 接口及 LLMEnricher 占位
+  collectors/            统一 HTTP 入口与七个采集源
+  enrich.py              本地成果补全及可选模型整理
   export.py              Excel、JSONL 与 ZIP 交付包导出
   importer.py            Excel 模板、预检与原子导入
   attachments.py         原件登记、下载、上传与文件存储
@@ -91,7 +91,7 @@ python -m venv .venv
 
 Web 定时默认关闭。可在 **采集与调度** 开关定时、编辑五段式 Cron，时区为 Asia/Shanghai。Web 定时需要服务持续运行。CLI 定时可独立运行，并复用同一个数据库和来源任务锁。
 
-`run-all --scope school` 依次增量采集师资、论文和科技处公示。`--scope all` 还执行科技园、扶持政策和 Lens。单个来源失败或被占用时继续其余来源，JSON 汇总会标出对应状态。因配额截断且无失败时，汇总状态为 `partial`，退出码为 0。`--skip-recent-days 7` 跳过最近 7 天内更新过或成功检查过的师资主页，跳过的主页不占详情请求配额。默认值 `0` 关闭跳过，全量模式始终读取详情。首次升级快照和论文去重表时，会在数据库旁的 `backups/` 生成 SQLite 备份。
+`run-all --scope school` 依次增量采集师资、论文和科技处公示。`--scope all` 还执行科技园、扶持政策和 Lens。单个来源失败或被占用时继续其余来源，JSON 汇总会标出对应状态。因配额截断且无失败时，汇总状态为 `partial`，退出码为 0。`--skip-recent-days 7` 跳过最近 7 天内成功解析并保存检查结果的师资主页，跳过的主页不占详情请求配额。值 `0` 关闭跳过，全量模式始终读取详情。旧快照和记录更新时间无法证明详情解析成功，升级后会陆续重新积累主页检查时间。首次迁移时会在数据库旁的 `backups/` 生成 SQLite 备份。
 
 ### Windows 任务计划
 
@@ -110,7 +110,11 @@ Web 定时默认关闭。可在 **采集与调度** 开关定时、编辑五段�
 
 按年份采集论文时，每个查询窗口独立保留进度。例如 `cli.py run --source ecnu_openalex_papers --publication-year 2026 --max-papers 60` 按年份继续扫描。院系还可以保存校内 `ecnu.edu.cn` 及其子域的公开 HTTP 或 HTTPS 教师目录。自定义目录用通用链接规则尝试采集。选择 `--max-units 0 --max-teachers-per-unit 1` 可对全部启用目录各抽样一人。
 
-六个采集源均支持使用 `--replay-cache` 以已有快照回补。科技处、扶持政策和 Lens 重解析时完全离线。OpenAlex 和科技园可在重解析时启用 `--download-attachments` 补下载支持的原件。科技处和扶持政策在正常采集时默认下载公开直链原件。
+师资、OpenAlex、Lens Scholar、Lens Patent、科技园、科技处公示和扶持政策均支持 `--replay-cache`。科技处、扶持政策和 Lens 重解析时完全离线。OpenAlex 和科技园可在重解析时启用 `--download-attachments` 补下载支持的原件。科技处和扶持政策在正常采集时默认下载公开直链原件。
+
+园区新闻达到条数或页数配额时记录为部分完成，增量任务从保存的位置继续。来源配置只保存覆盖值，点击「恢复默认采集参数」并保存可重新继承 YAML。普通联网采集按 `http.source_hosts` 校验每次请求，校内私网依据同节的例外配置开放。
+
+学校来源采集结束后，Web、内置定时和 CLI 共用科研关联刷新。采集源页面会单独显示刷新状态，失败可重试。关联更新依次处理论文和专利。本地 CLI 采集试跑与 Excel 预检通过临时库模拟，存在工作库时使用它的 SQLite 一致副本。
 
 ### Lens 授权专利
 
@@ -173,6 +177,8 @@ $env:LENS_API_TOKEN = [PSCredential]::new('lens', $token).GetNetworkCredential()
 
 离线模式根据已关联的本地论文和专利整理教师的空白研究方向和代表性成果。重复传 `--id` 可指定多条记录。可选模型模式使用 `LLM_API_BASE`（如兼容服务的 `https://example.com/v1`）、`LLM_API_KEY`、`LLM_MODEL`，仅在明确调用时发送整理所需的成果信息。模型可整理空白的师资研究方向详述或根据论文摘要补空白的「解决的核心问题」，每批最多 50 条。日常采集仍独立运行。
 
+外部模型服务须使用 HTTPS。连接本机模型时可为回环端点配置 HTTP。
+
 使用 DeepSeek 官方 API 和 `deepseek-flash` 整理论文时，推理强度默认 `low`。可在启动工作台或运行 CLI 前设置 `LLM_PAPER_REASONING_EFFORT=high`。在 PowerShell 中使用 `$env:LLM_PAPER_REASONING_EFFORT = 'high'`。
 
 工作台后端的 `POST /api/enrich/faculty` 和 `POST /api/enrich/papers` 接受 JSON，字段包括 `ids`、`limit`、`mode`、`bare_only` 和 `dry_run`。默认预览，传 `dry_run: false` 执行写入。师资回填保留职称、邮箱、人工锁与审核状态。
@@ -183,7 +189,7 @@ OpenAlex 历史采集可逐年指定，如 `run --source ecnu_openalex_papers --
 
 批量入库当前默认封存。工作台和 CLI 可预检，预检结果不会保存到工作库。需要恢复写入时，在启动工作台或运行导入命令的终端显式设置 `KB_ENABLE_EXCEL_IMPORT_WRITES=1`。PowerShell 可用 `$env:KB_ENABLE_EXCEL_IMPORT_WRITES = '1'`。
 
-工作台「导入与导出」可下载四张工作表的空白标准模板，也可上传编辑过的导出工作簿。支持仅保留需导入的工作表或科研分区。科研成果可在分区表头右侧加「院系」列，师资也可直接填写「所属学院/系」。老师的内部联络手机号可填在备注。
+工作台「导入与导出」可下载四张工作表的空白模板，也可上传编辑过的导出工作簿。支持仅保留需导入的工作表或科研分区。师资导出中的「所属学院/系」保留档案里的原始文字，「关联院系」用于读取和更新工作台中的归属，留空保留原关联。旧表仅有「所属学院/系」时，可用它为新建记录匹配院系。科研成果可在分区表头右侧加「院系」列。老师的内部联络手机号可填在备注。
 
 先预检文件，界面显示预计新增、更新、跳过和错误所在的工作表、行号及字段。确认导入后重新校验并在一个事务内写入，有错误时整批回滚。空白单元格保留已有字段。工作簿提供一组完整的章节或企业明细时，该组替换已有明细。新增记录保护已填写字段，回导已有记录时保留既有锁并锁定实际改动的字段。论文的「院系」列可用多行补充关联。已有审核状态默认保留，勾选「同时更改已有记录的审核状态」或使用 `--overwrite-review` 可以覆盖。要回导较长的文本，可开启严格导出模式检查单元格容量。
 
@@ -196,7 +202,7 @@ OpenAlex 历史采集可逐年指定，如 `run --source ecnu_openalex_papers --
 
 ## 导出结构
 
-Excel 保留原字段字典的四张工作表名称、字段名和顺序。科研成果库按师资团队、专利、论文、学院项目依次分区，各有自己的字段表头。园区服务按章节展开，每行保留所属文档的信息。企业需求与年度经营明细分别展开。导出可按审核状态筛选。JSONL 保留章节和企业明细数组，可导出整库或单一科研类型。
+Excel 保留原字段字典的四张工作表名称、字段名和顺序。科研成果库按师资团队、专利、论文、学院项目依次分区，各有自己的字段表头，师资分区末尾附「关联院系」列。园区服务按章节展开，每行保留所属文档的信息。企业需求与年度经营明细分别展开。导出可按审核状态筛选。JSONL 保留章节和企业明细数组，可导出整库或单一科研类型。
 
 Excel 工作簿可选择科研成果合表或单类导出。例如 `GET /api/export/xlsx?kind=patents` 只包含科研成果库的专利分区。单类工作簿可直接回导预检。与库中原文对应的未改动截断文本会保留库中完整值。
 
@@ -204,13 +210,19 @@ Excel 会截断超过单元格字符上限的内容，提示受影响记录数�
 
 导出范围选「学校侧」时，Excel 的数据集中在科研成果库工作表。学校 ZIP 还带有 `院系与采集覆盖.csv` 和 `论文院系关联.csv`。覆盖清单按节点统计直接关联的师资、论文、专利和学院项目，支持按审核状态筛选。
 
+论文院系清单会标出署名依据、人工确定、师资关联推断或待核来源。关联重算会替换或撤回推断归属。旧库中无法可靠判明来源的归属会保留供核对，专利匹配不会以这类归属建立新的身份关系。可在旧库上用科研关系命令的 `--dry-run` 预览，迁移通过临时副本执行。
+
 编辑已有记录后可在「关联原件」区上传或预览文件。上传论文、专利和政策原件会回填文件名称。原件单文件上限为 50 MiB。自动下载限公开链接及配置中的域名，其他链接和获取失败状态会出现在清单中。默认数据库的文件保存在 `data/attachments`，做完整备份时同时备份数据库和原件目录。
 
-维护前先备份 SQLite 工作库。已经核对为同一人的教师可用 `python cli.py faculty-merge --group ID,ID --dry-run` 预览主记录、旧主页和原件迁移。确认后去掉 `--dry-run` 执行，可用多个 `--group` 一次合并。
+维护前先备份 SQLite 工作库。已经核对为同一人的教师可用 `python cli.py faculty-merge --group ID,ID --dry-run` 预览主记录，以及旧主页、原件和科研关联的迁移。确认后去掉 `--dry-run` 执行，可用多个 `--group` 一次合并。
+
+跨院系档案用 `python cli.py faculty-identity candidates` 列出同名同邮箱候选。人工核对后执行 `python cli.py faculty-identity confirm --group ID,ID`。共同身份保留各自院系、主页和档案，可在科研关联刷新后从各档案查看共有成果。用 `python cli.py faculty-identity detach ID` 撤销指定档案的共同身份。
 
 使用 `python cli.py cleanup --dry-run` 预检旧快照和孤儿原件。默认保留每个请求最后一次成功的快照，只有失败响应的请求保留最新一份。可用 `--keep-snapshots 2` 多留一个版本。采集结束后可运行 `python cli.py cleanup --vacuum` 执行清理和 SQLite 压缩。
 
-附件支持白名单内的 HTTP、HTTPS 及站点显式端口。`attachments.private_dns_hosts` 默认允许华东师大、上海市科委和普陀区政府域名使用 DNS 返回的 RFC 1918 地址或 IPv6 ULA。用 `attachments.private_host_networks` 可为精确主机指定网段，也可用空列表关闭其私网访问。每次重定向独立校验域名和地址，HTTPS 继续校验证书。回环、未指定、链路本地和组播地址仍会拦截。
+裁剪 OpenAlex 和 Lens Scholar 快照前，维护会按论文标识保留关联重算所需的作者资料。DOI URL 与对应裸 DOI 共用查找规则，迁移发现归一化后指向不同论文的标识会登记为冲突，留待人工校正。
+
+附件支持白名单内的 HTTP、HTTPS 及站点显式端口。`attachments.private_dns_hosts` 默认允许华东师大、上海市科委和普陀区政府域名使用 DNS 返回的 RFC 1918 地址或 IPv6 ULA。用 `attachments.private_host_networks` 可为精确主机指定网段，也可用空列表关闭其私网访问。每次重定向独立校验域名和地址，HTTPS 继续校验证书。回环、未指定、链路本地和组播地址仍会拦截。普通采集默认直连并逐跳校验来源白名单，同时兼容本机 TUN 代理的 Fake-IP 网段（`198.18.0.0/15`）；若需通过显式 HTTP 代理访问外部来源（如 OpenAlex、Lens），可设置环境变量 `KB_HTTP_PROXY`（如 `http://127.0.0.1:7890`）或 `KB_USE_ENV_PROXY=1`，来源域名与重定向限制仍照常生效。
 
 删除记录时可勾选「删除时允许后续重采」。在知识库的「重采拦截」中可解除已有拦截，下次采集时可重新入库。
 

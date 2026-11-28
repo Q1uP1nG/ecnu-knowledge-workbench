@@ -3,6 +3,7 @@ import re
 from sqlalchemy import delete, func, select
 
 from .db import attachments, runs, snapshots
+from .paper_evidence import preserve_authorships
 from .store import Conflict
 
 
@@ -21,7 +22,9 @@ def cleanup(db, *, keep_snapshots=1, dry_run=False, vacuum=False):
                                                .select_from(old_snapshots)).one()
         orphan_files = orphan_candidates(db, conn)
         if not dry_run:
-            conn.execute(delete(snapshots).where(snapshots.c.id.in_(select(old_snapshots.c.id))))
+            candidates = select(old_snapshots.c.id)
+            preserve_authorships(conn, candidates)
+            conn.execute(delete(snapshots).where(snapshots.c.id.in_(candidates)))
             for path, _ in orphan_files:
                 path.unlink()
 

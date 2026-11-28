@@ -12,11 +12,10 @@ from zipfile import BadZipFile, ZipFile
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 from sqlalchemy import select
-from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
 
-from .db import digest, org, paper_keys, patent_keys, records
-from .export import GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
+from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, records
+from .export import FACULTY_UNIT_COLUMN, GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import DATES, RESEARCH, SPECS, clean_values
 from .store import Conflict, doi_key, find_patent, unit_links, write_record
@@ -50,6 +49,7 @@ class InputRow:
     values: dict
     details: dict
     unit: str | None
+    explicit_unit: bool = False
 
     def issue(self, message, field=None):
         return {"sheet": self.sheet, "row": self.row, "field": field, "message": message}
@@ -150,6 +150,8 @@ def parse_workbook(payload, errors, ignored_columns=None):
                         ignored_columns[sheet.title] = list(dict.fromkeys([*prior, *ignored]))
                     continue
                 spec = SPECS[kind]
+                faculty_unit_field = next((field for field in (FACULTY_UNIT_COLUMN, "院系") if field in headers), None)
+                row.explicit_unit = kind == "faculty" and faculty_unit_field is not None
                 detail_fields = {field: section for section, fields in spec.sections for field in fields}
                 start_errors = len(errors)
                 unit_values = []
@@ -171,10 +173,11 @@ def parse_workbook(payload, errors, ignored_columns=None):
                                 row.details.setdefault(section, {})[field] = cleaned[section][0][field]
                         elif field in spec.fields:
                             row.values.update(clean_values(kind, {field: value}, validate=True))
-                        elif field in AUX_COLUMNS and sections:
+                        elif field in AUX_COLUMNS | {FACULTY_UNIT_COLUMN} and sections:
                             if not isinstance(value, str):
                                 raise ValueError("院系需要填写名称")
-                        if field in AUX_COLUMNS and sections and value:
+                        use_as_unit = field == faculty_unit_field if row.explicit_unit else field in AUX_COLUMNS
+                        if use_as_unit and sections and value:
                             unit_values.append(str(value))
                     except ValueError as exc:
                         errors.append(row.issue(str(exc), field))
@@ -215,7 +218,10 @@ class RecordIndex:
                 self.strong[strong].add(record["id"])
         if kind in ("papers", "patents"):
             aliases = paper_keys if kind == "papers" else patent_keys
-            for key, record_id in conn.execute(select(aliases.c.key, aliases.c.record_id)):
+            alias_query = select(aliases.c.key, aliases.c.record_id)
+            if kind == "papers":
+                alias_query = alias_query.union_all(select(paper_doi_conflicts))
+            for key, record_id in conn.execute(alias_query):
                 self.strong[key].add(record_id)
 
     def find(self, row):
@@ -256,7 +262,7 @@ def group_rows(conn, rows, errors):
                     raise ValueError("同名企业有多个信用代码，请为该行填写信用代码")
                 strong = next(iter(company_codes[name]))
                 row.values["统一社会信用代码"] = strong.upper()
-            if row.kind == "faculty" and row.unit and not row.values.get("所属学院/系"):
+            if row.kind == "faculty" and not row.explicit_unit and row.unit and not row.values.get("所属学院/系"):
                 row.values["所属学院/系"] = row.unit
                 strong, name = identity(row.kind, row.values)
             record_id = index.find(row)
@@ -308,8 +314,11 @@ def merge_rows(rows, previous, errors):
 def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
     indexes, groups = group_rows(conn, rows, errors)
     units = defaultdict(list)
-    for unit_id, name in conn.execute(select(org.c.id, org.c.name).where(org.c.archived.is_(False))):
-        units[name_key(name)].append(unit_id)
+    names = {}
+    for unit_id, name, archived in conn.execute(select(org.c.id, org.c.name, org.c.archived)):
+        names[unit_id] = name_key(name)
+        if not archived:
+            units[names[unit_id]].append(unit_id)
     for (kind, (identity_type, ident)), group in groups.items():
         first = group[0]
         old = indexes[kind].by_id.get(ident) if identity_type == "existing" else None
@@ -324,6 +333,8 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
             errors.append(first.issue("同一记录的院系不一致", "院系"))
         else:
             for unit, row in unit_rows.items():
+                if kind == "faculty" and old and (not row.explicit_unit or names.get(old["org_unit_id"]) == unit):
+                    continue
                 if len(units[unit]) != 1:
                     errors.append(row.issue("院系不存在或有重名，请核对工作台院系名称", "院系"))
                 elif kind == "papers":
@@ -355,12 +366,6 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
         try:
             with conn.begin_nested():
                 new = write_record(conn, kind, record_id, body, import_key=key)
-                if kind == "patents" and strong:
-                    for alias in patent_lookup_keys((strong,)):
-                        owner = conn.scalar(select(patent_keys.c.record_id).where(patent_keys.c.key == alias))
-                        if owner is not None and owner != new["id"]:
-                            raise ValueError("专利号码已关联另一条记录")
-                        conn.execute(insert(patent_keys).values(key=alias, record_id=new["id"]).on_conflict_do_nothing())
                 fields = ("values", "review_status", "locked_fields", "org_unit_id")
                 changed = any(new[field] != old[field] for field in fields) if old else True
                 if old and paper_units:

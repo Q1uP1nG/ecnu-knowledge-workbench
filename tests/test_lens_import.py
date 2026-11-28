@@ -20,10 +20,11 @@ from app.collectors.faculty import FacultyCollector
 from app.collectors.lens_patents import SOURCE_ID, LensPatentCollector, token as lens_token
 from app.collectors.lens_scholar import SOURCE_ID as SCHOLAR, LensScholarCollector, URL as SCHOLAR_URL
 from app.collectors.transfer import TransferCollector
-from app.db import ROOT, Database, digest, logs, now, paper_org, records, snapshots, sources
-from app.export import GROUPS, column_names, excel_file
+from app.db import ROOT, Database, digest, faculty_profile_checks, logs, now, paper_org, records, snapshots, sources
+from app.export import FACULTY_UNIT_COLUMN, GROUPS, column_names, excel_file
 from app.importer import MAX_ROWS, import_xlsx
 from app.main import create_app
+from app.paper_faculty import cached_authorships
 from app.runner import RunManager
 from app.schema import COMPANY, RESEARCH, SERVICE, clean_values
 from app.store import Entry, Unit, sync_units, units, upsert_entry
@@ -393,7 +394,7 @@ class LensAndImport(unittest.TestCase):
                 self.assertEqual(request.headers["Authorization"], "Bearer " + TOKEN)
                 return httpx.Response(status, content=TOKEN.encode())
             with self.subTest(status=status), patch.dict("os.environ", {"LENS_API_TOKEN": TOKEN}), \
-                 patch("app.collectors.base.httpx.Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(serve), **kw)):
+                 patch("app.collectors.base.httpx.Client", side_effect=lambda transport, **kw: client(transport=httpx.MockTransport(serve), **kw)):
                 result = manager.execute(SOURCE_ID, dry_run=True)
             self.assertEqual(result["status"], "failed")
             self.assertIn(expected, result["error"])
@@ -510,6 +511,7 @@ class LensAndImport(unittest.TestCase):
                 upsert_entry(conn, None, entry)
         workbook = load_workbook(BytesIO(excel_file(self.db, None)))
         self.assertEqual(workbook[SERVICE].max_row, 3)
+        workbook[RESEARCH].cell(3, column_names("faculty").index(FACULTY_UNIT_COLUMN) + 1, "测试学院")
         service_headers = column_names("services")
         workbook[SERVICE].cell(3, service_headers.index("说明") + 1, "运营编辑")
         company_headers = column_names("companies")
@@ -586,15 +588,89 @@ class LensAndImport(unittest.TestCase):
             self.assertEqual(report["committed"], not extra)
         self.assertEqual(self.all("projects")[0]["org_unit_id"], self.unit)
 
-    def test_recent_faculty_snapshot_skips_unchanged_profile(self):
+    def test_correcting_paper_doi_releases_old_identity_without_losing_stable_keys(self):
+        source = "ecnu_openalex_papers"
+        with TestClient(create_app(self.path)) as client:
+            for index, primary_is_doi in enumerate((False, True)):
+                with self.subTest(primary_is_doi=primary_is_doi):
+                    old = f"doi:10.1000/old{index}"
+                    new = f"doi:10.1000/new{index}"
+                    stable = f"openalex:W{100 + index}"
+                    entry = Entry("papers", old if primary_is_doi else stable,
+                                  {"论文标题": f"原论文 {index}", "DOI/链接": old}, "", aliases=(old, stable))
+                    with self.db.write() as conn:
+                        _, original = upsert_entry(conn, source, entry, return_id=True)
+                    response = client.patch(f"/api/records/papers/{original}", json={"values": {"DOI/链接": new}})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    separate = Entry("papers", old, {"论文标题": f"另一篇论文 {index}", "DOI/链接": old}, "",
+                                     aliases=(old, f"openalex:W{200 + index}"))
+                    with self.db.write() as conn:
+                        action, other = upsert_entry(conn, source, separate, return_id=True)
+                        self.assertEqual(action, "inserted")
+                        self.assertNotEqual(original, other)
+                        self.assertEqual(upsert_entry(conn, source, entry, return_id=True)[1], original)
+                        institution = self.db.config["sources"][source]["institution_id"]
+                        works = [{"id": work_id, "doi": old, "authorships": [{
+                            "author": {"display_name": name}, "institutions": [{"id": institution}]}]}
+                            for work_id, name in ((f"W{100 + index}", f"Old metadata {index}"),
+                                                  (f"W{200 + index}", f"Separate author {index}"))]
+                        stamp = now()
+                        conn.execute(snapshots.insert().values(source_id=source, url="", request_key=str(index),
+                            content_hash=digest(works), content_type="application/json", http_status=200,
+                            content_gzip=gzip.compress(json.dumps({"results": works}).encode()),
+                            fetched_at=stamp, last_seen_at=stamp))
+                        authors = {author.paper_id: (author.name, author.doi)
+                                   for author in cached_authorships(conn, self.db.config)}
+                        self.assertEqual(authors[original], (f"Old metadata {index}", None))
+                        self.assertEqual(authors[other], (f"Separate author {index}", old))
+                    self.assertEqual(client.get(f"/api/records/papers/{original}").json()["values"]["DOI/链接"], new)
+                    self.assertEqual(client.get(f"/api/records/papers/{other}").json()["values"]["DOI/链接"], old)
+
+    def test_faculty_workbook_roundtrips_link_and_original_department_independently(self):
+        sync_units(self.db, [Unit("new", "新学院", "学院")])
+        new_unit = next(row["id"] for row in units(self.db) if row["name"] == "新学院")
+        with TestClient(create_app(self.path)) as client:
+            for target in (new_unit, None):
+                with self.subTest(target=target):
+                    response = client.post("/api/records/faculty", json={"org_unit_id": target,
+                        "values": {"姓名": "王一", "所属学院/系": "测试学院"}})
+                    self.assertEqual(response.status_code, 201, response.text)
+            exported = client.get("/api/export/xlsx", params={"kind": "faculty"})
+            self.assertEqual(exported.status_code, 200)
+        report = self.file_test(BytesIO(exported.content), dry_run=False)
+        self.assertTrue(report["committed"], report)
+        self.assertEqual(report["tables"]["faculty"]["will_skip"], 2, report)
+        self.assertCountEqual([(row["org_unit_id"], row["values"]["所属学院/系"]) for row in self.all("faculty")],
+                              [(new_unit, "测试学院"), (None, "测试学院")])
+
+    def test_manual_patent_and_imported_company_share_collector_identities(self):
+        with TestClient(create_app(self.path)) as client:
+            payload = {"values": {"专利名称": "手工专利", "专利号": "ZL202410000001.2"}}
+            created = client.post("/api/records/patents", json=payload)
+            self.assertEqual(created.status_code, 201, created.text)
+            duplicate = client.post("/api/records/patents", json=payload)
+            self.assertEqual(duplicate.status_code, 409, duplicate.text)
+        workbook = one_sheet(COMPANY, [("企业名称", "统一社会信用代码"), ("样例科技", "91110108MA00000000")])
+        self.assertTrue(self.file_test(workbook, dry_run=False)["committed"])
+        company, = self.all("companies")
+        with self.db.write() as conn:
+            patent_result = upsert_entry(conn, TRANSFER, Entry("patents", "patent:202410000001",
+                {"专利名称": "手工专利", "专利号": "202410000001"}, ""), return_id=True)
+            company_result = upsert_entry(conn, "ecnu_science_park", Entry("companies", "name:样例科技",
+                {"企业名称": "样例科技"}, ""), return_id=True)
+        self.assertEqual(patent_result[1], created.json()["id"])
+        self.assertEqual(company_result[1], company["id"])
+        self.assertEqual(len(self.all("patents")), 1)
+        self.assertEqual(len(self.all("companies")), 1)
+
+    def test_verified_faculty_profile_check_skips_unchanged_record(self):
         url = "https://faculty.ecnu.edu.cn/_s35/test/main.psp"
         old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
         with self.db.write() as conn:
-            upsert_entry(conn, FACULTY, Entry("faculty", url, {"姓名": "王一"}, url, org_id=self.unit))
+            _, teacher = upsert_entry(conn, FACULTY, Entry("faculty", url, {"姓名": "王一"}, url, org_id=self.unit),
+                                      return_id=True)
             conn.execute(update(records["faculty"]).values(updated_at=old))
-            conn.execute(snapshots.insert().values(source_id=FACULTY, url=url, request_key=digest(url),
-                content_hash=digest("fixture"), content_type="text/html", http_status=200,
-                content_gzip=gzip.compress(b"<main>Cached</main>"), fetched_at=old, last_seen_at=now()))
+            conn.execute(faculty_profile_checks.insert().values(profile_key=url, faculty_id=teacher, checked_at=now()))
         context = SimpleNamespace(db=self.db, config=self.db.config["sources"][FACULTY],
                                   options={"skip_recent_days": 7}, mode="incremental", count=Mock())
         collector = FacultyCollector(context)

@@ -29,6 +29,7 @@ EXCEL_NAMES = {"all": WORKBOOK_NAME, "research": SCHOOL_WORKBOOK_NAME,
                    kind: f"华东师大{SPECS[kind].label}.xlsx" for kind in SPECS if kind != "patents"}
 TRUNCATION_NOTE = "\n…[超长内容已截断，完整记录可在 JSONL 中取得]"
 MAX_DATA_ROW_HEIGHT = 66
+FACULTY_UNIT_COLUMN = "关联院系"
 WIDE_FIELDS = LONG_FIELDS | {"研究方向关键词", "技术领域关键词", "成果简介"}
 WIDE_CHARACTERS = re.compile(r"[\u2e80-\uffef\U00020000-\U0003ffff]")
 
@@ -37,6 +38,8 @@ def export_records(conn, kind, review, *, filters=()):
     table = records[kind]
     query = (select(table.c.id, table.c.record_code, table.c.source_url, table.c["values"])
              .where(*record_filters(table, "", review), *filters).order_by(table.c.id))
+    if kind == "faculty":
+        query = query.outerjoin(org, org.c.id == table.c.org_unit_id).add_columns(org.c.name.label("linked_unit"))
     yield from conn.execute(query).mappings()
 
 
@@ -44,6 +47,8 @@ def column_names(kind):
     spec = SPECS[kind]
     if kind == "services":
         return spec.fields[:-2] + spec.sections[0][1] + spec.fields[-2:]
+    if kind == "faculty":
+        return spec.fields + (FACULTY_UNIT_COLUMN,)
     return spec.fields + tuple(field for _, columns in spec.sections for field in columns)
 
 
@@ -146,6 +151,8 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
                         hints.append("可在分区表头右侧增加「院系」辅助列。")
                     if field == "备注" and kind == "faculty":
                         hints.append("可记录内部联络手机号。")
+                    if field == FACULTY_UNIT_COLUMN:
+                        hints.append("填写工作台院系名称。留空保留已有的关联院系。")
                     if hint := "\n".join(filter(None, hints)):
                         sheet.cell(row_index, index).comment = Comment(hint, "知识库工作台")
             row_index += 1
@@ -155,6 +162,8 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
             elif kinds_filter is None or kind in kinds_filter:
                 for row in export_records(conn, kind, review, filters=filters):
                     for entry in horizontal_rows(kind, row["values"]):
+                        if kind == "faculty":
+                            entry = entry | {FACULTY_UNIT_COLUMN: row["linked_unit"]}
                         values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
                         write_row(sheet, row_index, values, widths=widths)
                         url = row["source_url"] or ""
@@ -344,8 +353,10 @@ def school_paper_links_csv(conn, review):
     active_links = (select(links.c.paper_id, org.c.id.label("unit_id"), org.c.name)
                     .join(org, (org.c.id == links.c.unit_id) & org.c.archived.is_(False)).subquery())
     statement = (select(papers.c.record_code, papers.c["values"], papers.c.source_url,
-                        papers.c.locked_fields, active_links.c.unit_id, active_links.c.name)
-                 .select_from(papers.outerjoin(active_links, papers.c.id == active_links.c.paper_id))
+                        papers.c.locked_fields, active_links.c.unit_id, active_links.c.name, paper_org.c.basis)
+                 .select_from(papers.outerjoin(active_links, papers.c.id == active_links.c.paper_id)
+                              .outerjoin(paper_org, (paper_org.c.paper_id == papers.c.id)
+                                         & (paper_org.c.unit_id == active_links.c.unit_id)))
                  .order_by(papers.c.id, active_links.c.unit_id))
     if review:
         statement = statement.where(papers.c.review_status == review)
@@ -353,8 +364,12 @@ def school_paper_links_csv(conn, review):
     with TextIOWrapper(output, encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(("成果编号", "论文标题", "院系ID", "院系", "归属依据", "来源URL"))
-        for code, values, url, locked, unit_id, name in conn.execute(statement):
-            status = "待补充" if unit_id is None else "人工确定" if "@org_unit_id" in locked else "署名单位匹配"
+        for code, values, url, locked, unit_id, name, basis in conn.execute(statement):
+            status = {"source": "署名单位匹配", "inferred": "师资关联推断", "manual": "人工确定"}.get(basis, "归属依据待核")
+            if unit_id is None:
+                status = "待补充"
+            elif "@org_unit_id" in locked and basis is None:
+                status = "人工确定"
             writer.writerow([csv_value(value) for value in (code, values.get("论文标题"), unit_id, name, status, url)])
         stream.flush()
         return output.getvalue()

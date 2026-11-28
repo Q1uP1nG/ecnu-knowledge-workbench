@@ -28,7 +28,8 @@ from app.collectors.openalex import OpenAlexCollector
 from app.collectors.park import ScienceParkCollector
 from app.collectors.policies import PolicyCollector
 from app.collectors.transfer import TransferCollector, patent_affiliation, person_names
-from app.db import Database, ROOT, attachments, digest, now, org, paper_keys, records, runs, snapshots, sources, tombstones
+from app.db import (Database, ROOT, attachments, digest, faculty_profile_checks, now, org, paper_faculty,
+                    paper_keys, patent_faculty, records, runs, snapshots, sources, tombstones)
 from app.errors import Cancelled
 from app.export import json_lines, school_coverage_csv, school_paper_links_csv
 from app.faculty_merge import merge_faculty
@@ -194,8 +195,18 @@ class FullLibrary(unittest.TestCase):
             conn.execute(update(table).where(table.c.id == keep).values(locked_fields=["备注"], is_manual_locked=True))
             conn.execute(insert(attachments).values(kind="faculty", record_id=drop, identity="old",
                          role="page_html", filename="old.html", fetch_status="link_only", source_url=alias))
+            _, paper = upsert_entry(conn, PAPERS, Entry("papers", "work", {"论文标题": "科研论文"}, ""), return_id=True)
+            _, patent = upsert_entry(conn, TRANSFER, Entry("patents", "work", {"专利名称": "科研专利"}, ""), return_id=True)
+            for teacher, proof in ((keep, "name_unit"), (drop, "orcid")):
+                conn.execute(paper_faculty.insert().values(paper_id=paper, faculty_id=teacher, author_name="王一",
+                    source_id=PAPERS, author_ref="", evidence=proof))
+            conn.execute(patent_faculty.insert().values(patent_id=patent, faculty_id=drop, inventor_name="王一",
+                source_id=TRANSFER, evidence="patent_unit"))
+            conn.execute(faculty_profile_checks.insert().values(profile_key=alias, faculty_id=drop, checked_at=now()))
         preview = merge_faculty(self.db, [(keep, drop)], dry_run=True)
         self.assertEqual(preview["groups"][0]["kept"], keep)
+        self.assertEqual((preview["groups"][0]["paper_links_migrated"],
+                          preview["groups"][0]["patent_links_migrated"]), (1, 1))
         with self.db.engine.connect() as conn:
             self.assertIsNotNone(conn.scalar(select(table.c.id).where(table.c.id == drop)))
         merge_faculty(self.db, [(keep, drop)])
@@ -205,6 +216,10 @@ class FullLibrary(unittest.TestCase):
                              (keep, "人工", "教授", ["备注"]))
             self.assertEqual(conn.scalar(select(attachments.c.record_id)), keep)
             self.assertEqual(conn.scalar(select(tombstones.c.key)), alias)
+            self.assertEqual(conn.execute(select(paper_faculty.c.faculty_id, paper_faculty.c.evidence)).one(),
+                             (keep, "orcid"))
+            self.assertEqual(conn.scalar(select(patent_faculty.c.faculty_id)), keep)
+            self.assertEqual(conn.scalar(select(faculty_profile_checks.c.faculty_id)), keep)
             self.assertEqual(upsert_entry(conn, FACULTY, Entry("faculty", alias, {"姓名":"王一"}, alias,
                                                                org_id=unit["id"])), "skipped")
 
@@ -257,10 +272,11 @@ class FullLibrary(unittest.TestCase):
         old = "https://faculty.ecnu.edu.cn/_s16/old/main.psp"
         recent_alias = recent.replace("/main.psp", "/list.psp?ref=department")
         with self.db.write() as conn:
-            upsert_entry(conn, FACULTY, Entry("faculty", recent, {"姓名": "王一"}, recent))
-            upsert_entry(conn, FACULTY, Entry("faculty", old, {"姓名": "李二"}, old))
             expired = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
-            conn.execute(update(records["faculty"]).where(records["faculty"].c.unique_key == old).values(updated_at=expired))
+            for url, name, checked_at in ((recent, "王一", now()), (old, "李二", expired)):
+                _, teacher = upsert_entry(conn, FACULTY, Entry("faculty", url, {"姓名": name}, url), return_id=True)
+                conn.execute(faculty_profile_checks.insert().values(
+                    profile_key=url, faculty_id=teacher, checked_at=checked_at))
         rows = [{"cnUrl": recent_alias, "title": "王一"}, {"cnUrl": old, "title": "李二"}]
         unit = {"id": 1, "name": "测试学院"}
         with patch.object(collector, "fetch", return_value=b"<main>Details</main>") as fetch:
@@ -303,7 +319,10 @@ class FullLibrary(unittest.TestCase):
         sync_units(self.db, [Unit("a", "测试学院", "学院", faculty_url=api_url)])
         unit, = units(self.db)
         with self.db.write() as conn:
-            upsert_entry(conn, FACULTY, Entry("faculty", profile_key(recent), {"姓名": "王一"}, recent))
+            _, teacher = upsert_entry(conn, FACULTY, Entry("faculty", profile_key(recent), {"姓名": "王一"}, recent),
+                                      return_id=True)
+            conn.execute(faculty_profile_checks.insert().values(
+                profile_key=profile_key(recent), faculty_id=teacher, checked_at=now()))
         collector = self.collector(FacultyCollector, FACULTY)
         collector.ctx.mode, collector.ctx.log = "incremental", Mock()
         collector.ctx.count, collector.ctx.emit, collector.ctx.failure = Mock(), Mock(), Mock()
@@ -463,10 +482,11 @@ class FullLibrary(unittest.TestCase):
         collector = FacultyCollector(context)
 
         def respond(request):
-            if str(request.url) == entry:
+            if profile_key(str(request.url)) == profile_key(entry):
                 return httpx.Response(302, headers={"Location": final})
             self.assertEqual(str(request.url), final)
-            return httpx.Response(200, headers={"Content-Type": "text/html"}, content=b"<main>Profile</main>")
+            return httpx.Response(200, headers={"Content-Type": "text/html; charset=utf-8"},
+                                  content="<meta charset=utf-8><main><h1>王一</h1>Profile</main>".encode())
 
         with httpx.Client(transport=httpx.MockTransport(respond)) as client:
             collector.client = client
@@ -475,9 +495,16 @@ class FullLibrary(unittest.TestCase):
             self.assertEqual(tuple(conn.execute(select(snapshots.c.url, snapshots.c.request_url)).one()), (final, entry))
         collector.snapshot("https://sso.ecnu.edu.cn/login", "login", b"<main>Login</main>", "text/html", 200,
                            request_url=entry)
+        roster = [{"cnUrl": entry, "title": "王一"}]
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            collector.client = client
+            self.assertEqual(collector.profiles(unit, roster).attempted, 1)
+        with self.db.engine.connect() as conn:
+            self.assertEqual(set(conn.scalars(select(faculty_profile_checks.c.profile_key))),
+                             {profile_key(entry), profile_key(final)})
         with patch.object(collector, "fetch", side_effect=AssertionError("联网")) as fetch, \
              patch.object(collector, "profile_values", return_value={"姓名": "王一", "职称": "教授"}) as parse:
-            self.assertEqual(collector.profiles(unit, [{"cnUrl": entry, "title": "王一"}]).attempted, 0)
+            self.assertEqual(collector.profiles(unit, roster).attempted, 0)
             collector.replay()
         fetch.assert_not_called()
         parse.assert_called_once()
@@ -493,7 +520,7 @@ class FullLibrary(unittest.TestCase):
     def test_run_all_reports_author_refresh_failure(self):
         manager = Mock(db=self.db)
         manager.execute.return_value = {"status": "succeeded", "inserted": 1}
-        with patch.object(cli, "link_faculty_papers", side_effect=RuntimeError("测试关联失败")) as refresh:
+        with patch("app.research_refresh.link_faculty_papers", side_effect=RuntimeError("测试关联失败")) as refresh:
             result = cli.run_all(manager, "school", {})
         refresh.assert_called_once_with(self.db)
         self.assertEqual(manager.execute.call_count, 3)
@@ -503,7 +530,7 @@ class FullLibrary(unittest.TestCase):
     def test_run_all_skips_author_refresh_when_collection_is_cancelled(self):
         manager = Mock(db=self.db)
         manager.execute.return_value = {"status": "cancelled"}
-        with patch.object(cli, "link_faculty_papers") as refresh:
+        with patch("app.research_refresh.link_faculty_papers") as refresh:
             result = cli.run_all(manager, "school", {})
         refresh.assert_not_called()
         self.assertEqual(manager.execute.call_count, 1)
@@ -808,7 +835,7 @@ class FullLibrary(unittest.TestCase):
         client = httpx.Client
         ctx = SimpleNamespace(source_id=POLICY, asset_wait=lambda: None, log=lambda *_: None, wait=Mock())
         with patch("app.attachments.httpx.Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(serve), **kw)), \
-             patch("app.attachments.socket.getaddrinfo", return_value=[(None, None, None, "", ("93.184.216.34", 443))]):
+             patch("app.network.socket.getaddrinfo", return_value=[(None, None, None, "", ("93.184.216.34", 443))]):
             metadata, filename = fetch_original(self.db,
                 Original("policy_attachment", "https://kjy.ecnu.edu.cn/demo.pdf"), clean_filename(".pdf"), ctx)
         self.assertEqual(filename, "原件.pdf")
@@ -826,7 +853,7 @@ class FullLibrary(unittest.TestCase):
         client = httpx.Client
         ctx = SimpleNamespace(source_id=POLICY, asset_wait=Mock(), log=Mock(), wait=Mock())
         with patch("app.attachments.httpx.Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(send), **kw)), \
-             patch("app.attachments.socket.getaddrinfo", side_effect=resolved):
+             patch("app.network.socket.getaddrinfo", side_effect=resolved):
             with self.assertRaisesRegex(LinkOnly, "非公网"):
                 fetch_original(self.db, Original("policy_attachment", target), "demo.pdf", ctx)
         self.assertEqual(send.call_count, 1)
@@ -844,7 +871,7 @@ class FullLibrary(unittest.TestCase):
             return [(None, None, None, "", (addr, port))]
         client = httpx.Client
         with patch("app.attachments.httpx.Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(serve), **kw)), \
-             patch("app.attachments.socket.getaddrinfo", side_effect=resolved) as dns:
+             patch("app.network.socket.getaddrinfo", side_effect=resolved) as dns:
             fetch_original(self.db, Original("policy_attachment", "http://new.ecnu.edu.cn/files.pdf"), "file.pdf", ctx)
         self.assertEqual([c.args[:2] for c in dns.call_args_list], [("new.ecnu.edu.cn", 80), ("stcsm.sh.gov.cn", 8443)])
         self.assertEqual(sent, [("http://10.23.4.5/files.pdf", "new.ecnu.edu.cn", None),
@@ -855,7 +882,7 @@ class FullLibrary(unittest.TestCase):
         url = "http://new.ecnu.edu.cn:8080/file.pdf"
         for address in ("127.1.2.3", "0.0.0.0", "169.254.169.254", "224.0.0.1", "::1", "::", "fe80::1", "ff00::1", "::ffff:127.0.0.1"):
             with self.subTest(address=address), patch("app.attachments.httpx.Client.send") as send, \
-                 patch("app.attachments.socket.getaddrinfo", return_value=[(None, None, None, "", (address, 8080))]):
+                 patch("app.network.socket.getaddrinfo", return_value=[(None, None, None, "", (address, 8080))]):
                 with self.assertRaises(LinkOnly):
                     fetch_original(self.db, Original("policy_attachment", url), "file.pdf", ctx)
                 send.assert_not_called()
@@ -879,7 +906,7 @@ class FullLibrary(unittest.TestCase):
         send = Mock(side_effect=serve)
         ctx = SimpleNamespace(source_id=POLICY, asset_wait=Mock(), log=Mock(), wait=Mock())
         with patch("app.attachments.httpx.Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(send), **kw)), \
-             patch("app.attachments.socket.getaddrinfo", side_effect=resolved):
+             patch("app.network.socket.getaddrinfo", side_effect=resolved):
             meta, _ = fetch_original(self.db, from_private, "file.pdf", ctx)
             self.assertEqual(meta["mime_type"], "application/pdf")
             self.db.config["attachments"]["private_host_networks"] = {host: ["10.25.8.42/32"]}

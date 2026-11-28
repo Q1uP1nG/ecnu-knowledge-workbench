@@ -1,8 +1,6 @@
 import hashlib
-import ipaddress
 import os
 import re
-import socket
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +13,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from .db import attachments, now, records
 from .errors import Cancelled, NotFound
+from .network import NetworkBoundary, checked_addresses, host_allowed, private_networks_for
 
 TYPES = {
     ".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -23,9 +22,6 @@ TYPES = {
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 }
 IMAGE_TYPES = frozenset(value for value in TYPES.values() if value.startswith("image/"))
-PRIVATE_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
-))
 
 
 @dataclass(frozen=True)
@@ -203,21 +199,11 @@ def fetch_original(db, original, filename, context):
 def open_original_response(client, url, target, private_networks):
     host = target.hostname
     port = target.port or (443 if target.scheme == "https" else 80)
-    try:
-        addresses = dict.fromkeys(ipaddress.ip_address(info[4][0])
-                                  for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
-    except socket.gaierror as exc:
-        raise httpx.ConnectError("无法解析附件下载域名") from exc
     error = httpx.ConnectError("附件下载域名未返回可用地址")
-    safe_addresses = []
-    for address in addresses:
-        ip = getattr(address, "ipv4_mapped", None) or address
-        allowed_private = any(ip in network for network in private_networks)
-        blocked = ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or getattr(ip, "is_site_local", False)
-        if not blocked and (ip.is_global or allowed_private):
-            safe_addresses.append(address)
-    if addresses and not safe_addresses:
-        raise LinkOnly("附件下载地址解析到不允许的非公网 IP")
+    try:
+        safe_addresses = checked_addresses(host, port, private_networks)
+    except NetworkBoundary as exc:
+        raise LinkOnly(str(exc)) from None
     for address in safe_addresses:
         # Connect to the checked address while retaining the original hostname for TLS and HTTP.
         request = client.build_request("GET", httpx.URL(url).copy_with(host=str(address)),
@@ -233,20 +219,13 @@ def open_original_response(client, url, target, private_networks):
 def fetch_original_attempt(client, db, original, filename, context, hosts):
     url = original.url
     config = db.config["attachments"]
-    campus_hosts = config.get("private_host_networks") or {}
     for _ in range(5):
         target = urlsplit(url)
         host = target.hostname or ""
-        if target.scheme not in {"http", "https"} or target.username is not None or target.port == 0 or not any(
-                host == item or host.endswith("." + item) for item in hosts):
+        if (target.scheme not in {"http", "https"} or target.username is not None or target.port == 0 or
+                not host_allowed(host, hosts)):
             raise LinkOnly("下载地址不在该来源的自动归档域名范围内")
-        networks = tuple(ipaddress.ip_network(cidr) for cidr in (campus_hosts.get(host) or ()))
-        if host not in campus_hosts and any(host == item or host.endswith("." + item)
-                                            for item in config.get("private_dns_hosts", ("ecnu.edu.cn",))):
-            networks = PRIVATE_NETWORKS
-        if any(not any(network.version == block.version and network.subnet_of(block) for block in PRIVATE_NETWORKS)
-               for network in networks):
-            raise ValueError("附件私网例外只能使用 RFC 1918 或 IPv6 ULA 网段")
+        networks = private_networks_for(host, config)
         context.asset_wait()
         with closing(open_original_response(client, url, target, networks)) as response:
             if response.is_redirect and response.headers.get("location"):

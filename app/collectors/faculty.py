@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 from sqlalchemy import func, select
 
 from ..attachments import Original
-from ..db import digest, logs, now, org, records, runs, snapshots, tombstones
+from ..db import digest, faculty_profile_checks, logs, now, org, records, runs, snapshots, tombstones
 from ..errors import Cancelled
 from ..store import FACULTY_DETAIL_FIELDS, Entry, Unit, descendants, norm, sync_units, units
 from .base import BaseCollector, FetchError, clean, link, preferred, text_of
@@ -589,14 +589,6 @@ class FacultyCollector(BaseCollector):
         initial_urls = [site["url"], *site.get("urls", [])]
         seen_pages, evidence = set(), []
         limit = self.options.get("max_teachers_per_unit") or float("inf")
-        recent_days = self.options.get("skip_recent_days", 0) if self.ctx.mode == "incremental" else 0
-        recent = set()
-        if recent_days:
-            cutoff = (datetime.now(timezone.utc) - timedelta(days=recent_days)).isoformat()
-            with self.ctx.db.engine.connect() as conn:
-                recent = set(conn.scalars(select(snapshots.c.request_url).where(
-                    snapshots.c.source_id == self.ctx.source_id, snapshots.c.http_status == 200,
-                    snapshots.c.last_seen_at > cutoff).distinct()))
         matched = defaultdict(dict)
         for initial in initial_urls:
             for listing, candidates in self.department_pages(initial, site, seen_pages):
@@ -608,12 +600,13 @@ class FacultyCollector(BaseCollector):
                             not self.supplement_profile_allowed(url, listing, site)):
                         continue
                     matched[key][url] = (name, listing)
+        recent = self.recent_profiles(url for candidates in matched.values() for url in candidates)
         attempts = 0
         for key, candidates in matched.items():
             if len(candidates) != 1:
                 continue
             (url, (name, listing)), = candidates.items()
-            if url in recent:
+            if profile_key(url) in recent:
                 continue
             if attempts >= limit:
                 self.ctx.partial = True
@@ -625,7 +618,7 @@ class FacultyCollector(BaseCollector):
                     continue
                 possible = unavailable.get(key, set())
                 item = {"title": name, "url": final, "campus": next(iter(possible)) if len(possible) == 1 else ""}
-                if self.emit_supplement(unit, item, raw, site):
+                if self.emit_supplement(unit, item, raw, site, requested_url=url):
                     evidence.append(item)
             except Cancelled:
                 raise
@@ -658,16 +651,17 @@ class FacultyCollector(BaseCollector):
                     seen.add(url)
                     yield url, gzip.decompress(raw)
 
-    def emit_supplement(self, unit, item, raw, site):
+    def emit_supplement(self, unit, item, raw, site, *, requested_url=None):
         values = self.supplement_values(unit, item, raw, site)
         if values is None:
             return False
         name = item["title"]
         campus, url = item["campus"], item["url"]
         original = Original("page_html", url, f"{name}.html", raw)
+        checked = tuple(dict.fromkeys(map(profile_key, (requested_url, url)))) if requested_url else ()
         self.ctx.emit(Entry("faculty", profile_key(campus or url), values, campus or url, org_id=unit["id"],
                             aliases=(profile_key(url),), attachments=(original,), faculty_supplement=True,
-                            allow_new_faculty=bool(campus)))
+                            allow_new_faculty=bool(campus), checked_profile_keys=checked))
         return True
 
     def supplement_values(self, unit, item, raw, site):
@@ -797,7 +791,12 @@ class FacultyCollector(BaseCollector):
             except FetchError as exc:
                 if exc.status not in {301, 302, 303, 307, 308} or not getattr(self, "response_location", None):
                     raise
-                url = link(url, self.response_location)
+                target = link(url, self.response_location)
+                if not is_campus_url(target):
+                    break
+                if urlsplit(url).scheme == "https" and urlsplit(target).scheme != "https":
+                    raise ValueError("校内页面跳转降级为非 HTTPS")
+                url = target
         raise ValueError("校内页面跳转离开校内域名或超过保护上限")
 
     def collect_campus_directory(self, unit, url, batch):
@@ -907,32 +906,24 @@ class FacultyCollector(BaseCollector):
             return prior
         return unit
 
+    def recent_profiles(self, urls):
+        days = self.options.get("skip_recent_days", 0)
+        if not days or self.ctx.mode != "incremental":
+            return set()
+        keys = {profile_key(url) for url in urls if url}
+        if not keys:
+            return set()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="microseconds")
+        with self.ctx.db.engine.connect() as conn:
+            return set(conn.scalars(select(faculty_profile_checks.c.profile_key).where(
+                faculty_profile_checks.c.profile_key.in_(keys), faculty_profile_checks.c.checked_at > cutoff)))
+
     def profiles(self, unit, items, *, department=False, batch=None, campus_only=False):
         if batch is None:
             batch = ProfileBatch()
         targets = [(row, link(self.config["faculty_unit"], row.get("cnUrl"),
                              None if department else "faculty.ecnu.edu.cn")) for row in items]
-        recent = set()
-        days = self.options.get("skip_recent_days", 0)
-        if days and self.ctx.mode == "incremental":
-            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="microseconds")
-            faculty = records["faculty"]
-            keys = {profile_key(url) for _, url in targets if url}
-            with self.ctx.db.engine.connect() as conn:
-                known = {key: (source, updated) for key, source, updated in conn.execute(
-                    select(faculty.c.unique_key, faculty.c.source_url, faculty.c.updated_at)
-                    .where(faculty.c.unique_key.in_(keys)))}
-                recent = {key for key, (_, updated) in known.items() if updated > cutoff}
-                candidates = {url: profile_key(url) for _, url in targets if url and profile_key(url) in known}
-                for key, (url, _) in known.items():
-                    candidates[key] = key
-                    if url:
-                        candidates.setdefault(url, key)
-                for url, request_url in conn.execute(select(snapshots.c.url, snapshots.c.request_url).where(
-                        snapshots.c.source_id == "ecnu_faculty", snapshots.c.http_status == 200,
-                        snapshots.c.url.in_(candidates) | snapshots.c.request_url.in_(candidates),
-                        snapshots.c.last_seen_at > cutoff).distinct()):
-                    recent.update(candidates[link] for link in (url, request_url) if link in candidates)
+        recent = self.recent_profiles(url for _, url in targets)
         for row, url in targets:
             if not url:
                 self.ctx.failure("师资目录条目缺少教师主页地址")
@@ -945,6 +936,7 @@ class FacultyCollector(BaseCollector):
                 break
             batch.attempted += 1
             try:
+                requested_url = url
                 if campus_only:
                     raw, response_url = self.fetch_campus_page(url)
                 else:
@@ -968,7 +960,12 @@ class FacultyCollector(BaseCollector):
                         raise ValueError("院系名录跳转到未配置的教师主页域名")
                     url = response_url
                 values = self.profile_values(soup, row, target["name"], department=department)
-                self.emit_profile(values, url, target["id"], raw)
+                # The roster supplies a fallback name. It alone does not verify the detail page.
+                name = norm(values.get("姓名"))
+                checked = ()
+                if name and name in norm(text_of(soup)):
+                    checked = tuple(dict.fromkeys(map(profile_key, (requested_url, response_url))))
+                self.emit_profile(values, url, target["id"], raw, checked_profile_keys=checked)
             except Cancelled:
                 raise
             except Exception as exc:
@@ -984,7 +981,7 @@ class FacultyCollector(BaseCollector):
             if name:
                 self.unavailable[unit["id"]][name].add(url)
 
-    def emit_profile(self, values, url, unit_id, raw, *, match_alias=True):
+    def emit_profile(self, values, url, unit_id, raw, *, match_alias=True, checked_profile_keys=()):
         key, primary_url = profile_key(url), url
         if match_alias and unit_id and raw:
             table = records["faculty"]
@@ -1000,7 +997,8 @@ class FacultyCollector(BaseCollector):
                         key, primary_url, existing = candidates[0]
                         values = {**values, **{field: value for field, value in existing.items() if value}}
         original = Original("page_html", url, f'{values["姓名"]}.html', raw, fetchable=raw is not None)
-        self.ctx.emit(Entry("faculty", key, values, primary_url, org_id=unit_id, attachments=(original,)))
+        self.ctx.emit(Entry("faculty", key, values, primary_url, org_id=unit_id, attachments=(original,),
+                            checked_profile_keys=checked_profile_keys))
 
     def profile_values(self, soup, row, unit_name, department=False, *, supplement=False, rank_override=None):
         body = soup if supplement else preferred(soup, self.selectors["profile"]) or soup
