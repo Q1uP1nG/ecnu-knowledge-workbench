@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from .collectors.faculty import is_campus_url, norm, profile_key
 from .collectors.lens_scholar import SOURCE_ID as LENS, ids, work_doi
-from .collectors.openalex import paper_unit_names
+from .collectors.openalex import match_affiliation_units, paper_unit_names
 from .collectors.transfer import TEACHING_UNITS
 from .db import (now, org, paper_authorship_evidence, paper_doi_conflicts, paper_faculty, paper_keys, paper_org,
                  patent_faculty, records, snapshots, tombstones)
@@ -28,7 +28,7 @@ ORCID = re.compile(r"\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b", re.I)
 PROFILE_ORCID = re.compile(rb"(?:https?://orcid\.org/|\bORCID\s*(?:iD)?\s*[:=]?\s*)(\d{4}-\d{4}-\d{4}-\d{3}[\dX])\b", re.I)
 DOI = re.compile(r"""10\.\d{4,9}/[^\s<>"'，；。）、]+""", re.I)
 RANK = {"orcid": 5, "email": 5, "profile_doi": 4, "author_id": 3,
-        "name_unit": 2, "cnki_unit": 2, "cnki_coauthors": 1}
+        "profile_title": 3, "name_unit": 2, "cnki_unit": 2, "cnki_coauthors": 1}
 
 
 def name_keys(name):
@@ -171,11 +171,11 @@ def cached_authorships(conn, config):
                     yield Authorship(paper_id, source, name, ref, number, texts, doi)
 
 
-def build_links(conn, db):
+def build_links(conn, db, education, education_papers, unit_names):
     groups = faculty_groups(conn)
     faculty = records["faculty"]
     names, emails, dois, profiles = (defaultdict(set) for _ in range(4))
-    departments, chinese_names = {}, {}
+    departments, chinese_names, education_publications = {}, {}, {}
     faculty_query = (select(faculty.c.id, faculty.c.source_url, faculty.c.org_unit_id, faculty.c["values"])
                      .join(org, org.c.id == faculty.c.org_unit_id).where(org.c.archived.is_(False)))
     for faculty_id, url, unit_id, values in conn.execute(faculty_query):
@@ -184,6 +184,8 @@ def build_links(conn, db):
             names[key].add(faculty_id)
         chinese_names[faculty_id] = bool(re.fullmatch(r"[\u3400-\u9fff]{2,4}", norm(name)))
         departments[faculty_id] = unit_id
+        if education and unit_id == education[0]:
+            education_publications[faculty_id] = norm(values.get("代表性成果"))
         for email in EMAIL.findall(values.get("联系邮箱") or ""):
             emails[email.lower()].add(faculty_id)
         for value in DOI.findall(values.get("代表性成果") or ""):
@@ -197,22 +199,25 @@ def build_links(conn, db):
         if faculty_id in departments and is_campus_url(key):
             profiles[profile_key(key)].add(faculty_id)
     orcids = profile_orcids(conn, profiles)
-    unit_names = paper_unit_names(db)
+    prior_dois = set(conn.execute(select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id)
+                                 .where(paper_faculty.c.evidence == "profile_doi")))
+    papers = records["papers"]
 
     @cache
     def matched_units(text):
-        raw = norm(text)
-        return {unit_id for unit_id, terms in unit_names if any(term in raw for term in terms)}
+        return match_affiliation_units(text, unit_names)
 
     proposed = []
     anchors = defaultdict(set)
     name_units = defaultdict(set)
     for author in cached_authorships(conn, db.config):
+        own_units = set().union(*(matched_units(text) for text in author.affiliations))
+        if education and education[0] in own_units:
+            education_papers.add(author.paper_id)
         author_keys = name_keys(author.name)
         candidates = set().union(*(names.get(key, set()) for key in author_keys))
         if not candidates:
             continue
-        own_units = set().union(*(matched_units(text) for text in author.affiliations))
         affiliations_emails = {email.lower() for text in author.affiliations for email in EMAIL.findall(text)}
         proofs = {
             "orcid": candidates & orcids.get(author.orcid, set()),
@@ -226,6 +231,14 @@ def build_links(conn, db):
             proofs = {key: {i for i in found if i in exact or not chinese_names[i]} for key, found in proofs.items()}
             plausible = {i for i in plausible if i in exact or not chinese_names[i]}
             candidates = {i for i in candidates if i in exact or not chinese_names[i]}
+        if len(plausible) > 1 and education and education[0] in own_units and not any(proofs.values()):
+            # A complete title on an official profile can distinguish authors with identical romanized names.
+            title = norm(conn.scalar(select(papers.c["values"]["论文标题"].as_string())
+                                     .where(papers.c.id == author.paper_id)))
+            if len(title) >= 24:
+                found = {i for i in plausible if title in education_publications.get(i, "")}
+                if len(found) == 1:
+                    proofs["profile_title"] = found
         direct = set().union(*proofs.values())
         candidate_profiles = candidates
         plausible_profiles = plausible
@@ -239,7 +252,9 @@ def build_links(conn, db):
                 anchors[identity].update(direct)
             continue
         if direct and not proofs["email"] and not proofs["orcid"] and own_units and not (direct & plausible):
-            continue
+            if not education or education[0] not in own_units or not any(
+                    (author.paper_id, faculty_id) in prior_dois for faculty_id in direct_profiles):
+                continue
         if identity:
             anchors[identity].update(direct)
             if len(plausible) == 1:
@@ -267,7 +282,7 @@ def build_links(conn, db):
             links[key] = dict(paper_id=author.paper_id, faculty_id=faculty_id, author_name=author.name,
                               source_id=author.source_id, author_ref=author.ref, evidence=evidence)
     verified = {(link["paper_id"], link["faculty_id"]): link for link in links.values()}
-    return verified | cnki_links(conn, verified, groups)
+    return verified | cnki_links(conn, verified, groups, education, education_papers)
 
 
 def sync_faculty_links(conn, table, key, desired, dry_run, *, record_ids=None):
@@ -301,31 +316,38 @@ def active_affiliations(conn):
     return set(all_units), teacher_units, academic
 
 
-def infer_paper_affiliations(conn, links, dry_run):
+def infer_paper_affiliations(conn, links, dry_run, education_id=None, education_papers=()):
     table = records["papers"]
     valid, teacher_units, academic = active_affiliations(conn)
     direct = set()
     inferred = set()
+    education_existing = set()
     for paper_id, unit_id, basis in conn.execute(select(paper_org)):
         if basis == "inferred":
             inferred.add((paper_id, unit_id))
         elif unit_id in valid:
             direct.add(paper_id)
+            if unit_id == education_id:
+                education_existing.add(paper_id)
     missing = set()
+    education_additions = set()
     total = 0
     for paper_id, unit_id, locks in conn.execute(select(table.c.id, table.c.org_unit_id, table.c.locked_fields)):
         total += 1
         if unit_id in valid:
             direct.add(paper_id)
+        if paper_id in education_papers and paper_id not in education_existing and "@org_unit_id" not in locks:
+            education_additions.add(paper_id)
         if paper_id not in direct and "@org_unit_id" not in locks:
             missing.add(paper_id)
+    missing -= education_additions
     matches = defaultdict(set)
     for paper_id, faculty_id in links:
         if paper_id in missing and (unit_id := teacher_units.get(faculty_id)):
             matches[paper_id].add(unit_id)
     desired = {(paper_id, unit_id) for paper_id, units in matches.items() for unit_id in (units & academic or units)}
     additions, removals = desired - inferred, inferred - desired
-    if not dry_run and (additions or removals):
+    if not dry_run and (additions or removals or education_additions):
         stamp = now()
         if removals:
             conn.execute(delete(paper_org).where(paper_org.c.paper_id == bindparam("old_paper_id"),
@@ -334,19 +356,28 @@ def infer_paper_affiliations(conn, links, dry_run):
         if additions:
             conn.execute(insert(paper_org).on_conflict_do_nothing(),
                          [dict(paper_id=paper, unit_id=unit, basis="inferred") for paper, unit in sorted(additions)])
-        for paper_id in {paper for paper, _ in additions | removals}:
+        if education_additions:
+            conn.execute(insert(paper_org).on_conflict_do_nothing(),
+                         [dict(paper_id=paper, unit_id=education_id, basis="source")
+                          for paper in sorted(education_additions)])
+        for paper_id in {paper for paper, _ in additions | removals} | education_additions:
             conn.execute(update(table).where(table.c.id == paper_id).values(updated_at=stamp))
     before = direct | {paper for paper, unit in inferred if unit in valid}
-    after = direct | matches.keys()
+    after = direct | matches.keys() | education_additions
     return {"total": total, "before": len(before), "filled": len(after - before), "after": len(after),
-            "inferred_added": len(additions), "inferred_removed": len(removals)}
+            "inferred_added": len(additions), "inferred_removed": len(removals),
+            "education_source_added": len(education_additions)}
 
 
 def link_faculty_papers(db, *, dry_run=False):
     with (db.engine.connect() if dry_run else db.write()) as conn:
-        desired = build_links(conn, db)
+        unit_names = paper_unit_names(db)
+        education = next((unit for unit in unit_names if unit[2]), None)
+        education_papers = set()
+        desired = build_links(conn, db, education, education_papers, unit_names)
         report = sync_faculty_links(conn, paper_faculty, "paper_id", desired, dry_run)
-        report["affiliations"] = infer_paper_affiliations(conn, desired, dry_run)
+        report["affiliations"] = infer_paper_affiliations(conn, desired, dry_run, education[0] if education else None,
+                                                       education_papers)
         report["author_names"] = sync_paper_author_names(conn, desired, dry_run)
         cnki = [(paper, faculty) for (paper, faculty), row in desired.items() if row["source_id"] == CNKI]
         report["cnki"] = {"links": len(cnki), "papers": len({paper for paper, _ in cnki}),

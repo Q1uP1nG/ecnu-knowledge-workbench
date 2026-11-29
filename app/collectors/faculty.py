@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from ..attachments import Original
 from ..db import digest, faculty_profile_checks, logs, now, org, records, runs, snapshots, tombstones
 from ..errors import Cancelled
-from ..store import FACULTY_DETAIL_FIELDS, Entry, Unit, descendants, norm, sync_units, units
+from ..store import FACULTY_DETAIL_FIELDS, Entry, Unit, append_notes, descendants, norm, sync_units, units
 from .base import BaseCollector, FetchError, clean, link, preferred, text_of
 
 SCHOOL = "华东师范大学"
@@ -357,6 +357,7 @@ class FacultyCollector(BaseCollector):
                 alternatives.update({norm(alias): name for alias in aliases})
         for name, aliases in self.config.get("faculty_aliases", {}).items():
             alternatives.update({norm(alias): name for alias in aliases})
+        websites = self.config.get("website_overrides", {})
         faculty = {}
         try:
             for page in range(1, 101):
@@ -379,7 +380,7 @@ class FacultyCollector(BaseCollector):
                         continue
                     name = alternatives.get(norm(label)) or alternatives.get(norm(label.split("、")[0])) or label
                     if name not in official:
-                        official[name] = ("", ROOT_KEY, "")
+                        official[name] = (websites.get(name, ""), ROOT_KEY, "")
                     if item.get("count"):
                         query = urlencode({"wp_tw_orgId": directory_id, "wp_tw_orgName": label,
                                           "wp_tw_displayStyle": 1, "wp_tw_complete": 0,
@@ -391,6 +392,8 @@ class FacultyCollector(BaseCollector):
             raise
         except Exception as exc:
             self.ctx.failure(f"教师主页目录读取失败：{exc}", self.config["faculty_directory"])
+        internal = set(map(norm, self.config.get("affiliation_aliases", {}).get("教育学部", ())))
+        official = {name: details for name, details in official.items() if norm(name) not in internal}
         for name, site in self.config.get("department_sources", {}).items():
             if name in official:
                 faculty[name] = site["url"]
@@ -502,6 +505,14 @@ class FacultyCollector(BaseCollector):
             if not unit["enabled"] or unit["name"] not in configured or allowed is not None and unit["id"] not in allowed:
                 continue
             site = configured[unit["name"]]
+            if roster := site.get("active_roster"):
+                try:
+                    if replay:
+                        self.replay_supplement(unit, roster)
+                    else:
+                        self.collect_supplement(unit, roster)
+                except (FetchError, ValueError) as exc:
+                    self.ctx.failure(f'{unit["name"]} 在职名录：{exc}', roster["url"])
             try:
                 if site.get("table_rows"):
                     pages = (self.supplement_html([site["url"]]) if replay else
@@ -577,13 +588,14 @@ class FacultyCollector(BaseCollector):
             return False
         host = urlsplit(url).hostname
         allowed = {urlsplit(listing).hostname, *site.get("profile_hosts", [])}
-        return (host not in {"faculty.ecnu.edu.cn", "sso.ecnu.edu.cn"} and
+        return (host != "sso.ecnu.edu.cn" and (site.get("subjects") or host != "faculty.ecnu.edu.cn") and
                 host.removeprefix("www.") in {value.removeprefix("www.") for value in allowed if value})
 
     def collect_supplement(self, unit, site):
         missing = self.supplement_candidates(unit["id"])
         unavailable = self.unavailable[unit["id"]]
-        if not missing and not unavailable:
+        subjects = set(site.get("subjects", ()))
+        if not subjects and not missing and not unavailable:
             self.ctx.log("info", f'{unit["name"]} 没有可唯一匹配的待补教师', site["url"])
             return
         initial_urls = [site["url"], *site.get("urls", [])]
@@ -596,16 +608,16 @@ class FacultyCollector(BaseCollector):
                     name = self.supplement_name(candidate["title"])
                     key = norm(name)
                     url = link(listing, candidate["cnUrl"])
-                    if ((key not in missing and len(unavailable.get(key, ())) != 1) or
+                    if (not key or (not subjects and key not in missing and len(unavailable.get(key, ())) != 1) or
                             not self.supplement_profile_allowed(url, listing, site)):
                         continue
-                    matched[key][url] = (name, listing)
+                    matched[key][url] = (name, listing, candidate.get("subject"), candidate.get("career"))
         recent = self.recent_profiles(url for candidates in matched.values() for url in candidates)
         attempts = 0
         for key, candidates in matched.items():
             if len(candidates) != 1:
                 continue
-            (url, (name, listing)), = candidates.items()
+            (url, (name, listing, subject, career)), = candidates.items()
             if profile_key(url) in recent:
                 continue
             if attempts >= limit:
@@ -613,17 +625,29 @@ class FacultyCollector(BaseCollector):
                 break
             attempts += 1
             try:
-                raw, final = self.fetch_campus_page(url)
+                if subjects:
+                    raw, final = self.fetch_campus_page(url, allowed=lambda target: self.supplement_profile_allowed(target, listing, site))
+                else:
+                    raw, final = self.fetch_campus_page(url)
                 if not self.supplement_profile_allowed(final, listing, site):
                     continue
                 possible = unavailable.get(key, set())
                 item = {"title": name, "url": final, "campus": next(iter(possible)) if len(possible) == 1 else ""}
+                if subjects:
+                    item.update(subject=subject if subject in subjects else "", rank=clean(career))
                 if self.emit_supplement(unit, item, raw, site, requested_url=url):
                     evidence.append(item)
+                elif subjects and final != url:
+                    self.ctx.count("skipped")
+                    self.ctx.log("warning", f'{unit["name"]} 跳转后的主页未能核实教师姓名：{final}', url)
             except Cancelled:
                 raise
             except (FetchError, ValueError) as exc:
-                self.ctx.failure(f'{unit["name"]} 二级教师详情：{exc}', url)
+                if subjects and (getattr(exc, "status", None) in {404, 410} or isinstance(exc, ValueError)):
+                    self.ctx.count("skipped")
+                    self.ctx.log("warning", f'{unit["name"]} 跳过不可用教师主页：{exc}', url)
+                else:
+                    self.ctx.failure(f'{unit["name"]} 二级教师详情：{exc}', url)
         if evidence:
             self.snapshot(site["url"], digest(["faculty-supplement", unit["name"]]),
                           json.dumps(evidence, ensure_ascii=False).encode(), self.SUPPLEMENT_CACHE, 200)
@@ -659,28 +683,35 @@ class FacultyCollector(BaseCollector):
         campus, url = item["campus"], item["url"]
         original = Original("page_html", url, f"{name}.html", raw)
         checked = tuple(dict.fromkeys(map(profile_key, (requested_url, url)))) if requested_url else ()
+        roster = bool(site.get("subjects"))
         self.ctx.emit(Entry("faculty", profile_key(campus or url), values, campus or url, org_id=unit["id"],
                             aliases=(profile_key(url),), attachments=(original,), faculty_supplement=True,
-                            allow_new_faculty=bool(campus), checked_profile_keys=checked))
+                            allow_new_faculty=bool(campus) or roster, checked_profile_keys=checked, faculty_roster=roster))
         return True
 
     def supplement_values(self, unit, item, raw, site):
         page = copy(BeautifulSoup(raw, "lxml"))
+        name = item["title"]
+        roster = bool(site.get("subjects"))
+        if roster and not any(norm(self.supplement_name(text_of(node))) == norm(name) for node in
+                             page.select(self.selectors["name"] + ", .arti_title, .news_title, title")):
+            return None
         for node in page.select(PAGE_CHROME):
             if node.parent is not None:
                 node.decompose()
-        name = item["title"]
         heading = preferred(page, site.get("name", ".arti_title, .teacher-name, .news_title, h1, .tec_name"))
         body = preferred(page, site.get("profile", self.selectors["profile"]))
         if body is None:
             if site.get("profile"):
                 return None
             body = page
-        if norm(name) not in norm(text_of(heading) + " " + text_of(body)[:500]):
+        if not roster and norm(name) not in norm(text_of(heading) + " " + text_of(body)[:500]):
             return None
         role = text_of(preferred(page, site["title"])) if site.get("title") else text_of(
             preferred(body, self.selectors["title"]))
         rank = supplement_rank(body, name, role)
+        if roster and not rank and SUPPLEMENT_RANK.fullmatch(item.get("rank", "")):
+            rank = item["rank"]
         if not rank and site.get("named_title"):
             pattern = re.compile(r"我院\s*" + re.escape(name) + r"\s*(" + SUPPLEMENT_RANK.pattern + r")")
             mentions = {m[1] for node in page.select(site["named_title"]) if (m := pattern.search(text_of(node)))}
@@ -688,7 +719,10 @@ class FacultyCollector(BaseCollector):
         values = self.profile_values(body, {"title": name}, unit["name"], department=True,
                                      supplement=True, rank_override=rank)
         values["姓名"] = self.supplement_name(values["姓名"])
-        if norm(values["姓名"]) == norm(name) and any(values.get(field) for field in FACULTY_DETAIL_FIELDS):
+        if roster and item.get("subject") in site["subjects"]:
+            values["备注"] = append_notes(values.get("备注"), f'学部学科：{item["subject"]}')
+        if norm(values["姓名"]) == norm(name) and (any(values.get(field) for field in FACULTY_DETAIL_FIELDS) or
+                                                roster and values.get("备注")):
             return values
 
     def replay(self):
@@ -782,9 +816,9 @@ class FacultyCollector(BaseCollector):
                 return batch
         raise ValueError("师资目录超过分页保护上限")
 
-    def fetch_campus_page(self, url):
+    def fetch_campus_page(self, url, *, allowed=is_campus_url):
         visited = set()
-        while is_campus_url(url) and url not in visited and len(visited) < 5:
+        while allowed(url) and url not in visited and len(visited) < 5:
             visited.add(url)
             try:
                 return self.fetch(url, follow_redirects=False), url
@@ -792,7 +826,7 @@ class FacultyCollector(BaseCollector):
                 if exc.status not in {301, 302, 303, 307, 308} or not getattr(self, "response_location", None):
                     raise
                 target = link(url, self.response_location)
-                if not is_campus_url(target):
+                if not allowed(target):
                     break
                 if urlsplit(url).scheme == "https" and urlsplit(target).scheme != "https":
                     raise ValueError("校内页面跳转降级为非 HTTPS")
@@ -875,19 +909,21 @@ class FacultyCollector(BaseCollector):
         if not match:
             raise ValueError("名录 DOM 没有公开栏目编号")
         size = 50
+        orders = api.get("orders") or [{"field": api["order"], "type": api.get("direction", "desc")}]
+        subject = api.get("subject_field")
         for number in range(1, 51):
             payload = json.loads(self.fetch(api["url"], data={
                 "siteId": api["site_id"], "columnId": match[1].decode(),
                 "pageIndex": number, "rows": size,
-                "orders": json.dumps([{"field": api["order"], "type": api.get("direction", "desc")}]),
-                "conditions": json.dumps([{"field": "scope", "value": 1, "judge": "="}]),
-                "returnInfos": return_fields("title f3 publishTime"),
+                "orders": json.dumps(orders),
+                "conditions": json.dumps([{"field": "scope", "value": api.get("scope", 1), "judge": "="}]),
+                "returnInfos": return_fields("title f3 publishTime" + (f" {subject}" if subject else "")),
             }, headers={"Referer": initial, "X-Requested-With": "XMLHttpRequest"}))
             items = payload.get("data")
             if not isinstance(items, list):
                 raise ValueError("名录接口未返回教师列表")
             yield initial, [{"cnUrl": item.get("url"), "title": item.get("title"),
-                             "career": item.get(api.get("rank_field"))} for item in items]
+                             "career": item.get(api.get("rank_field")), "subject": item.get(subject)} for item in items]
             if not items or number * size >= int(payload.get("total") or 0):
                 return
         raise ValueError("院系网站名录超过接口分页上限")

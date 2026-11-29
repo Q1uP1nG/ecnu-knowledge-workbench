@@ -8,7 +8,7 @@ from ..store import Entry, doi_key, local_date
 from .base import BaseCollector, FetchError, clean
 from .faculty import norm
 from .lens_patents import LENS_ID, OFFSET_LIMIT, token
-from .openalex import paper_unit_names
+from .openalex import match_affiliation_units, paper_unit_names
 
 SOURCE_ID = "ecnu_lens_scholar"
 URL = "https://api.lens.org/scholarly/search"
@@ -58,8 +58,8 @@ def article_entry(work, key, ror, names, today):
         author.get("first_name"), author.get("last_name"))))) for author in work.get("authors") or []]
     if not any(people):
         return None
-    raw = [norm(item.get("name_original") or item.get("name")) for item in affiliations]
-    units = tuple(unit_id for unit_id, terms in names if any(term in affiliation for term in terms for affiliation in raw))
+    units = tuple(sorted(set().union(*(match_affiliation_units(item.get("name_original") or item.get("name"), names)
+                                      for item in affiliations))))
     lens_id = str(work.get("lens_id") or "")
     aliases = [key]
     if LENS_ID.fullmatch(lens_id):

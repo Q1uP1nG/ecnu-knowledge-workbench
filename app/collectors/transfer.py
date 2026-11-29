@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from ..db import org, records
 from ..patent_identity import patent_key
-from ..store import Entry
+from ..store import Entry, education_affiliation, norm
 from .base import clean, text_of
 from .faculty import person_name
 from .notices import NoticeCollector, article_lines
@@ -149,6 +149,10 @@ def affiliation_evidence(db, text, people, *, fallback=""):
         mentioned = {name for name, _ in units.values() if name in (text or "")}
         specific = {name for name in mentioned if not any(name != other and name in other for other in mentioned)}
         explicit = [unit_id for unit_id, (name, _) in units.items() if name in specific]
+        if not explicit:
+            aliases = db.config["sources"]["ecnu_faculty"].get("affiliation_aliases", {}).get("教育学部", ())
+            if education_affiliation(text, set(map(norm, aliases))):
+                explicit = [unit_id for unit_id, (name, _) in units.items() if name == "教育学部"]
         if len(explicit) == 1:
             return explicit[0], "source"
         if not names:

@@ -37,6 +37,7 @@ class Entry:
     allow_new_faculty: bool = False
     org_unit_basis: str = "source"
     checked_profile_keys: tuple[str, ...] = ()
+    faculty_roster: bool = False
 
 
 FACULTY_DETAIL_FIELDS = ("职称", "研究方向详述", "研究方向关键词", "代表性成果", "联系邮箱")
@@ -46,6 +47,24 @@ PROFILE_STATES = ("all", "complete", "bare", "bare_with_outputs", "bare_no_outpu
 
 def norm(name):
     return "".join(char for char in unicodedata.normalize("NFKC", name or "").casefold() if char.isalnum())
+
+
+def education_affiliation(text, aliases):
+    text = re.sub(r"华东师范大学|\beast\s+china\s+normal\s+university\b|\becnu\b", ",", text or "", flags=re.I)
+    parts = set()
+    for piece in re.split(r"[,，;；、。:\n：()（）]", text):
+        parts.add(norm(re.sub(r"^\s*the\s+", "", piece, flags=re.I)))
+        # English exports sometimes concatenate complete departments without commas.
+        for unit in re.split(r"\s+(?:and\s+|&\s+)?(?=(?:the\s+)?(?:faculty of|department of|institute (?:of|for)|"
+                             r"school of|center for|shanghai engineering research center)\b)", piece.strip(), flags=re.I):
+            parts.add(norm(re.sub(r"^the\s+", "", unit, flags=re.I)))
+    return bool(parts & aliases or any(part.removeprefix("教育学部") in aliases for part in parts))
+
+
+def append_notes(old, additions):
+    lines = set((old or "").splitlines())
+    new = list(dict.fromkeys(line for line in (additions or "").splitlines() if line and line not in lines))
+    return "\n".join(filter(None, [old, *new]))
 
 
 def company_name_key(name):
@@ -59,6 +78,10 @@ def supplement_faculty(conn, source_id, entry, values):
     known = set(conn.scalars(select(table.c.id).where(table.c.unique_key.in_((entry.key, *entry.aliases)))))
     if len(candidates) > 1 or known and (not candidates or known != {candidates[0]["id"]}):
         return "skipped", None
+    if entry.faculty_roster and not known:
+        names = conn.scalars(select(table.c["values"]["姓名"].as_string()))
+        if sum(norm(name) == norm(values["姓名"]) for name in names) > len(candidates):
+            return "skipped", None
     if not candidates:
         if not entry.allow_new_faculty:
             return "skipped", None
@@ -73,6 +96,10 @@ def supplement_faculty(conn, source_id, entry, values):
                if values.get(field) and not old.get(field) and field not in row["locked_fields"]
                and (field != "研究方向关键词" or not old.get("研究方向详述")
                     or old["研究方向详述"] == values.get("研究方向详述"))}
+    if entry.faculty_roster and values.get("备注") and "备注" not in row["locked_fields"]:
+        note = append_notes(old.get("备注"), values["备注"])
+        if note != old.get("备注"):
+            changes["备注"] = note
     if not changes:
         return "skipped", row["id"]
     conn.execute(update(table).where(table.c.id == row["id"]).values(values=old | changes, updated_at=now()))
@@ -225,6 +252,9 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         for field in FACULTY_DETAIL_FIELDS:
             if not values.get(field) and found["values"].get(field):
                 values.pop(field, None)
+        previous_note = found["values"].get("备注") or ""
+        if values.get("备注") and any(line.startswith(("学部学科：", "学部内系所/学科：")) for line in previous_note.splitlines()):
+            values["备注"] = append_notes(previous_note, values["备注"])
     if entry.kind == "companies":
         if found and found["evidence_date"] > entry.evidence_date:
             return ("skipped", found["id"]) if return_id else "skipped"

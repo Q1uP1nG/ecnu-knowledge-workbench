@@ -9,6 +9,7 @@ from .collectors.transfer import TEACHING_UNITS
 from .db import digest, org, paper_org, patent_faculty, records, snapshots
 from .faculty_identity import unique_faculty
 from .paper_authors import HAN_NAME, name_key
+from .store import education_affiliation
 
 
 CNKI = "cnki_manual_export"
@@ -57,7 +58,7 @@ def network_candidate(candidates, author, departments, neighbors, groups):
     return unique_faculty(groups, corroborated)
 
 
-def cnki_links(conn, verified, groups):
+def cnki_links(conn, verified, groups, education, education_papers):
     faculty, papers = records["faculty"], records["papers"]
     query = select(papers.c.id, papers.c.unique_key, papers.c.org_unit_id, papers.c.locked_fields,
                    papers.c["values"]["作者"].as_string()).where(
@@ -105,6 +106,9 @@ def cnki_links(conn, verified, groups):
             source_units = set().union(*(units[name_key(text.strip().removeprefix(SCHOOL))]
                                          for text in NAME_SPLIT.split(affiliations) if text.strip().startswith(SCHOOL)))
             scopes = (scopes | legacy_links[paper_id] | scalar_unit) & source_units
+            if education and education[0] in unit_types and education_affiliation(affiliations, education[1]):
+                scopes.add(education[0])
+                education_papers.add(paper_id)
         for name in names:
             if name in verified_names[paper_id]:
                 continue

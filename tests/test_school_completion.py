@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import select, update
 
+from app.collectors.base import FetchError
 from app.collectors.faculty import FacultyCollector
 from app.db import Database, attachments, paper_faculty, paper_org, patent_faculty, records, tombstones
 from app.demo import seed
@@ -42,6 +43,53 @@ class SchoolCompletion(unittest.TestCase):
         return upsert_entry(conn, "ecnu_faculty", Entry(
             "faculty", key, {"姓名": name, "所属学院/系": "材料学院", **fields},
             f"https://faculty.ecnu.edu.cn/{key}", org_id=self.units[unit]), return_id=True)[1]
+
+    def test_education_roster_preserves_notes_and_skips_dead_links(self):
+        sync_units(self.db, [Unit("education", "教育学部", "学部")])
+        department = next(row["id"] for row in units(self.db) if row["name"] == "教育学部")
+        faculty = records["faculty"]
+        site = self.db.config["sources"]["ecnu_faculty"]["supplement_sources"]["教育学部"]
+        roster_url = site["active_roster"]["url"]
+        endpoint = site["active_roster"]["api"]["url"]
+        with self.db.write() as conn:
+            for i, (name, note) in enumerate((("王一", "原备注"), ("赵二", "人工锁定")), 1):
+                url = f"https://ed.ecnu.edu.cn/{i}.htm"
+                _, person = upsert_entry(conn, "ecnu_faculty", Entry("faculty", url,
+                    {"姓名": name, "备注": note, "职称": "教授"}, url, org_id=department), return_id=True)
+                if i == 2:
+                    conn.execute(update(faculty).where(faculty.c.id == person).values(locked_fields=["备注"]))
+        names = ("王一", "赵二", "陈三", "刘四", "李五")
+
+        def fetch(collector, url, **kwargs):
+            if url == roster_url:
+                return b'<div class="data_con"></div><img src="/_visitcount?columnId=45880">'
+            if url == endpoint:
+                request = kwargs["data"]
+                self.assertEqual((request["siteId"], request["columnId"]), (688, "45880"))
+                self.assertEqual(json.loads(request["conditions"])[0]["value"], 0)
+                return json.dumps({"total": len(names), "data": [
+                    {"title": name, "url": f"/{index}.htm", "f1": "高等教育学", "f3": "副教授"}
+                    for index, name in enumerate(names, 1)]}).encode()
+            if url in (site["url"], *site["urls"]):
+                return b"<div></div>"
+            index = int(url.rsplit("/", 1)[-1].split(".")[0])
+            if index == 4:
+                raise FetchError("HTTP 410", 410)
+            if index == 5:
+                collector.response_location = "https://off-campus.example.org/"
+                raise FetchError("HTTP 302", 302)
+            return (f'<meta charset="utf-8"><header><h1>{names[index - 1]}</h1></header><main></main>').encode()
+
+        with patch.object(FacultyCollector, "fetch", fetch):
+            result = RunManager(self.db).execute("ecnu_faculty", "full", overrides={"supplement_only": True})
+        self.assertEqual([result[key] for key in ("inserted", "skipped", "failed")], [1, 3, 0])
+        with self.db.engine.connect() as conn:
+            rows = {r["values"]["姓名"]: r for r in conn.execute(select(faculty)).mappings()}
+        self.assertEqual(set(rows), set(names[:3]))
+        self.assertEqual({row["org_unit_id"] for row in rows.values()}, {department})
+        self.assertEqual(rows["王一"]["values"]["备注"], "原备注\n学部学科：高等教育学")
+        self.assertEqual(rows["王一"]["values"]["职称"], "教授")
+        self.assertEqual(rows["赵二"]["values"]["备注"], "人工锁定")
 
     def test_department_supplement_ignores_navigation_rank_and_email(self):
         context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})

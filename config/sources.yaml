@@ -51,6 +51,8 @@ sources:
     website_overrides:
       量子科学与精密测量研究院: https://iqspm.ecnu.edu.cn/
       经济与管理学部: https://fem.ecnu.edu.cn/xbgk/list.htm
+      教师教育学院: https://cte.ecnu.edu.cn/
+      教育部中学校长培训中心: https://www.ntcssp.ecnu.edu.cn/
     department_sources:
       中国语言文学系:
         url: https://zhwx.ecnu.edu.cn/szdwn/list.htm
@@ -121,6 +123,19 @@ sources:
         urls: [https://ed.ecnu.edu.cn/45882/list.htm]
         links: '.news_title a[href*="/page.htm"]'
         next_page: '.wp_paging a.next'
+        active_roster:
+          url: https://ed.ecnu.edu.cn/45880/list.htm
+          links: '.data_con .news_title a[href]'
+          profile_hosts: [faculty.ecnu.edu.cn, kcs.ecnu.edu.cn, dedu.ecnu.edu.cn, ihe.ecnu.edu.cn, iice.ecnu.edu.cn, vae.ecnu.edu.cn, dep.ecnu.edu.cn, slp.ecnu.edu.cn]
+          subjects: [教育学, 课程与教学论, 比较教育学, 学前教育学, 高等教育学, 职业与成人教育学, 特殊教育学, 教育技术学, 康复科学, 教育经济与管理, 艺术教育, 教育心理学]
+          api:
+            marker: .data_con
+            url: https://ed.ecnu.edu.cn/_wp3services/generalQuery?queryObj=articles
+            site_id: 688
+            scope: 0
+            orders: [{field: hot, type: desc}, {field: new, type: desc}, {field: letter, type: asc}]
+            rank_field: f3
+            subject_field: f1
       思勉人文高等研究院:
         url: https://si-mian.ecnu.edu.cn/1619/list.htm
         links: '.Article_Title a[href*="/page.htm"]'
@@ -201,23 +216,6 @@ sources:
       research_head: "h2, h3, h4, .tit, .title, .arti_title, .col_title"
       email: 'a[href^="mailto:"]'
     parents:
-      教育学部:
-        教育学系: [教育学系, Department of Education]
-        教育管理系: [教育管理系, Department of Educational Administration]
-        学前教育学系: [学前教育系, 学前教育学系, Department of Preschool Education]
-        特殊教育学系: [特殊教育学系, Department of Special Education]
-        教育信息技术学系: [教育信息技术学系, Department of Educational Information Technology]
-        教师教育学院: [教师教育学院, College of Teacher Education]
-        课程与教学系: [课程与教学系]
-        基础教育改革与发展研究所: [基础教育改革与发展研究所]
-        职业教育与成人教育研究所: [职业教育与成人教育研究所]
-        课程与教学研究所: [课程与教学研究所]
-        国际与比较教育研究所: [国际与比较教育研究所]
-        高等教育研究所: [高等教育研究所]
-        开放教育学院（教师发展学院）: [开放教育学院, 教师发展学院, 上海教师发展学院]
-        教育部中学校长培训中心: [教育部中学校长培训中心]
-        国家教育宏观政策研究院: [国家教育宏观政策研究院]
-        上海终身教育研究院: [上海终身教育研究院]
       地球科学学部:
         地理科学学院: [地理科学学院, School of Geographic Sciences]
         生态与环境科学学院: [生态与环境科学学院, School of Ecological and Environmental Sciences]
@@ -235,6 +233,8 @@ sources:
         公共管理学院: [公共管理学院, School of Public Administration]
         统计学院: [统计学院, School of Statistics]
     faculty_aliases:
+      教师教育学院: [College of Teacher Education]
+      教育部中学校长培训中心: [教育学部中学校长培训中心, National Training Center for Secondary School Principals]
       中国语言文学系: [中文系]
       国际汉语文化学院: [对外汉语学院]
       计算机科学与技术学院: [计算机科学与软件工程学院]
@@ -248,7 +248,66 @@ sources:
       公共管理学院: 经济与管理学部
       统计学院: 经济与管理学部
     affiliation_aliases:
-      教育学部: [Faculty of Education, School of Educational Sciences]
+      教育学部:
+        - Faculty of Education
+        - Faculty of Education Science
+        - School of Educational Sciences
+        - 教育学系
+        - Department of Education
+        - 教育管理系/教育经济研究所
+        - 教育管理系
+        - Department of Educational Administration
+        - 教育经济研究所
+        - Institute of Educational Economics
+        - 学前教育系
+        - 学前教育学系
+        - Department of Preschool Education
+        - Department of Early Childhood Education
+        - 特殊教育学系
+        - 特殊教育系
+        - Department of Special Education
+        - 教育信息技术学系
+        - Department of Educational Information Technology
+        - 课程与教学系
+        - Department of Curriculum and Instruction
+        - 课程与教学研究所
+        - Institute of Curriculum and Instruction
+        - Institute of Curriculum and Teaching
+        - 基础教育改革与发展研究所
+        - Institute of Schooling Reform and Development
+        - Institute of Basic Education Reform and Development
+        - 职业教育与成人教育研究所
+        - Institute of Vocational and Adult Education
+        - 国际与比较教育研究所
+        - Institute of International and Comparative Education
+        - 高等教育研究所
+        - Institute of Higher Education
+        - 开放教育学院/教师发展学院
+        - 开放教育学院
+        - 教师发展学院
+        - 上海教师发展学院
+        - School of Open Education
+        - School of Teacher Development
+        - Shanghai Institute for Teacher Development
+        - 康复科学系
+        - 教育康复学系
+        - Department of Rehabilitation Sciences
+        - 艺术教育部
+        - Department of Arts Education
+        - 教育心理学系
+        - Department of Educational Psychology
+        - 教育高等研究院
+        - Institute for Advanced Studies in Education
+        - 考试与评价研究院
+        - Institute of Examination and Assessment
+        - 国家教育宏观政策研究院
+        - National Institute of Education Policy and Management
+        - National Institute of Education Macro-Policy
+        - National Institute of Education Macro Policy
+        - 上海终身教育研究院
+        - Shanghai Institute for Lifelong Education
+        - Shanghai Institute of Lifelong Education
+        - Shanghai Municipal Institute for Lifelong Education
       地球科学学部: [Faculty of Earth Sciences, Faculty of Earth Science]
       信息学部: [Faculty of Information Science and Technology]
       经济与管理学部: [Faculty of Economics and Management]
@@ -280,8 +339,6 @@ sources:
       孟宪承书院: [Meng Xiancheng College, Mengxiancheng College]
       大夏书院: [Daxia College, Da Xia College]
       光华书院: [Guanghua College]
-      国家教育宏观政策研究院: [National Institute of Education Policy and Management, National Institute of Education Macro-Policy]
-      上海终身教育研究院: [Shanghai Institute for Lifelong Education, Shanghai Institute of Lifelong Education, Shanghai Municipal Institute for Lifelong Education]
       城市发展研究院: [Institute for Urban Development, Institute of Urban Development, Center for Urban Development Studies]
       社会主义历史与文献研究院: [Institute of Socialist History and Literature]
       上海人工智能金融学院: [Shanghai Advanced Institute of Artificial Intelligence and Finance, Shanghai AI Finance Institute]

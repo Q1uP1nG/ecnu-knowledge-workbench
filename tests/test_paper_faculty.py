@@ -12,6 +12,8 @@ from app.main import create_app
 from app.paper_authors import author_name_updates
 from app.paper_cnki import CNKI, CNKI_KEY
 from app.paper_faculty import OPENALEX, link_faculty_papers
+from app.collectors.openalex import match_affiliation_units, paper_unit_names
+from app.collectors.transfer import patent_affiliation
 from app.store import Entry, Unit, norm, sync_units, units, upsert_entry
 
 
@@ -26,6 +28,61 @@ class PaperFacultyLinks(unittest.TestCase):
                         Unit("optics", "测试物理学院", "学院", "school"),
                         Unit("bio", "测试生物学院", "学院", "school")])
         return db, {row["name"]: row["id"] for row in units(db)}
+
+    def test_internal_education_signatures_link_without_absorbing_independent_units(self):
+        db, _ = self.school_fixture()
+        names = ("教育学部", "教师教育学院", "体育与健康学院", "上海智能教育研究院")
+        sync_units(db, [Unit(f"test:{name}", name, "学院", "school") for name in names])
+        ids = {row["name"]: row["id"] for row in units(db)}
+        education = ids["教育学部"]
+        aliases = paper_unit_names(db)
+        for text in ("华东师范大学上海终身教育研究院", "Institute of Higher Education, East China Normal University"):
+            self.assertEqual(match_affiliation_units(text, aliases), {education})
+            self.assertEqual(patent_affiliation(db, text, ""), education)
+        for text in ("College of Teacher Education", "College of Physical Education and Health",
+                     "Physical Education", "Shanghai Institute of Intelligent Education", "Department of Education Policy"):
+            self.assertNotIn(education, match_affiliation_units(f"{text}, East China Normal University", aliases))
+            self.assertNotEqual(patent_affiliation(db, text, ""), education)
+        with db.write() as conn:
+            conn.execute(sources.insert().values(id=CNKI, label="知网", cron=""))
+            _, teacher = upsert_entry(conn, "ecnu_faculty", Entry("faculty", "teacher", {"姓名": "王一"}, "",
+                                                                 org_id=education), return_id=True)
+            title = "A historical study of classroom teaching methods"
+            _, matched = upsert_entry(conn, "ecnu_faculty", Entry("faculty", "teacher-lin",
+                {"姓名": "李林", "代表性成果": title}, "", org_id=education), return_id=True)
+            upsert_entry(conn, "ecnu_faculty", Entry("faculty", "teacher-lin2", {"姓名": "李琳"}, "", org_id=education))
+            _, cnki = upsert_entry(conn, CNKI, Entry("papers", CNKI_KEY + digest(norm("知网别名")),
+                                    {"论文标题": "知网别名", "作者": "王一"}, ""), return_id=True)
+            originals = "SrcDatabase-来源库: 期刊\nTitle-题名: 知网别名\nAuthor-作者: 王一\nOrgan-单位: 华东师范大学上海终身教育研究院"
+            works, expected_orgs = [], {cnki: education}
+            for i, (unit, text) in enumerate(zip(names, ("Institute of Higher Education",
+                    "College of Teacher Education", "College of Physical Education and Health",
+                    "Shanghai Institute of Intelligent Education")), 1):
+                key = f"W{i}"
+                _, pid = upsert_entry(conn, OPENALEX, Entry("papers", f"openalex:{key}", {"论文标题": key}, "",
+                    org_ids=() if i == 1 else (ids[unit],)), return_id=True)
+                expected_orgs[pid] = ids[unit]
+                works.append({"id": key, "authorships": [{"raw_author_name": "王一",
+                    "raw_affiliation_strings": [text + ", East China Normal University"]}]})
+            _, ambiguous = upsert_entry(conn, OPENALEX, Entry("papers", "openalex:W5", {"论文标题": title}, ""), return_id=True)
+            expected_orgs[ambiguous] = education
+            works.append({"id": "W5", "authorships": [{"raw_author_name": "Lin Li", "raw_affiliation_strings":
+                          ["Department of Education, East China Normal University"]}]})
+            stamp = now()
+            for source, data, media in ((CNKI, originals, "text/plain"),
+                    (OPENALEX, json.dumps({"results": works}), "application/json")):
+                conn.execute(snapshots.insert().values(source_id=source, url=f"urn:{source}", request_key=source,
+                    content_hash=digest(data), content_type=media, http_status=200, fetched_at=stamp,
+                    last_seen_at=stamp, content_gzip=gzip.compress(data.encode())))
+        result = link_faculty_papers(db)
+        self.assertEqual(result["affiliations"]["education_source_added"], 3)
+        with db.engine.connect() as conn:
+            self.assertEqual(dict(conn.execute(select(paper_org.c.paper_id, paper_org.c.unit_id)).all()), expected_orgs)
+            self.assertEqual(set(conn.execute(select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id)).all()),
+                             {(cnki, teacher), (cnki + 1, teacher), (ambiguous, matched)})
+        preview = link_faculty_papers(db, dry_run=True)
+        self.assertEqual([preview[key] for key in ("added", "removed", "updated")], [0, 0, 0])
+        self.assertEqual(preview["affiliations"]["education_source_added"], 0)
 
     def test_cnki_uses_unique_local_names_and_independent_coauthors(self):
         db, unit = self.school_fixture()

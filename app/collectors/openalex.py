@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from ..attachments import Original
 from ..db import now, paper_keys, records
-from ..store import Entry, doi_key, units
+from ..store import Entry, doi_key, education_affiliation, units
 from .base import BaseCollector, FetchError, clean, link
 from .faculty import norm
 
@@ -60,8 +60,14 @@ def paper_unit_names(db):
     for key in ("faculty_aliases", "affiliation_aliases"):
         for name, terms in config.get(key, {}).items():
             aliases.setdefault(name, [name]).extend(terms)
-    return [(row["id"], [norm(term) for term in aliases[row["name"]] if len(term) >= 4])
+    return [(row["id"], {norm(term) for term in aliases[row["name"]] if len(term) >= 4}, row["name"] == "教育学部")
             for row in rows if row["type"] != "学校"]
+
+
+def match_affiliation_units(text, names):
+    raw = norm(text)
+    return {unit_id for unit_id, terms, education in names if
+            (education_affiliation(text, terms) if education else any(term in raw for term in terms))}
 
 
 class OpenAlexCollector(BaseCollector):
@@ -219,9 +225,9 @@ class OpenAlexCollector(BaseCollector):
                 raw = norm(item.get("raw_affiliation_string"))
                 ids = {str(item_id).rsplit("/", 1)[-1] for item_id in item.get("institution_ids") or []}
                 if institution in ids or any(marker in raw for marker in markers):
-                    affiliations.append(raw)
+                    affiliations.append(item.get("raw_affiliation_string") or "")
             for value in author.get("raw_affiliation_strings") or []:
                 raw = norm(value)
                 if any(marker in raw for marker in markers) or institutions == {institution}:
-                    affiliations.append(raw)
-        return {unit_id for unit_id, terms in names if any(term in text for term in terms for text in affiliations)}
+                    affiliations.append(value)
+        return set().union(*(match_affiliation_units(text, names) for text in affiliations))
