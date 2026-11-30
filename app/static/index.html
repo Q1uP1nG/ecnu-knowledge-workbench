@@ -132,7 +132,9 @@
                 <button v-if="unit.hasChildren && !unitQuery.trim()" @click="toggleBranch(unit.id)" :aria-expanded="!collapsed[unit.id]" :aria-label="unit.name" class="branch">{{ collapsed[unit.id] ? '+' : '−' }}</button>
                 <span v-else class="tree-leaf">·</span>
                 <button class="tree-name" @click="selectUnit(unit.id)">{{ unit.name }}
-                  <small v-if="!unit.enabled" class="tag-muted">停用</small><small v-else-if="!unitEligibility.get(unit.id)" class="tag-muted">无目录</small>
+                  <small v-if="!unit.enabled" class="tag-muted">停用</small>
+                  <small v-else-if="unit.research_platform" class="tag-muted" title="跨院科研平台，师资按关联成果聚合展示">科研平台</small>
+                  <small v-else-if="!unitEligibility.get(unit.id)" class="tag-muted">无目录</small>
                 </button>
               </div>
             </div>
@@ -155,7 +157,10 @@
               <a v-if="activeUnit.faculty_url" class="meta-link" :href="safeLink(activeUnit.faculty_url)" target="_blank" rel="noreferrer">教师主页目录 ↗</a>
               <button class="text-button" @click="toggleUnit">{{ activeUnit.enabled ? '暂停采集' : '启用采集' }}</button>
             </div>
-            <div v-if="activeUnit.enabled && !unitEligibility.get(activeUnit.id)" class="unit-hint-bar">
+            <div v-if="unitKind === 'faculty' && unitRecords.platform_scholars" class="unit-hint-bar">
+              <span class="form-hint">成果关联学者 · 按平台关联成果聚合 · 主归属院系保留原院系</span>
+            </div>
+            <div v-else-if="activeUnit.enabled && !activeUnit.research_platform && !unitEligibility.get(activeUnit.id)" class="unit-hint-bar">
               <span class="form-hint">当前院系没有独立教师目录，可在编辑中补充，或从归口院系采集。</span>
               <button v-if="directoryHint" class="text-button" @click="selectUnit(directoryHint.id)">查看{{ directoryHint.name }} →</button>
             </div>
@@ -166,6 +171,7 @@
               <button v-for="record in unitRecords.items" :key="record.id" @click="openRecord(record, unitKind)">
                 <span class="unit-record-title">{{ record.values[schema[unitKind].title] }}</span>
                 <span class="unit-record-meta">
+                  <span v-if="unitRecords.platform_scholars" class="tag-muted">{{ unitName(record.org_unit_id) }}</span>
                   <span v-if="lockedFieldCount(record)" class="lock-pill">已锁 {{ lockedFieldCount(record) }}</span>
                   <span class="badge" :class="record.review_status">{{ statusName(record.review_status) }}</span>
                 </span>

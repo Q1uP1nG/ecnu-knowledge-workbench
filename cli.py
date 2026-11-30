@@ -51,8 +51,9 @@ def parser():
     restore = tombstone_commands.add_parser("restore")
     restore.add_argument("--kind", choices=tuple(SPECS), required=True)
     restore.add_argument("--key", required=True)
-    merge = commands.add_parser("faculty-merge", help="合并已确认同人的同院系师资")
+    merge = commands.add_parser("faculty-merge", help="合并已确认同人的师资档案")
     merge.add_argument("--group", type=faculty_group, action="append", required=True, metavar="ID,ID")
+    merge.add_argument("--prefer-first", action="store_true", help="保留首条档案，允许合并来自其配置共享目录的同人档案")
     merge.add_argument("--dry-run", action="store_true", help="预览主记录与附件迁移")
     identity = commands.add_parser("faculty-identity", help="核对多院系师资身份并保留各任职档案")
     identity_commands = identity.add_subparsers(dest="action", required=True)
@@ -158,9 +159,9 @@ def main():
         if args.command == "faculty-merge":
             if args.dry_run:
                 with db.research_preview() as preview:
-                    return merge_faculty(preview, args.group, dry_run=True)
+                    return merge_faculty(preview, args.group, dry_run=True, prefer_first=args.prefer_first)
             db.initialize()
-            return merge_faculty(db, args.group, dry_run=args.dry_run)
+            return merge_faculty(db, args.group, dry_run=args.dry_run, prefer_first=args.prefer_first)
         if args.command == "cleanup":
             if not args.dry_run and db.path.is_file():
                 db.initialize()

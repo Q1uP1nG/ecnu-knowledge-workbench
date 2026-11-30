@@ -31,7 +31,7 @@ from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
 from .store import (Conflict, batch_review, delete_record, descendants, list_records, list_tombstones, local_date,
-                    restore_tombstone, save_record, unit_links, units)
+                    research_platform_units, restore_tombstone, save_record, unit_links, units)
 
 STATIC = ROOT / "app" / "static"
 UNIT_TYPES = ("学校", "学部", "书院", "学院", "系", "研究机构", "直属单位")
@@ -257,7 +257,9 @@ def create_app(db_path=None):
         entries = units(db)
         ids = {row["name"]: row for row in entries if row["faculty_url"] and row["enabled"]}
         hints = db.config["sources"]["ecnu_faculty"].get("directory_hints", {})
-        return [row | {"directory_hint": ids.get(hints.get(row["name"]), {}).get("id")} for row in entries]
+        platforms = research_platform_units(db)
+        return [row | {"directory_hint": ids.get(hints.get(row["name"]), {}).get("id"),
+                       "research_platform": row["id"] in platforms} for row in entries]
 
     @app.post("/api/units", status_code=201)
     @app.patch("/api/units/{unit_id}")
@@ -386,7 +388,8 @@ def create_app(db_path=None):
         db = app.state.db
         found = descendants(units(db), unit_id) if unit_id is not None else None
         return list_records(db, kind, query=q.strip(), review=filter_review(review), unit_ids=found,
-                            limit=limit, offset=offset, unit_scope=unit_scope, profile_state=profile_state)
+                            limit=limit, offset=offset, unit_scope=unit_scope, profile_state=profile_state,
+                            platform=kind == "faculty" and unit_id is not None and unit_id in research_platform_units(db))
 
     @app.post("/api/records/{kind}", status_code=201)
     @app.patch("/api/records/{kind}/{record_id}")

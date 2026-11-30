@@ -297,6 +297,7 @@ Vue.createApp({
       } catch (err) { this.error = err.message; }
     },
     coordinateUnit() { return [this.selectedUnit, this.unitKind, this.unitOffset].join(":"); },
+    unitName(id) { return this.units.find(unit => unit.id === id)?.name || ""; },
     async loadUnitRecords() {
       if (!this.activeUnit) { this.unitRecords = blankList(); return; }
       const position = this.coordinateUnit();

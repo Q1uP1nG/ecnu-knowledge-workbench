@@ -2,7 +2,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from .collectors.faculty import norm, person_name, profile_key
-from .db import attachments, faculty_profile_checks, now, paper_faculty, patent_faculty, records, runs, tombstones
+from .db import attachments, faculty_profile_checks, now, org, paper_faculty, patent_faculty, records, runs, tombstones
 from .faculty_identity import combine_memberships
 from .paper_faculty import RANK as PAPER_EVIDENCE_RANK
 from .store import Conflict
@@ -29,7 +29,7 @@ def merge_research_links(conn, table, work_key, rank, keep, remove, dry_run):
     return len(replacements)
 
 
-def merge_faculty(db, groups, *, dry_run=False):
+def merge_faculty(db, groups, *, dry_run=False, prefer_first=False):
     groups = [tuple(group) for group in groups]
     ids = [record_id for group in groups for record_id in group]
     if not ids or len(ids) != len(set(ids)) or any(len(group) < 2 for group in groups):
@@ -41,16 +41,23 @@ def merge_faculty(db, groups, *, dry_run=False):
         rows = {row["id"]: row for row in conn.execute(select(table).where(table.c.id.in_(ids))).mappings()}
         if set(rows) != set(ids):
             raise ValueError("有师资 ID 不存在")
+        hints = db.config["sources"]["ecnu_faculty"].get("directory_hints", {})
+        unit_names = dict(conn.execute(select(org.c.id, org.c.name).where(~org.c.archived)).all()) if prefer_first else {}
         sizes = dict(conn.execute(select(attachments.c.record_id, func.max(attachments.c.size_bytes)).where(
             attachments.c.kind == "faculty", attachments.c.role == "page_html", attachments.c.record_id.in_(ids))
             .group_by(attachments.c.record_id)).all())
         changes = []
         for group in groups:
-            ranked = sorted((rows[i] for i in group), key=lambda row: keeper_score(row, sizes), reverse=True)
+            ranked = [rows[i] for i in group]
+            if not prefer_first:
+                ranked.sort(key=lambda row: keeper_score(row, sizes), reverse=True)
             main, *duplicates = ranked
             distinct_names = {norm(person_name(row["values"].get("姓名"))) for row in ranked}
-            if (len(distinct_names) != 1 or "" in distinct_names or not main["org_unit_id"] or
-                    len({row["org_unit_id"] for row in ranked}) != 1):
+            owner = main["org_unit_id"]
+            shared = hints.get(unit_names.get(owner))
+            if (len(distinct_names) != 1 or "" in distinct_names or not owner or any(
+                    row["org_unit_id"] != owner and not (shared and unit_names.get(row["org_unit_id"]) == shared)
+                    for row in duplicates)):
                 raise Conflict(f"同组记录姓名或院系不一致：{group}")
             values, locks, review = merged_fields(main, duplicates)
             keep = main["id"]
@@ -96,7 +103,7 @@ def merge_faculty(db, groups, *, dry_run=False):
                 conn.execute(insert(tombstones).on_conflict_do_nothing(),
                              [{"kind": "faculty", "key": key, "record_key": main["unique_key"]} for key in sorted(keys)])
             conn.execute(update(table).where(table.c.id == keep).values(
-                values=values, locked_fields=locks, is_manual_locked=bool(locks) or main["is_manual_locked"],
+                values=values, locked_fields=locks, is_manual_locked=bool(locks) or any(row["is_manual_locked"] for row in ranked),
                 review_status=review, updated_at=now()))
             conn.execute(delete(table).where(table.c.id.in_(remove)))
     return {"dry_run": dry_run, "groups": changes, "records_removed": sum(len(group) - 1 for group in groups)}
@@ -117,6 +124,8 @@ def merged_fields(main, duplicates):
         raise Conflict("重复教师的人工审核状态冲突")
     for row in duplicates:
         for field in row["locked_fields"]:
+            if field == "所属学院/系" and row["org_unit_id"] != main["org_unit_id"] and row["values"].get(field) != values.get(field):
+                raise Conflict(f"重复教师的人工锁定字段冲突：{field}")
             if field in {"@source_url", "@org_unit_id", "师资编号"}:
                 key = {"@source_url": "source_url", "@org_unit_id": "org_unit_id", "师资编号": "record_code"}[field]
                 if row[key] != main[key]:
@@ -128,6 +137,7 @@ def merged_fields(main, duplicates):
                 values[field] = value
             locks.add(field)
         for field, value in row["values"].items():
-            if field != "师资编号" and field not in locks and value and not values.get(field):
+            if (field != "师资编号" and field not in locks and value and not values.get(field)
+                    and (field != "所属学院/系" or row["org_unit_id"] == main["org_unit_id"])):
                 values[field] = value
     return values, sorted(locks), next(iter(reviewed), "pending")

@@ -552,20 +552,49 @@ def record_filters(table, query, review, *, unit_scope="all", profile_state="all
     return filters
 
 
+def research_platform_units(db):
+    papers, patents = records["papers"], records["patents"]
+    with db.engine.connect() as conn:
+        return set(conn.scalars(select(org.c.id).where(~org.c.archived, org.c.faculty_url == "", or_(
+            org.c.type == "研究机构", and_(org.c.type == "直属单位", or_(
+                select(1).where(paper_org.c.unit_id == org.c.id).exists(),
+                select(1).where(papers.c.org_unit_id == org.c.id).exists(),
+                select(1).where(patents.c.org_unit_id == org.c.id).exists(),
+            )),
+        ))))
+
+
+def platform_scholars(unit_ids):
+    patents = records["patents"]
+    linked = select(paper_faculty.c.faculty_id).join_from(paper_faculty, paper_org,
+        paper_faculty.c.paper_id == paper_org.c.paper_id).where(paper_org.c.unit_id.in_(unit_ids)).union(
+        select(patent_faculty.c.faculty_id).join(patents, patents.c.id == patent_faculty.c.patent_id)
+        .where(patents.c.org_unit_id.in_(unit_ids))).subquery()
+    faculty, people = records["faculty"], faculty_person_profiles
+    return (select(func.min(faculty.c.id)).join_from(linked, faculty, faculty.c.id == linked.c.faculty_id)
+            .join(org, org.c.id == faculty.c.org_unit_id).outerjoin(people, people.c.faculty_id == faculty.c.id)
+            .where(~org.c.archived).group_by(func.coalesce(people.c.person_id, -faculty.c.id)))
+
+
 def list_records(db, kind, *, query="", review=None, unit_ids=None, limit=25, offset=0,
-                 unit_scope="all", profile_state="all"):
+                 unit_scope="all", profile_state="all", platform=False):
     table = records[kind]
     filters = record_filters(table, query, review, unit_scope=unit_scope, profile_state=profile_state)
-    if unit_ids is not None:
-        match = table.c.org_unit_id.in_(unit_ids)
-        if kind == "papers":
-            match = or_(match, table.c.id.in_(select(paper_org.c.paper_id).where(paper_org.c.unit_id.in_(unit_ids))))
-        filters.append(match)
     with db.engine.connect() as conn:
+        aggregated = False
+        if unit_ids is not None:
+            match = table.c.org_unit_id.in_(unit_ids)
+            if kind == "faculty" and platform and not conn.scalar(select(1).where(match).limit(1)):
+                match = table.c.id.in_(platform_scholars(unit_ids))
+                aggregated = True
+            if kind == "papers":
+                match = or_(match, table.c.id.in_(select(paper_org.c.paper_id).where(paper_org.c.unit_id.in_(unit_ids))))
+            filters.append(match)
         total = conn.scalar(select(func.count()).select_from(table).where(*filters))
         query = select(table).where(*filters).order_by(table.c.updated_at.desc(), table.c.id.desc()).offset(offset).limit(limit)
         rows = [dict(row) for row in conn.execute(query).mappings()]
-        return {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
+        result = {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
+        return result | {"platform_scholars": True} if aggregated else result
 
 
 def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scope="all", profile_state="all"):

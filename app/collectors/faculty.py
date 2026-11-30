@@ -163,6 +163,53 @@ def same_profile(candidate, incoming):
                                     len(previous) == 200 and research.startswith(previous))
 
 
+def profile_affiliations(soup, parent, aliases):
+    """Read declared departments and current posts, excluding navigation and past appointments."""
+    evidence = set()
+    prefixes = (norm(SCHOOL + parent), norm(SCHOOL), norm(parent), "eastchinanormaluniversity")
+
+    def match(value, *, current_post=False):
+        value = norm(value)
+        for prefix in prefixes:
+            if value.startswith(prefix):
+                value = value.removeprefix(prefix)
+                break
+        for unit_id, names in aliases.items():
+            if value in names or current_post and any(value.startswith(name) for name in names):
+                evidence.add(unit_id)
+
+    for node in soup.select("li, p, tr, dt, .tip"):
+        if node.name == "dt":
+            value = text_of(node) + "：" + text_of(node.find_next_sibling("dd"))
+        else:
+            value = text_of(node)
+        if node.name != "dt" and node.select_one("li, p, tr"):
+            continue
+        label = re.match(r"^(?:部门|所属单位|工作单位|所属学院|所属院系|所在院系|直属机构)(?:\s*[:：]\s*|\s+)(.+)$", value)
+        if label or "tip" in node.get("class", ()):
+            for part in re.split(r"[、,，;；/／]", label[1] if label else value):
+                match(part)
+
+    for heading in soup.select("h2, h3, h4"):
+        label = text_of(heading)
+        if label not in {"工作经历", "任职经历", "个人简介"}:
+            continue
+        section = heading.find_parent(class_="post")
+        body = section.select_one(".con") if section else heading.find_next_sibling()
+        if body is None:
+            continue
+        for paragraph in body.find_all(["p", "li", "tr"], recursive=False) or [body]:
+            for line in re.split(r"[。；;]", text_of(paragraph)):
+                school, _, job = line.partition(SCHOOL)
+                if not job or not re.search(r"教授|研究员|任教|教师|学者|讲师|高工|主任", job):
+                    continue
+                current = re.search(r"至今|迄今|现任|现为|现在|目前", line)
+                undated = not re.search(r"\d{4}|曾任|曾在|毕业|就读", school)
+                if current or (undated and (label != "个人简介" or len(school) <= 16)):
+                    match(SCHOOL + job, current_post=True)
+    return evidence
+
+
 def profile_rank(body, name):
     for item in body.select("li"):
         value = text_of(item)
@@ -427,7 +474,7 @@ class FacultyCollector(BaseCollector):
         rows = units(self.ctx.db)
         if not rows and self.ctx.dry_run:
             key_ids = {item.key: index + 1 for index, item in enumerate(found)}
-            rows = [{"id": key_ids[item.key], "name": item.name, "parent_id": key_ids.get(item.parent_key),
+            rows = [{"id": key_ids[item.key], "name": item.name, "type": item.type, "parent_id": key_ids.get(item.parent_key),
                      "faculty_url": item.faculty_url, "enabled": True} for item in found]
         roots = only or [row["id"] for row in rows if row["parent_id"] is None]
         allowed = set().union(*(descendants(rows, root, respect_enabled=True) for root in roots))
@@ -938,9 +985,27 @@ class FacultyCollector(BaseCollector):
             return unit
         hints = self.config.get("directory_hints", {})
         sites = self.config.get("department_sources", {})
-        if prior["name"] in sites and (prior["parent_id"] == unit["id"] or hints.get(prior["name"]) == unit["name"]):
+        if prior["parent_id"] == unit["id"] or (prior["name"] in sites and hints.get(prior["name"]) == unit["name"]):
             return prior
         return unit
+
+    def affiliation_candidates(self, unit):
+        scope = self.config.get("parents", {}).get(unit["name"], {})
+        hints = self.config.get("directory_hints", {})
+        children, hinted, aliases = {}, {}, {}
+        for child in units(self.ctx.db):
+            if not child["enabled"] or child["type"] not in {"学院", "系"}:
+                continue
+            name = child["name"]
+            if unit.get("type") == "学部" and child["parent_id"] == unit["id"]:
+                children[child["id"]] = child
+            elif hints.get(name) == unit["name"]:
+                hinted[child["id"]] = child
+            else:
+                continue
+            aliases[child["id"]] = {norm(label) for label in (name, *scope.get(name, ()),
+                *self.config.get("faculty_aliases", {}).get(name, ()), *self.config.get("affiliation_aliases", {}).get(name, ()))}
+        return children, hinted, aliases
 
     def recent_profiles(self, urls):
         days = self.options.get("skip_recent_days", 0)
@@ -960,6 +1025,7 @@ class FacultyCollector(BaseCollector):
         targets = [(row, link(self.config["faculty_unit"], row.get("cnUrl"),
                              None if department else "faculty.ecnu.edu.cn")) for row in items]
         recent = self.recent_profiles(url for _, url in targets)
+        children, hinted, aliases = self.affiliation_candidates(unit) if not department else ({}, {}, {})
         for row, url in targets:
             if not url:
                 self.ctx.failure("师资目录条目缺少教师主页地址")
@@ -986,9 +1052,15 @@ class FacultyCollector(BaseCollector):
                     rank = RANK.search(clean(row.get("career")))
                     self.ctx.log("info", "公开名录可见，教师详情需要登录", url)
                     self.emit_profile({"姓名": name, "职称": rank.group() if rank else None,
-                                       "所属学院/系": target["name"]}, url, target["id"], None)
+                                       "所属学院/系": target["name"]}, url, target["id"], None,
+                                      hinted=hinted if target["id"] == unit["id"] else {})
                     continue
                 soup = BeautifulSoup(raw, "lxml")
+                verified = aliases and any(norm(person_name(text_of(node))) == norm(person_name(row.get("title")))
+                                           for node in soup.select(self.selectors["name"]))
+                declared = profile_affiliations(soup, unit["name"], aliases) if verified else set()
+                if target["id"] == unit["id"] and len(declared) == 1:
+                    target = children.get(next(iter(declared)), target)
                 if campus_only:
                     url = response_url
                 if department and urlsplit(url).path == "/_redirect":
@@ -1001,7 +1073,8 @@ class FacultyCollector(BaseCollector):
                 checked = ()
                 if name and name in norm(text_of(soup)):
                     checked = tuple(dict.fromkeys(map(profile_key, (requested_url, response_url))))
-                self.emit_profile(values, url, target["id"], raw, checked_profile_keys=checked)
+                self.emit_profile(values, url, target["id"], raw, checked_profile_keys=checked,
+                                  hinted=hinted if target["id"] == unit["id"] else {}, declared=declared)
             except Cancelled:
                 raise
             except Exception as exc:
@@ -1017,21 +1090,33 @@ class FacultyCollector(BaseCollector):
             if name:
                 self.unavailable[unit["id"]][name].add(url)
 
-    def emit_profile(self, values, url, unit_id, raw, *, match_alias=True, checked_profile_keys=()):
+    def emit_profile(self, values, url, unit_id, raw, *, match_alias=True, checked_profile_keys=(), hinted=None, declared=()):
         key, primary_url = profile_key(url), url
-        if match_alias and unit_id and raw:
+        if match_alias and unit_id:
             table = records["faculty"]
             with self.ctx.db.engine.connect() as conn:
-                known = conn.scalar(select(table.c.id).where(table.c.unique_key == key))
-                blocked = conn.scalar(select(tombstones.c.key).where(tombstones.c.kind == "faculty", tombstones.c.key == key))
-                if not known and not blocked:
-                    candidates = [row for row in conn.execute(select(table.c.unique_key, table.c.source_url, table.c["values"]).where(
-                        table.c.org_unit_id == unit_id, table.c.source_id == self.ctx.source_id,
-                        table.c["values"]["姓名"].as_string() == values["姓名"]))
-                        if same_profile(row[2], values)]
+                known = conn.execute(select(table).where(table.c.unique_key == key)).mappings().one_or_none()
+                if known and "@org_unit_id" in known["locked_fields"]:
+                    unit_id = known["org_unit_id"]
+                    values["所属学院/系"] = known["values"].get("所属学院/系")
+                if not known and (raw or hinted) and not conn.scalar(select(tombstones.c.key).where(
+                        tombstones.c.kind == "faculty", tombstones.c.key == key)):
+                    peers = conn.execute(select(table).where(table.c.org_unit_id.in_((unit_id, *(hinted or {}))),
+                        table.c.source_id == self.ctx.source_id, table.c["values"]["姓名"].as_string() == values["姓名"])).mappings().all()
+                    candidates = [row for row in peers if row["org_unit_id"] == unit_id and same_profile(row["values"], values)]
+                    if not candidates and hinted:
+                        shell = not any(values.get(field) for field in FACULTY_DETAIL_FIELDS)
+                        email = clean(values.get("联系邮箱")).casefold()
+                        candidates = [row for row in peers if row["org_unit_id"] in hinted and (
+                            email and email == clean(row["values"].get("联系邮箱")).casefold() or
+                            shell and not declared or set(declared) == {row["org_unit_id"]})]
                     if len(candidates) == 1:
-                        key, primary_url, existing = candidates[0]
-                        values = {**values, **{field: value for field, value in existing.items() if value}}
+                        existing = candidates[0]
+                        unit_id = existing["org_unit_id"]
+                        key, primary_url = existing["unique_key"], existing["source_url"] or primary_url
+                        values = {**values, **{field: value for field, value in existing["values"].items() if value}}
+                        if unit_id in (hinted or {}):
+                            values["所属学院/系"] = existing["values"].get("所属学院/系") or hinted[unit_id]["name"]
         original = Original("page_html", url, f'{values["姓名"]}.html', raw, fetchable=raw is not None)
         self.ctx.emit(Entry("faculty", key, values, primary_url, org_id=unit_id, attachments=(original,),
                             checked_profile_keys=checked_profile_keys))

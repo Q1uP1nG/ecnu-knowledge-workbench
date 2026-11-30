@@ -84,8 +84,9 @@ def affiliations(author, source, institution_id, ror_id):
     return tuple(dict.fromkeys(texts))
 
 
-def profile_orcids(conn, profiles):
+def profile_identifiers(conn, profiles, merged_profiles):
     by_faculty = defaultdict(set)
+    merged_dois = defaultdict(set)
     seen = set()
     query = (select(snapshots.c.url, snapshots.c.request_url, snapshots.c.content_gzip)
              .where(snapshots.c.source_id == "ecnu_faculty", snapshots.c.http_status == 200)
@@ -102,11 +103,15 @@ def profile_orcids(conn, profiles):
         seen.update(profile_keys)
         raw = gzip.decompress(compressed)
         by_faculty[faculty_id].update(item.decode().upper() for item in PROFILE_ORCID.findall(raw))
+        if profile_keys & merged_profiles:
+            for value in DOI.findall(raw.decode("utf-8", errors="replace")):
+                if key := doi_key(value.rstrip(".,;:)]}")):
+                    merged_dois[key].add(faculty_id)
     result = defaultdict(set)
     for faculty_id, found in by_faculty.items():
         if len(found) == 1:
             result[found.pop()].add(faculty_id)
-    return result
+    return result, merged_dois
 
 
 def cached_authorships(conn, config):
@@ -193,12 +198,15 @@ def build_links(conn, db, education, education_papers, unit_names):
                 dois[key].add(faculty_id)
         if is_campus_url(url):
             profiles[profile_key(url)].add(faculty_id)
+    merged_profiles = set()
     for key, faculty_id in conn.execute(select(tombstones.c.key, faculty.c.id)
             .join(faculty, faculty.c.unique_key == tombstones.c.record_key)
             .where(tombstones.c.kind == "faculty", tombstones.c.key != tombstones.c.record_key)):
         if faculty_id in departments and is_campus_url(key):
-            profiles[profile_key(key)].add(faculty_id)
-    orcids = profile_orcids(conn, profiles)
+            key = profile_key(key)
+            profiles[key].add(faculty_id)
+            merged_profiles.add(key)
+    orcids, merged_dois = profile_identifiers(conn, profiles, merged_profiles)
     prior_dois = set(conn.execute(select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id)
                                  .where(paper_faculty.c.evidence == "profile_doi")))
     papers = records["papers"]
@@ -222,7 +230,9 @@ def build_links(conn, db, education, education_papers, unit_names):
         proofs = {
             "orcid": candidates & orcids.get(author.orcid, set()),
             "email": candidates & set().union(*(emails.get(email, set()) for email in affiliations_emails)),
-            "profile_doi": candidates & dois.get(author.doi, set()),
+            # A merged profile snapshot can corroborate an existing DOI link.
+            "profile_doi": candidates & (dois.get(author.doi, set()) | {
+                i for i in merged_dois.get(author.doi, ()) if (author.paper_id, i) in prior_dois}),
         }
         plausible = {i for i in candidates if departments[i] in own_units}
         # A Chinese-name author must agree in Chinese when the faculty name is also Chinese.

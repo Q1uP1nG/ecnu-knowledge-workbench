@@ -9,6 +9,7 @@ from sqlalchemy import delete, select, update
 
 from app.db import Database, digest, now, paper_faculty, paper_org, patent_faculty, records, snapshots, sources
 from app.main import create_app
+from app.faculty_merge import merge_faculty
 from app.paper_authors import author_name_updates
 from app.paper_cnki import CNKI, CNKI_KEY
 from app.paper_faculty import OPENALEX, link_faculty_papers
@@ -28,6 +29,32 @@ class PaperFacultyLinks(unittest.TestCase):
                         Unit("optics", "测试物理学院", "学院", "school"),
                         Unit("bio", "测试生物学院", "学院", "school")])
         return db, {row["name"]: row["id"] for row in units(db)}
+
+    def test_merge_preserves_verified_doi_from_previous_profile(self):
+        db, _ = self.school_fixture()
+        sync_units(db, [Unit("humanities", "人文社会科学学院", "学院", "school"), Unit("history", "历史学系", "系", "school")])
+        ids = {row["unit_key"]: row["id"] for row in units(db)}
+        previous = "https://faculty.ecnu.edu.cn/previous"
+        doi = "10.1234/prior-profile"
+        works = {"results": [{"id": "W123", "doi": doi, "authorships": [{"raw_author_name": "王甲",
+                   "author": {"id": "A123"}, "raw_affiliation_strings": ["East China Normal University"]}]}]}
+        with db.write() as conn:
+            old = upsert_entry(conn, "ecnu_faculty", Entry("faculty", previous, {"姓名": "王甲", "代表性成果": doi},
+                previous, org_id=ids["humanities"]), return_id=True)[1]
+            keep = upsert_entry(conn, "ecnu_faculty", Entry("faculty", "current", {"姓名": "王甲", "代表性成果": "院系主页成果"},
+                "", org_id=ids["history"]), return_id=True)[1]
+            paper = upsert_entry(conn, OPENALEX, Entry("papers", "openalex:W123", {"论文标题": "同人合并论文"}, ""), return_id=True)[1]
+            stamp = now()
+            for source, url, payload, media in (("ecnu_faculty", previous, f'<a href="https://doi.org/{doi}">论文</a>', "text/html"),
+                    (OPENALEX, "urn:merged-profile:work", json.dumps(works), "application/json")):
+                conn.execute(snapshots.insert().values(source_id=source, url=url, request_key=url,
+                    content_hash=digest(payload), content_type=media, http_status=200,
+                    fetched_at=stamp, last_seen_at=stamp, content_gzip=gzip.compress(payload.encode())))
+        self.assertEqual(link_faculty_papers(db)["added"], 1)
+        merge_faculty(db, [(keep, old)], prefer_first=True)
+        self.assertEqual(link_faculty_papers(db, dry_run=True)["removed"], 0)
+        with db.engine.connect() as conn:
+            self.assertEqual(conn.execute(select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id)).one(), (paper, keep))
 
     def test_internal_education_signatures_link_without_absorbing_independent_units(self):
         db, _ = self.school_fixture()

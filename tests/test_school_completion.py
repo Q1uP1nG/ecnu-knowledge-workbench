@@ -18,6 +18,7 @@ from app.db import Database, attachments, paper_faculty, paper_org, patent_facul
 from app.demo import seed
 from app.enrich import LOCAL_NOTE, enrich_records, useful_tags
 from app.export import MAX_DATA_ROW_HEIGHT, excel_file
+from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx
 from app.main import create_app
 from app.paper_faculty import link_faculty_papers
@@ -43,6 +44,108 @@ class SchoolCompletion(unittest.TestCase):
         return upsert_entry(conn, "ecnu_faculty", Entry(
             "faculty", key, {"姓名": name, "所属学院/系": "材料学院", **fields},
             f"https://faculty.ecnu.edu.cn/{key}", org_id=self.units[unit]), return_id=True)[1]
+
+    def collect_profiles(self, unit, pages):
+        source = "ecnu_faculty"
+
+        def emit(entry):
+            with self.db.write() as conn:
+                return upsert_entry(conn, source, entry, return_id=True)
+
+        context = SimpleNamespace(db=self.db, config=self.db.config["sources"][source], options={},
+                                  source_id=source, emit=emit, failure=lambda message, url: self.fail(message))
+        collector = FacultyCollector(context)
+        names = [{"title": name, "cnUrl": url} for url, (name, _) in pages.items()]
+        with patch.object(collector, "fetch", side_effect=lambda url: pages[url][1].encode()):
+            collector.profiles(unit, names)
+
+    def test_faculty_uses_unique_current_child_affiliation_and_keeps_locks(self):
+        sync_units(self.db, [Unit("economics", "经济与管理学部", "学部"),
+                            Unit("statistics", "统计学院", "学院", "economics"),
+                            Unit("public", "公共管理学院", "学院", "economics")])
+        by_key = {u["unit_key"]: u for u in units(self.db)}
+        parent, stats = by_key["economics"]["id"], by_key["statistics"]["id"]
+        url = "https://faculty.ecnu.edu.cn/stats-test"
+        with self.db.write() as conn:
+            _, locked = upsert_entry(conn, "ecnu_faculty", Entry("faculty", url + "-locked",
+                {"姓名": "林甲", "所属学院/系": "经济与管理学部"}, url + "-locked", org_id=parent), return_id=True)
+            conn.execute(update(records["faculty"]).where(records["faculty"].c.id == locked).values(
+                locked_fields=["@org_unit_id"], is_manual_locked=True, review_status="approved"))
+        pages = {
+            url: ("吴甲", "<h1>吴甲</h1><main><h3>工作经历</h3><div>2024年至今，华东师范大学统计学院任教</div></main>"),
+            url + "-locked": ("林甲", "<h1>林甲</h1><li>部门：统计学院</li>"),
+            url + "-ambiguous": ("赵甲", "<h1>赵甲</h1><p>部门：统计学院、公共管理学院</p>"),
+            url + "-past": ("李甲", "<h1>李甲</h1><h3>工作经历</h3><div>2001—2003年，华东师范大学统计学院任教</div>"),
+        }
+        self.collect_profiles(by_key["economics"], pages)
+        self.collect_profiles(by_key["economics"], {url: ("吴甲", "<h1>吴甲</h1><p>部门：经济与管理学部</p>")})
+        with self.db.engine.connect() as conn:
+            rows = {row["values"]["姓名"]: row for row in conn.execute(select(records["faculty"])).mappings()}
+        self.assertEqual({name: row["org_unit_id"] for name, row in rows.items()},
+                         {"吴甲": stats, "林甲": parent, "赵甲": parent, "李甲": parent})
+        self.assertEqual((rows["林甲"]["values"]["所属学院/系"], rows["林甲"]["review_status"]), ("经济与管理学部", "approved"))
+
+    def test_shared_directory_merge_and_recrawl_keep_department_profile(self):
+        sync_units(self.db, [Unit("humanities", "人文社会科学学院", "学院"), Unit("history", "历史学系", "系")])
+        by_key = {u["unit_key"]: u for u in units(self.db)}
+        parent, dept = by_key["humanities"]["id"], by_key["history"]["id"]
+        source = "ecnu_faculty"
+        old, new, recent = (f"https://faculty.ecnu.edu.cn/{key}" for key in ("old", "dept", "alternate"))
+        faculty = records["faculty"]
+        with self.db.write() as conn:
+            _, drop = upsert_entry(conn, source, Entry("faculty", old, {"姓名": "王甲", "研究方向详述": "地区史"},
+                old, org_id=parent), return_id=True)
+            _, keep = upsert_entry(conn, source, Entry("faculty", new, {"姓名": "王甲", "所属学院/系": "历史学系"},
+                new, org_id=dept), return_id=True)
+            upsert_entry(conn, source, Entry("faculty", new + "/two", {"姓名": "张甲"}, new + "/two", org_id=dept))
+        self.assertEqual(merge_faculty(self.db, [(keep, drop)], prefer_first=True)["records_removed"], 1)
+        self.collect_profiles(by_key["humanities"], {
+            old: ("王甲", "<h1>王甲</h1><p>部门：历史学系</p>"),
+            recent: ("王甲", "<h1>王甲</h1><p>部门：历史学系</p><h3>研究方向</h3><p>历史教育</p>"),
+            recent + "/two": ("张甲", "<h1>张甲</h1>"),
+        })
+        with self.db.engine.connect() as conn:
+            rows = conn.execute(select(faculty).order_by(faculty.c.id)).mappings().all()
+            self.assertEqual([(row["values"]["姓名"], row["org_unit_id"]) for row in rows], [("王甲", dept), ("张甲", dept)])
+            self.assertEqual((rows[0]["id"], rows[0]["values"]["研究方向详述"]), (keep, "地区史"))
+            self.assertEqual(conn.scalar(select(tombstones.c.record_key).where(tombstones.c.key == old)), new)
+
+    def test_platform_scholars_use_paper_and_patent_links_without_affecting_export(self):
+        sync_units(self.db, [Unit("platform", "研究所", "研究机构"), Unit("center", "校级平台", "直属单位"),
+                            Unit("center-child", "平台下级系", "系", "center")])
+        ids = {u["unit_key"]: u["id"] for u in units(self.db)}
+        with self.db.write() as conn:
+            a = self.teacher(conn, "author", "论文作者", "x")
+            b = self.teacher(conn, "inventor", "专利发明人", "x")
+            with_child = upsert_entry(conn, "ecnu_faculty", Entry("faculty", "home", {"姓名": "有直属记录"}, "",
+                org_id=ids["center-child"]), return_id=True)[1]
+            _, paper = upsert_entry(conn, "ecnu_openalex_papers", Entry("papers", "platform-paper", {"论文标题": "平台论文"}, "",
+                org_ids=(ids["platform"], ids["center"])), return_id=True)
+            _, patent = upsert_entry(conn, "ecnu_lens_patents", Entry("patents", "platform-patent", {"专利名称": "平台专利"}, "",
+                org_id=ids["platform"]), return_id=True)
+            conn.execute(paper_faculty.insert().values(paper_id=paper, faculty_id=a, author_name="论文作者",
+                source_id="ecnu_openalex_papers", author_ref="", evidence="name_unit"))
+            for teacher in (a,b):
+                conn.execute(patent_faculty.insert().values(patent_id=patent, faculty_id=teacher,
+                    inventor_name="关联发明人", source_id="ecnu_lens_patents", evidence="patent_unit"))
+        app = create_app(self.path)
+        app.state.db = self.db
+        with TestClient(app, raise_server_exceptions=True) as client:
+            def teachers(**params):
+                response = client.get("/api/records/faculty", params=params)
+                response.raise_for_status()
+                result = response.json()
+                return result.get("platform_scholars"), {row["id"] for row in result["items"]}
+
+            self.assertEqual(teachers(unit_id=ids["platform"]), (True, {a,b}))
+            self.assertEqual(teachers(unit_id=ids["center"]), (None, {with_child}))
+            self.assertEqual(teachers(), (None, {a,b,with_child}))
+            self.assertEqual(client.get(f"/api/records/faculty/{a}").json()["org_unit_id"], self.units["x"])
+            platforms = {row["id"] for row in client.get("/api/units").json() if row["research_platform"]}
+            self.assertEqual(platforms, {ids["platform"], ids["center"]})
+        workbook = excel_file(self.db, None, kind="faculty")
+        preview = import_xlsx(self.db, BytesIO(workbook), dry_run=True)
+        self.assertEqual(preview["tables"]["faculty"], {"will_insert": 0, "will_update": 0, "will_skip": 3})
 
     def test_education_roster_preserves_notes_and_skips_dead_links(self):
         sync_units(self.db, [Unit("education", "教育学部", "学部")])
