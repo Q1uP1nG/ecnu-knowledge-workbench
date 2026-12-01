@@ -124,15 +124,18 @@ def store_content(db, chunks, mime, *, html=False):
         temp_path.unlink(missing_ok=True)
 
 
-def register_original(db, kind, record_id, original, context):
+def register_original(db, kind, record_id, original, context, *, created_at=None):
     url = original.url
     path = unquote(urlsplit(url).path)
     filename = clean_filename(original.filename or path or "原件")
     identity = f"{original.role}:{url}"
+    table = records[kind]
     with db.write() as conn:
         context.active(conn)
-        if not conn.scalar(select(records[kind].c.id).where(records[kind].c.id == record_id)):
+        current = conn.scalar(select(table.c.created_at).where(table.c.id == record_id))
+        if current is None or created_at is not None and current != created_at:
             return
+        created_at = current
         stmt = insert(attachments).values(kind=kind, record_id=record_id, identity=identity, role=original.role,
             source_url=url, filename=filename, fetch_status="link_only")
         conn.execute(stmt.on_conflict_do_nothing())
@@ -159,7 +162,8 @@ def register_original(db, kind, record_id, original, context):
     with db.write() as conn:
         context.active(conn)
         saved = conn.execute(update(attachments).where(attachments.c.id == row["id"],
-            attachments.c.kind == kind, attachments.c.record_id == record_id, attachments.c.identity == identity).values(**updated))
+            attachments.c.kind == kind, attachments.c.record_id == record_id, attachments.c.identity == identity,
+            select(table.c.id).where(table.c.id == record_id, table.c.created_at == created_at).exists()).values(**updated))
         if (saved.rowcount and kind == "papers" and original.role == "source_pdf"
                 and updated.get("mime_type") == "application/pdf"):
             fill_paper_pdf_name(conn, record_id, filename)

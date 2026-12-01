@@ -21,19 +21,21 @@ from starlette.formparsers import MultiPartException
 from .attachments import IMAGE_TYPES, list_attachments, original_path, upload_original
 from .collectors import COLLECTORS
 from .collectors.faculty import is_campus_url
-from .db import ROOT, Database, attachments, logs, org, records, runs, snapshots, sources
+from .db import ROOT, Database, attachments, logs, org, records, request_refresh, runs, snapshots, sources
 from .demo import seed
 from .enrich import enrich_records
 from .errors import NotFound
 from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
 from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enabled, import_xlsx, template_xlsx
-from .paper_faculty import related_records
+from .paper_faculty import (change_relation, clear_relation_override, mark_related_candidates, related_records,
+                            relation_evidence)
 from .paper_enrichment import PaperEnrichmentTask
 from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
 from .store import (Conflict, batch_review, delete_record, descendants, list_records, list_tombstones, local_date,
-                    research_platform_units, restore_tombstone, save_record, unit_links, units)
+                    paper_core_problem_conditions, research_platform_units, restore_tombstone, save_record, unit_links,
+                    unit_record_counts, units)
 
 STATIC = ROOT / "app" / "static"
 UNIT_TYPES = ("学校", "学部", "书院", "学院", "系", "研究机构", "直属单位")
@@ -127,6 +129,10 @@ class BulkReviewForm(BaseModel):
     unit_scope: str = "all"
     profile_state: str = "all"
     core_problem_state: str = "all"
+    unit_id: int | None = None
+    year_from: int | None = None
+    year_to: int | None = None
+    link_review: Literal["all", "ambiguous"] = "all"
 
 
 class EnrichForm(BaseModel):
@@ -144,6 +150,15 @@ class PaperEnrichmentForm(BaseModel):
     q: str = ""
     review: str | None = None
     core_problem_state: str = "all"
+    unit_id: int | None = None
+    year_from: int | None = None
+    year_to: int | None = None
+    link_review: Literal["all", "ambiguous"] = "all"
+
+
+class ResearchRelationForm(BaseModel):
+    target: str
+    target_id: int
 
 
 class RestoreTombstoneForm(BaseModel):
@@ -249,7 +264,21 @@ def create_app(db_path=None):
                                for row in nodes if row["parent_id"] is None))
         eligible = {row["id"] for row in nodes if row["id"] in active and row["faculty_url"]}
         with db.engine.connect() as conn:
-            count = {kind: conn.scalar(select(func.count()).select_from(table)) for kind, table in records.items()}
+            conn.exec_driver_sql("BEGIN")
+            count = {}
+            research_review = {}
+            for kind, table in records.items():
+                total = func.count().label("total")
+                if kind in SCHOOL_KINDS:
+                    states = [func.count().filter(table.c.review_status == status).label(status) for status in REVIEW]
+                    summary = dict(conn.execute(select(total, *states).select_from(table)).mappings().one())
+                    research_review[kind] = summary
+                    count[kind] = summary["total"]
+                else:
+                    count[kind] = conn.scalar(select(total).select_from(table))
+            core_counts = [func.count().filter(condition).label(state)
+                           for state, condition in paper_core_problem_conditions().items()]
+            paper_core_problem = dict(conn.execute(select(*core_counts)).mappings().one())
             faculty = records["faculty"]
             covered = conn.scalar(select(func.count(distinct(faculty.c.org_unit_id))).where(faculty.c.org_unit_id.in_(eligible)))
             recent = [dict(row) for row in conn.execute(select(runs).order_by(runs.c.id.desc()).limit(6)).mappings()]
@@ -266,6 +295,7 @@ def create_app(db_path=None):
             cache_count = conn.scalar(select(func.count()).select_from(snapshots))
         task = app.state.paper_enrichment.snapshot()
         return {"groups": {name: sum(count[kind] for kind in kinds) for name, kinds in GROUPS.items()},
+                "research_review": research_review, "paper_core_problem": paper_core_problem,
                 "source_labels": source_labels, "schedule_enabled": schedule_enabled, "schedule_total": len(COLLECTORS),
                 "running_runs": running_runs, "recent_failed": [row["id"] for row in recent
                     if row["status"] == "failed" or row["failed"]],
@@ -284,6 +314,10 @@ def create_app(db_path=None):
         platforms = research_platform_units(db)
         return [row | {"directory_hint": ids.get(hints.get(row["name"]), {}).get("id"),
                        "research_platform": row["id"] in platforms} for row in entries]
+
+    @app.get("/api/units/{unit_id}/counts")
+    def get_unit_counts(unit_id: int):
+        return unit_record_counts(app.state.db, unit_id)
 
     @app.post("/api/units", status_code=201)
     @app.patch("/api/units/{unit_id}")
@@ -318,6 +352,8 @@ def create_app(db_path=None):
                 conn.execute(update(org).where(org.c.id == unit_id).values(**values))
             else:
                 unit_id = conn.execute(insert(org).values(**values, unit_key=f"manual:{uuid4().hex}")).inserted_primary_key[0]
+            if any(old.get(key) != values[key] for key in ("name", "type", "parent_id", "faculty_url", "enabled")):
+                request_refresh(conn, retry=True)
             return dict(conn.execute(select(org).where(org.c.id == unit_id)).mappings().one())
 
     @app.delete("/api/units/{unit_id}", status_code=204)
@@ -331,6 +367,7 @@ def create_app(db_path=None):
             if conn.scalar(select(org.c.id).where(org.c.parent_id == unit_id, org.c.archived.is_(False)).limit(1)):
                 raise Conflict("请先移走子节点")
             conn.execute(update(org).where(org.c.id == unit_id).values(archived=True, enabled=False))
+            request_refresh(conn, retry=True)
         return Response(status_code=204)
 
     @app.get("/api/sources")
@@ -356,11 +393,7 @@ def create_app(db_path=None):
             defaults = db.config["sources"][source_id].get("options", {})
             changes["options"] = {key: value for key, value in options_for(source_id, form.options).items()
                                   if key not in defaults or defaults[key] != value}
-        with db.write() as conn:
-            conn.execute(update(sources).where(sources.c.id == source_id).values(**changes))
-        source = db.source(source_id)
-        scheduler.configure(source)
-        return source | {"next_run": scheduler.next_run(source_id)}
+        return scheduler.save_source(source_id, changes)
 
     @app.post("/api/sources/{source_id}/run", status_code=202)
     def run_source(source_id: str, form: RunForm):
@@ -396,13 +429,29 @@ def create_app(db_path=None):
         return {"status": "pending"}
 
     @app.get("/api/runs/{run_id}/logs")
-    def run_logs(run_id: int, after: int = 0):
+    def run_logs(run_id: int, after: int = 0, before: int | None = Query(None, gt=0), latest: bool = False,
+                 level: Literal["info", "warning", "error"] | None = None,
+                 limit: int = Query(200, ge=1, le=200)):
         with app.state.db.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")
             run = conn.execute(select(runs).where(runs.c.id == run_id)).mappings().one_or_none()
             if not run:
                 raise NotFound("任务不存在")
-            items = select(logs).where(logs.c.run_id == run_id, logs.c.id > after).order_by(logs.c.id).limit(200)
-            return {"run": dict(run), "logs": [dict(row) for row in conn.execute(items).mappings()]}
+            filters = [logs.c.run_id == run_id]
+            if level is not None:
+                filters.append(logs.c.level == level)
+            query = select(logs).where(*filters)
+            descending = latest or before is not None
+            if before is not None:
+                query = query.where(logs.c.id < before)
+            elif not latest:
+                query = query.where(logs.c.id > after)
+            order = logs.c.id.desc() if descending else logs.c.id
+            items = [dict(row) for row in conn.execute(query.order_by(order).limit(limit)).mappings()]
+            if descending:
+                items.reverse()
+            has_older = bool(items and conn.scalar(select(1).where(*filters, logs.c.id < items[0]["id"]).limit(1)))
+            return {"run": dict(run), "logs": items, "has_older": has_older}
 
     @app.post("/api/runs/{run_id}/cancel", status_code=202)
     def cancel_run(run_id: int):
@@ -412,14 +461,19 @@ def create_app(db_path=None):
     def get_records(kind: str, q: str = "", review: str | None = None, unit_id: int | None = None,
                     limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
                     unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all",
-                    after_id: int | None = Query(None, gt=0)):
+                    after_id: int | None = Query(None, gt=0), year_from: int | None = None,
+                    year_to: int | None = None, sort: str = "updated_desc", related_kind: str | None = None,
+                    related_id: int | None = None, link_review: Literal["all", "ambiguous"] = "all"):
         ensure_kind(kind)
-        db = app.state.db
-        found = descendants(units(db), unit_id) if unit_id is not None else None
-        return list_records(db, kind, query=q.strip(), review=filter_review(review), unit_ids=found,
+        if (related_kind is None) != (related_id is None):
+            raise ValueError("同时提供关联来源类别和记录 ID")
+        result = list_records(app.state.db, kind, query=q.strip(), review=filter_review(review), unit_id=unit_id,
                             limit=limit, offset=offset, unit_scope=unit_scope, profile_state=profile_state,
                             core_problem_state=core_problem_state, after_id=after_id,
-                            platform=kind == "faculty" and unit_id is not None and unit_id in research_platform_units(db))
+                            year_from=year_from, year_to=year_to, sort=sort, link_review=link_review)
+        if related_kind is not None:
+            mark_related_candidates(app.state.db, kind, result["items"], related_kind, related_id)
+        return result
 
     @app.post("/api/records/{kind}", status_code=201)
     @app.patch("/api/records/{kind}/{record_id}")
@@ -440,12 +494,31 @@ def create_app(db_path=None):
 
     @app.get("/api/records/{kind}/{record_id}/related")
     def record_relations(kind: str, record_id: int, limit: int = Query(10, ge=1, le=100),
-                         offset: int = Query(0, ge=0), target: str | None = None):
+                         offset: int = Query(0, ge=0), target: str | None = None, excluded: bool = False):
         if kind not in {"faculty", "papers", "patents"}:
             raise NotFound("此类记录没有作者关联")
         if target is not None and (kind != "faculty" or target not in {"papers", "patents"}):
             raise ValueError("教师关联目标须为论文或专利")
-        return related_records(app.state.db, kind, record_id, limit, offset, target)
+        return related_records(app.state.db, kind, record_id, limit, offset, target, excluded=excluded)
+
+    @app.get("/api/records/{kind}/{record_id}/related/{target}/{target_id}/evidence")
+    def record_relation_evidence(kind: str, record_id: int, target: str, target_id: int):
+        return relation_evidence(app.state.db, kind, record_id, target, target_id)
+
+    @app.post("/api/records/{kind}/{record_id}/related")
+    def add_record_relation(kind: str, record_id: int, form: ResearchRelationForm):
+        return change_relation(app.state.db, kind, record_id, form.target, form.target_id, include=True)
+
+    @app.delete("/api/records/{kind}/{record_id}/related/{target}/{target_id}", status_code=204)
+    def remove_record_relation(kind: str, record_id: int, target: str, target_id: int):
+        change_relation(app.state.db, kind, record_id, target, target_id, include=False)
+        return Response(status_code=204)
+
+    @app.delete("/api/records/{kind}/{record_id}/related-overrides/{target}/{target_id}", status_code=204)
+    def restore_automatic_relation(kind: str, record_id: int, target: str, target_id: int):
+        with app.state.db.write() as conn:
+            clear_relation_override(conn, kind, record_id, target, target_id)
+        return Response(status_code=204)
 
     @app.post("/api/records/{kind}/batch-review")
     def bulk_review(kind: str, form: BulkReviewForm):
@@ -456,7 +529,8 @@ def create_app(db_path=None):
             raise ValueError("请选择记录或明确使用当前筛选条件")
         return {"updated": batch_review(app.state.db, kind, form.target, ids=form.ids,
                     query=form.q.strip(), review=filter_review(form.review), unit_scope=form.unit_scope,
-                    profile_state=form.profile_state, core_problem_state=form.core_problem_state)}
+                    profile_state=form.profile_state, core_problem_state=form.core_problem_state, unit_id=form.unit_id,
+                    year_from=form.year_from, year_to=form.year_to, link_review=form.link_review)}
 
     @app.post("/api/enrich/{kind}")
     def enrich_data(kind: str, form: EnrichForm):
@@ -468,7 +542,9 @@ def create_app(db_path=None):
                 not form.ids or any(record_id <= 0 for record_id in form.ids)):
             raise ValueError("请选择论文或明确使用当前筛选条件")
         return app.state.paper_enrichment.start(ids=form.ids, query=form.q.strip(), review=filter_review(form.review),
-                                                core_problem_state=form.core_problem_state)
+                                                core_problem_state=form.core_problem_state, unit_id=form.unit_id,
+                                                year_from=form.year_from, year_to=form.year_to,
+                                                link_review=form.link_review)
 
     @app.get("/api/enrich/papers/jobs/current")
     def get_paper_enrichment():
@@ -540,20 +616,26 @@ def create_app(db_path=None):
         try:
             if not (file.filename or "").lower().endswith(".xlsx"):
                 raise ValueError("请选择 .xlsx 工作簿")
-            return import_xlsx(app.state.db, file.file, dry_run=dry_run, review_status=review_status,
-                               overwrite_review=overwrite_review)
+            db = app.state.db
+            if dry_run:
+                with db.preview_copy(require_existing=True) as preview:
+                    return import_xlsx(preview, file.file, review_status=review_status, overwrite_review=overwrite_review)
+            return import_xlsx(db, file.file, dry_run=False, review_status=review_status, overwrite_review=overwrite_review)
         finally:
             file.file.close()
 
     @app.get("/api/export/xlsx")
     def export_xlsx(review: str | None = None, strict: bool = False, scope: str = "all", kind: str | None = None,
-                    q: str = "", unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all"):
+                    q: str = "", unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all",
+                    unit_id: int | None = None, year_from: int | None = None, year_to: int | None = None,
+                    link_review: Literal["all", "ambiguous"] = "all"):
         school = school_scope(scope)
         if kind is not None and kind not in EXCEL_NAMES:
             raise ValueError("无法识别 Excel 导出类别")
         payload, count = excel_file(app.state.db, filter_review(review), strict=strict, with_count=True,
                                     school=school, kind=kind, query=q.strip(), unit_scope=unit_scope,
-                                    profile_state=profile_state, core_problem_state=core_problem_state)
+                                    profile_state=profile_state, core_problem_state=core_problem_state, unit_id=unit_id,
+                                    year_from=year_from, year_to=year_to, link_review=link_review)
         filename = EXCEL_NAMES[kind] if kind else SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME
         return Response(payload, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers=attachment(filename) | {"X-Truncated-Records": str(count)})

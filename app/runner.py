@@ -3,7 +3,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
-from threading import Event
+from threading import Event, Lock
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -15,7 +15,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from .collectors import COLLECTORS
 from .collectors.base import public_url
 from .attachments import register_original
-from .db import faculty_profile_checks, logs, now, runs, sources
+from .db import faculty_profile_checks, logs, now, records, runs, sources
 from .enrich import BaseEnricher
 from .errors import Cancelled, NotFound
 from .research_refresh import RESEARCH_SOURCES, refresh_links, refresh_status, request_refresh
@@ -166,10 +166,14 @@ class RunContext:
         if self.dry_run:
             self.count("inserted")
             self.log("info", f"试解析 {entry.kind} · {next(iter(entry.values.values()), '')}", entry.url)
-            return
+            return "inserted"
+        created_at = None
         with self.db.write() as conn:
             self.active(conn)
             result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True)
+            if record_id and entry.attachments:
+                table = records[entry.kind]
+                created_at = conn.scalar(select(table.c.created_at).where(table.c.id == record_id))
             if entry.kind in {"faculty", "papers", "patents"} and result in {"inserted", "updated"}:
                 request_refresh(conn)
             self.counts[result] += 1
@@ -185,9 +189,10 @@ class RunContext:
                 conn.execute(insert(logs).values(run_id=self.run_id, level="info", created_at=stamp,
                     message=f'{"新增" if result == "inserted" else "更新"} {SPECS[entry.kind].label} · {entry.values.get(SPECS[entry.kind].title, "")}',
                     url=public_url(entry.url)))
-        if record_id:
+        if created_at is not None:
             for original in entry.attachments:
-                register_original(self.db, entry.kind, record_id, original, self)
+                register_original(self.db, entry.kind, record_id, original, self, created_at=created_at)
+        return result
 
 
 class RunManager:
@@ -217,6 +222,8 @@ class RunManager:
         self.db.source(source_id)
         with self.db.write() as conn:
             stamp = now()
+            if trigger == "schedule" and not conn.scalar(select(sources.c.enabled).where(sources.c.id == source_id)):
+                raise Conflict("此来源未启用定时采集")
             self._reap_stale_runs(conn, stamp, source_id)
             if conn.scalar(select(runs.c.id).where(runs.c.source_id == source_id, runs.c.status == "running")):
                 raise Conflict("此来源正在采集")
@@ -320,6 +327,7 @@ class Scheduler:
         self.timezone = ZoneInfo(manager.db.config["timezone"])
         self.cron = BackgroundScheduler(timezone=self.timezone)
         self.pool = ThreadPoolExecutor(max_workers=len(COLLECTORS), thread_name_prefix="collector")
+        self.config_lock = Lock()
 
     def start(self):
         self.manager.reap_stale_runs()
@@ -341,6 +349,15 @@ class Scheduler:
                               args=(key,), replace_existing=True, coalesce=True, misfire_grace_time=300)
         elif self.cron.get_job(key):
             self.cron.remove_job(key)
+
+    def save_source(self, key, changes):
+        db = self.manager.db
+        with self.config_lock:
+            with db.write() as conn:
+                conn.execute(update(sources).where(sources.c.id == key).values(**changes))
+            source = db.source(key)
+            self.configure(source)
+            return source | {"next_run": self.next_run(key)}
 
     def scheduled_run(self, key):
         try:

@@ -6,14 +6,15 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import String, and_, cast, delete, func, or_, select, update
+from sqlalchemy import Integer, String, and_, case, cast, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from .db import (attachments, digest, faculty_person_profiles, now, org, paper_doi_conflicts, paper_faculty, paper_keys, paper_org,
-                 patent_faculty, patent_keys,
-                 records, sequences, tombstones)
+                 patent_faculty, patent_keys, patent_revoked_keys, records, request_refresh, research_link_overrides,
+                 sequences, tombstones)
 from .errors import NotFound
-from .paper_authors import AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates, linked_author_names
+from .paper_authors import (AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates, linked_author_names,
+                            remember_source_authors)
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import REVIEW, SPECS, clean_values
 
@@ -43,6 +44,14 @@ class Entry:
 FACULTY_DETAIL_FIELDS = ("职称", "研究方向详述", "研究方向关键词", "代表性成果", "联系邮箱")
 UNIT_SCOPES = ("all", "academic")
 PROFILE_STATES = ("all", "complete", "bare", "bare_with_outputs", "bare_no_outputs")
+UNIT_RECORD_KINDS = ("faculty", "patents", "papers", "projects")
+YEAR_FIELDS = {"papers": "发表年份", "patents": "授权年份"}
+RECORD_SORTS = ("updated_desc", "year_desc", "year_asc")
+RESEARCH_INPUTS = {
+    "faculty": {"姓名", "联系邮箱", "代表性成果", "研究方向关键词", "研究方向详述"},
+    "papers": {"论文标题", "DOI/链接", "技术领域关键词"},
+    "patents": {"专利名称", "发明人", "技术摘要", "技术领域关键词"},
+}
 
 
 def norm(name):
@@ -169,6 +178,22 @@ def find_patent(conn, keys, title, found=None):
     return hits[0] if hits else found
 
 
+def patent_source_lookup(conn, keys, number):
+    stable_keys = tuple(key for key in keys if key.startswith("lens:"))
+    stable = find_patent_number(conn, stable_keys) if stable_keys else None
+    if stable is None:
+        return keys, None
+    record_id = stable["id"]
+    revoked = set(conn.scalars(select(patent_revoked_keys.c.key).where(patent_revoked_keys.c.record_id == record_id)))
+    allowed = set(patent_lookup_keys((stable["number_key"],)))
+    if "专利号" in stable["locked_fields"] and number not in allowed:
+        # Older libraries may already have a correction but no revocation history.
+        # A different primary number does not authorize new aliases for a locked record.
+        allowed.update(conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == record_id)))
+        keys = tuple(key for key in keys if not key.startswith("patent:") or key in allowed)
+    return tuple(key for key in keys if key not in revoked), stable
+
+
 def find_paper(conn, table, entry_key, lookup, found):
     matches = {(key, record_id) for key, record_id in conn.execute(
         select(paper_keys).where(paper_keys.c.key.in_(lookup)).union_all(
@@ -202,8 +227,10 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         values.pop(spec.code, None)
     lookup = (entry.key, *entry.aliases)
     aliases_table = paper_keys if entry.kind == "papers" else patent_keys if entry.kind == "patents" else None
+    stable_patent = None
     if entry.kind == "patents":
-        lookup = patent_lookup_keys(lookup)
+        lookup, stable_patent = patent_source_lookup(conn, patent_lookup_keys(lookup),
+                                                      patent_record_number(values.get("专利号")))
     elif entry.kind == "papers":
         lookup = tuple(dict.fromkeys(doi_key(key) or key for key in lookup))
         if doi := doi_key(values.get("DOI/链接")):
@@ -217,7 +244,7 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         result, record_id = supplement_faculty(conn, source_id, entry, values)
         return (result, record_id) if return_id else result
     fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids), entry.evidence_date])
-    found = conn.execute(select(table).where(table.c.unique_key == entry.key)).mappings().one_or_none()
+    found = stable_patent or conn.execute(select(table).where(table.c.unique_key == entry.key)).mappings().one_or_none()
     if entry.kind == "patents":
         found = find_patent(conn, lookup, values[spec.title], found)
     elif entry.kind == "papers":
@@ -228,6 +255,7 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         if len(matches) > 1:
             raise Conflict("同名企业有多条记录，请核对统一社会信用代码")
         found = next(iter(matches), None)
+    source_authors = {field: values[field] for field in AUTHOR_FIELDS if field in values} if entry.kind == "papers" else {}
     if entry.kind == "papers" and found:
         previous = found["values"]
         if source_id == "ecnu_lens_scholar":
@@ -338,6 +366,8 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
             source_id=source_id, source_url=entry.url, created_at=stamp, updated_at=stamp,
             **patent_columns)).inserted_primary_key[0]
         result = "inserted"
+    if source_authors:
+        remember_source_authors(conn, record_id, source_authors)
     if aliases_table is not None:
         aliases = lookup if entry.kind == "patents" else tuple(doi_key(key) or key for key in entry.aliases)
         if entry.kind == "papers" and (doi := doi_key(values.get("DOI/链接"))):
@@ -467,8 +497,11 @@ def write_record(conn, kind, record_id, body, *, import_key=None):
             old_number = patent_record_number(old.get("专利号"))
             if old_number and old_number != number:
                 revoked = set(patent_lookup_keys((old_number,))) - set(patent_lookup_keys((number,)))
-                conn.execute(delete(patent_keys).where(patent_keys.c.record_id == record_id,
-                                                      patent_keys.c.key.in_(revoked)))
+                if revoked:
+                    conn.execute(delete(patent_keys).where(patent_keys.c.record_id == record_id,
+                                                          patent_keys.c.key.in_(revoked)))
+                    conn.execute(insert(patent_revoked_keys).on_conflict_do_nothing(),
+                                 [{"record_id": record_id, "key": key} for key in sorted(revoked)])
                 if found["unique_key"] in revoked:
                     row["unique_key"] = f"manual:{uuid4().hex}"
         conn.execute(update(table).where(table.c.id == record_id).values(**row))
@@ -478,7 +511,10 @@ def write_record(conn, kind, record_id, body, *, import_key=None):
     if doi:
         conn.execute(insert(paper_keys).values(key=doi, record_id=record_id).on_conflict_do_nothing())
     if number and "专利号" in values:
-        for key in patent_lookup_keys((number,)):
+        keys = patent_lookup_keys((number,))
+        conn.execute(delete(patent_revoked_keys).where(patent_revoked_keys.c.record_id == record_id,
+                                                       patent_revoked_keys.c.key.in_(keys)))
+        for key in keys:
             conn.execute(insert(patent_keys).values(key=key, record_id=record_id).on_conflict_do_nothing())
     if edit_paper_units:
         if import_key is None:
@@ -487,6 +523,11 @@ def write_record(conn, kind, record_id, body, *, import_key=None):
             conn.execute(insert(paper_org).on_conflict_do_update(index_elements=["paper_id", "unit_id"],
                                                                 set_={"basis": "manual"}),
                          [{"paper_id": record_id, "unit_id": unit, "basis": "manual"} for unit in paper_units])
+    if kind in RESEARCH_INPUTS and (
+            found is None or edit_paper_units or found["org_unit_id"] != unit_id or found["source_url"] != source_url
+            or kind == "patents" and found["org_unit_basis"] != row["org_unit_basis"]
+            or any(old.get(key) != merged.get(key) for key in RESEARCH_INPUTS[kind])):
+        request_refresh(conn, retry=True)
     result = dict(conn.execute(select(table).where(table.c.id == record_id)).mappings().one())
     return unit_links(conn, [result])[0] if kind == "papers" else result
 
@@ -544,7 +585,45 @@ def faculty_filters(unit_scope, profile_state):
     return filters
 
 
-def record_filters(table, query, review, *, unit_scope="all", profile_state="all", core_problem_state="all"):
+def paper_core_problem_conditions():
+    table = records["papers"]
+    empty = blank_field(table, "解决的核心问题")
+    no_abstract = blank_field(table, "技术摘要")
+    return {"filled": ~empty, "pending": and_(empty, ~no_abstract), "no_abstract": and_(empty, no_abstract)}
+
+
+def record_year(table):
+    field = next((field for kind, field in YEAR_FIELDS.items() if table is records[kind]), None)
+    if field is None:
+        raise ValueError("年份筛选和排序仅适用于论文和专利")
+    raw = func.trim(cast(func.json_extract(table.c["values"], f'$."{field}"'), String))
+    return case((raw.op("GLOB")("[0-9][0-9][0-9][0-9]"), cast(raw, Integer)))
+
+
+def ambiguous_research_links(table):
+    if table is records["papers"]:
+        links, work_id = paper_faculty, paper_faculty.c.paper_id
+    elif table is records["patents"]:
+        links, work_id = patent_faculty, patent_faculty.c.patent_id
+    else:
+        raise ValueError("关联核对仅适用于论文和专利")
+    faculty, people = records["faculty"], faculty_person_profiles
+    name = func.lower(func.trim(faculty.c["values"]["姓名"].as_string(), " \t\r\n\u3000"))
+    person = func.coalesce(people.c.person_id, -faculty.c.id)
+    active = (select(faculty.c.id, name.label("name"), person.label("person"))
+              .select_from(faculty.outerjoin(org, faculty.c.org_unit_id == org.c.id)
+                           .outerjoin(people, people.c.faculty_id == faculty.c.id))
+              .where(org.c.archived.is_not(True)).cte("named_faculty", nesting=True))
+    namesakes = (select(active.c.name).where(active.c.name != "").group_by(active.c.name)
+                 .having(func.count(active.c.person.distinct()) >= 2))
+    profile_ids = select(active.c.id).where(active.c.name.in_(namesakes))
+    candidates = select(work_id).where(links.c.faculty_id.in_(profile_ids), links.c.evidence.not_in(
+        ("manual", "orcid", "email", "profile_doi", "author_id", "profile_title")))
+    return table.c.id.in_(candidates)
+
+
+def record_filters(table, query, review, *, unit_scope="all", profile_state="all", core_problem_state="all",
+                   year_from=None, year_to=None, link_review="all"):
     filters = []
     if query:
         filters.append(cast(table.c["values"], String).contains(query, autoescape=True))
@@ -557,26 +636,41 @@ def record_filters(table, query, review, *, unit_scope="all", profile_state="all
     if core_problem_state != "all":
         if table is not records["papers"]:
             raise ValueError("核心问题状态仅用于论文")
-        empty = blank_field(table, "解决的核心问题")
-        no_abstract = blank_field(table, "技术摘要")
-        states = {"filled": ~empty, "pending": and_(empty, ~no_abstract),
-                  "no_abstract": and_(empty, no_abstract)}
+        states = paper_core_problem_conditions()
         if core_problem_state not in states:
             raise ValueError("无法识别核心问题状态")
         filters.append(states[core_problem_state])
+    if link_review != "all":
+        if link_review != "ambiguous":
+            raise ValueError("无法识别关联核对条件")
+        filters.append(ambiguous_research_links(table))
+    if year_from is not None or year_to is not None:
+        year = record_year(table)
+        if any(value is not None and not 1600 <= value <= 2200 for value in (year_from, year_to)):
+            raise ValueError("年份须在 1600–2200 之间")
+        if year_from is not None and year_to is not None and year_from > year_to:
+            raise ValueError("起始年份不能晚于截止年份")
+        if year_from is not None:
+            filters.append(year >= year_from)
+        if year_to is not None:
+            filters.append(year <= year_to)
     return filters
 
 
-def research_platform_units(db):
+def research_platform_query():
     papers, patents = records["papers"], records["patents"]
+    return select(org.c.id).where(~org.c.archived, org.c.faculty_url == "", or_(
+        org.c.type == "研究机构", and_(org.c.type == "直属单位", or_(
+            select(1).where(paper_org.c.unit_id == org.c.id).exists(),
+            select(1).where(papers.c.org_unit_id == org.c.id).exists(),
+            select(1).where(patents.c.org_unit_id == org.c.id).exists(),
+        )),
+    ))
+
+
+def research_platform_units(db):
     with db.engine.connect() as conn:
-        return set(conn.scalars(select(org.c.id).where(~org.c.archived, org.c.faculty_url == "", or_(
-            org.c.type == "研究机构", and_(org.c.type == "直属单位", or_(
-                select(1).where(paper_org.c.unit_id == org.c.id).exists(),
-                select(1).where(papers.c.org_unit_id == org.c.id).exists(),
-                select(1).where(patents.c.org_unit_id == org.c.id).exists(),
-            )),
-        ))))
+        return set(conn.scalars(research_platform_query()))
 
 
 def platform_scholars(unit_ids):
@@ -592,40 +686,96 @@ def platform_scholars(unit_ids):
             .where(~org.c.archived).group_by(func.coalesce(people.c.person_id, -faculty.c.id)))
 
 
-def list_records(db, kind, *, query="", review=None, unit_ids=None, limit=25, offset=0,
-                 unit_scope="all", profile_state="all", platform=False, core_problem_state="all", after_id=None):
+def resolve_record_unit_ids(conn, unit_id):
+    rows = conn.execute(select(org.c.id, org.c.parent_id).where(~org.c.archived)).mappings()
+    return descendants(list(rows), unit_id)
+
+
+def unit_record_filter(conn, kind, unit_id, *, unit_ids=None):
+    if kind not in UNIT_RECORD_KINDS:
+        raise ValueError("所属院系筛选仅适用于师资、专利、论文和学院项目")
+    if unit_ids is None:
+        unit_ids = resolve_record_unit_ids(conn, unit_id)
+    table = records[kind]
+    match = table.c.org_unit_id.in_(unit_ids)
+    if kind == "papers":
+        affiliations = select(paper_org.c.paper_id).where(paper_org.c.unit_id.in_(unit_ids))
+        match = or_(match, table.c.id.in_(affiliations))
+    if (kind == "faculty" and unit_ids
+            and conn.scalar(research_platform_query().where(org.c.id == unit_id)) is not None
+            and conn.scalar(select(1).where(match).limit(1)) is None):
+        return table.c.id.in_(platform_scholars(unit_ids)), True
+    return match, False
+
+
+def unit_record_counts(db, unit_id):
+    with db.engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        unit_ids = resolve_record_unit_ids(conn, unit_id)
+        if not unit_ids:
+            raise NotFound("院系不存在")
+        counts = {}
+        for kind in UNIT_RECORD_KINDS:
+            match, _ = unit_record_filter(conn, kind, unit_id, unit_ids=unit_ids)
+            counts[kind] = conn.scalar(select(func.count()).select_from(records[kind]).where(match))
+        return counts
+
+
+def list_records(db, kind, *, query="", review=None, unit_id=None, limit=25, offset=0,
+                 unit_scope="all", profile_state="all", core_problem_state="all", after_id=None,
+                 year_from=None, year_to=None, sort="updated_desc", link_review="all"):
     table = records[kind]
     filters = record_filters(table, query, review, unit_scope=unit_scope, profile_state=profile_state,
-                             core_problem_state=core_problem_state)
+                             core_problem_state=core_problem_state, year_from=year_from, year_to=year_to,
+                             link_review=link_review)
+    if sort not in RECORD_SORTS:
+        raise ValueError("无法识别排序方式")
+    year = record_year(table) if sort != "updated_desc" else None
+    order = (table.c.updated_at.desc(), table.c.id.desc())
+    if year is not None:
+        order = ((year.desc() if sort == "year_desc" else year.asc()).nulls_last(), *order)
     with db.engine.connect() as conn:
-        if after_id is not None:
-            stamp = conn.scalar(select(table.c.updated_at).where(table.c.id == after_id))
-            if stamp is None:
-                raise NotFound("当前记录已删除，请刷新列表")
-            filters.append(or_(table.c.updated_at < stamp,
-                               and_(table.c.updated_at == stamp, table.c.id < after_id)))
+        conn.exec_driver_sql("BEGIN")
         aggregated = False
-        if unit_ids is not None:
-            match = table.c.org_unit_id.in_(unit_ids)
-            if kind == "faculty" and platform and not conn.scalar(select(1).where(match).limit(1)):
-                match = table.c.id.in_(platform_scholars(unit_ids))
-                aggregated = True
-            if kind == "papers":
-                match = or_(match, table.c.id.in_(select(paper_org.c.paper_id).where(paper_org.c.unit_id.in_(unit_ids))))
+        if unit_id is not None:
+            match, aggregated = unit_record_filter(conn, kind, unit_id)
             filters.append(match)
+        if after_id is not None:
+            columns = (table.c.updated_at,) if year is None else (table.c.updated_at, year)
+            cursor = conn.execute(select(*columns).where(table.c.id == after_id)).one_or_none()
+            if cursor is None:
+                raise NotFound("当前记录已删除，请刷新列表")
+            stamp = cursor[0]
+            older = or_(table.c.updated_at < stamp, and_(table.c.updated_at == stamp, table.c.id < after_id))
+            if year is not None:
+                cursor_year = cursor[1]
+                if cursor_year is None:
+                    older = and_(year.is_(None), older)
+                else:
+                    later_year = year < cursor_year if sort == "year_desc" else year > cursor_year
+                    older = or_(later_year, year.is_(None), and_(year == cursor_year, older))
+            filters.append(older)
         total = conn.scalar(select(func.count()).select_from(table).where(*filters))
-        query = select(table).where(*filters).order_by(table.c.updated_at.desc(), table.c.id.desc()).offset(offset).limit(limit)
+        query = select(table).where(*filters).order_by(*order).offset(offset).limit(limit)
         rows = [dict(row) for row in conn.execute(query).mappings()]
         result = {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
         return result | {"platform_scholars": True} if aggregated else result
 
 
 def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scope="all", profile_state="all",
-                 core_problem_state="all"):
+                 core_problem_state="all", unit_id=None, year_from=None, year_to=None, link_review="all"):
     table = records[kind]
-    filters = [table.c.id.in_(ids)] if ids is not None else record_filters(
-        table, query, review, unit_scope=unit_scope, profile_state=profile_state, core_problem_state=core_problem_state)
+    if ids is not None:
+        filters = [table.c.id.in_(ids), *record_filters(table, "", None, year_from=year_from,
+                                                      year_to=year_to, link_review=link_review)]
+    else:
+        filters = record_filters(table, query, review, unit_scope=unit_scope, profile_state=profile_state,
+                                 core_problem_state=core_problem_state, year_from=year_from, year_to=year_to,
+                                 link_review=link_review)
     with db.write() as conn:
+        if unit_id is not None:
+            match, _ = unit_record_filter(conn, kind, unit_id)
+            filters.append(match)
         result = conn.execute(update(table).where(table.c.review_status != target, *filters).values(
             review_status=target, updated_at=now()))
         return result.rowcount
@@ -656,8 +806,13 @@ def delete_record(db, kind, record_id, expected, *, block_recrawl=True):
         if block_recrawl:
             conn.execute(insert(tombstones).on_conflict_do_nothing(),
                          [{"kind": kind, "key": key, "record_key": row["unique_key"]} for key in set(keys)])
+        if kind in ("papers", "patents"):
+            conn.execute(delete(research_link_overrides).where(
+                research_link_overrides.c.target_kind == kind, research_link_overrides.c.record_id == record_id))
         conn.execute(delete(attachments).where(attachments.c.kind == kind, attachments.c.record_id == record_id))
         conn.execute(delete(table).where(table.c.id == record_id))
+        if kind in RESEARCH_INPUTS:
+            request_refresh(conn, retry=True)
 
 
 def list_tombstones(db, kind=None):
@@ -677,7 +832,10 @@ def restore_tombstone(db, kind, key):
         matches = tombstones.c.key == key
         if row.record_key:
             matches = or_(matches, tombstones.c.record_key == row.record_key)
-        return conn.execute(delete(tombstones).where(tombstones.c.kind == kind, matches)).rowcount
+        restored = conn.execute(delete(tombstones).where(tombstones.c.kind == kind, matches)).rowcount
+        if kind == "faculty" and row.record_key and row.record_key != key:
+            request_refresh(conn, retry=True)
+        return restored
 
 
 def units(db, include_archived=False):
@@ -710,6 +868,7 @@ def sync_units(db, data, guard=None):
             guard(conn)
         lookup = {row["unit_key"]: row for row in conn.execute(select(org)).mappings()}
         by_name = {row["name"]: row for row in lookup.values() if not row["archived"]}
+        changed = False
         for item in data:
             old = lookup.get(item.key) or by_name.get(item.name)
             if old and (old["manual"] or old["archived"]):
@@ -720,8 +879,13 @@ def sync_units(db, data, guard=None):
                        website_url=item.website_url or (old["website_url"] if old else ""),
                        faculty_url=item.faculty_url or (old["faculty_url"] if old else ""))
             if old:
-                conn.execute(update(org).where(org.c.id == old["id"]).values(**row))
                 unit_id = old["id"]
+                if any(old[key] != value for key, value in row.items()):
+                    conn.execute(update(org).where(org.c.id == unit_id).values(**row))
+                    changed = True
             else:
                 unit_id = conn.execute(insert(org).values(**row, unit_key=item.key)).inserted_primary_key[0]
+                changed = True
             lookup[item.key] = row | {"id": unit_id, "manual": False, "archived": False}
+        if changed:
+            request_refresh(conn)

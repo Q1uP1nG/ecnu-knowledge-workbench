@@ -17,10 +17,10 @@ from sqlalchemy import func, select
 from .attachments import clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
 from .schema import AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, POLICY, RESEARCH, SERVICE, SPECS
-from .store import record_filters
+from .store import UNIT_RECORD_KINDS, record_filters, unit_record_filter
 
 GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",),
-          RESEARCH: ("faculty", "patents", "papers", "projects")}
+          RESEARCH: UNIT_RECORD_KINDS}
 WORKBOOK_NAME = "华东师大科技园知识库.xlsx"
 SCHOOL_WORKBOOK_NAME = "华东师大学校侧知识库.xlsx"
 SCHOOL_KINDS = GROUPS[RESEARCH]
@@ -180,21 +180,27 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
     return len(affected)
 
 def excel_file(db, review, *, strict=False, with_count=False, school=False, kind=None,
-               query="", unit_scope="all", profile_state="all", core_problem_state="all"):
+               query="", unit_scope="all", profile_state="all", core_problem_state="all", unit_id=None,
+               year_from=None, year_to=None, link_review="all"):
     target = BytesIO()
     kinds = SCHOOL_KINDS if kind == "research" or school and kind is None else None
     if kind not in (None, "all", "research"):
         if kind not in SPECS:
             raise ValueError("无法识别 Excel 导出类别")
         kinds = (kind,)
-    filters = ()
-    if query or unit_scope != "all" or profile_state != "all" or core_problem_state != "all":
+    filters = []
+    if (query or unit_scope != "all" or profile_state != "all" or core_problem_state != "all"
+            or year_from is not None or year_to is not None or link_review != "all"):
         if kind not in SPECS:
             raise ValueError("搜索和筛选须指定单独导出的类别")
         filters = record_filters(records[kind], query, None, unit_scope=unit_scope, profile_state=profile_state,
-                                 core_problem_state=core_problem_state)
+                                 core_problem_state=core_problem_state, year_from=year_from, year_to=year_to,
+                                 link_review=link_review)
     with db.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
+        if unit_id is not None:
+            match, _ = unit_record_filter(conn, kind, unit_id)
+            filters.append(match)
         count = save_excel(conn, review, target, strict, kinds_filter=kinds, compact=kind is not None, filters=filters)
     content = target.getvalue()
     return (content, count) if with_count else content

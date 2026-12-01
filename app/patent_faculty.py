@@ -8,8 +8,8 @@ from .collectors.faculty import person_name
 from .collectors.transfer import leading_affiliation, person_names
 from .db import now, paper_faculty, patent_faculty, records
 from .faculty_identity import canonical_faculty, faculty_groups, unique_faculty
-from .paper_authors import UNIQUE_SCHOOL_NAME
-from .paper_faculty import active_affiliations, sync_faculty_links
+from .paper_authors import MANUAL_EVIDENCE, UNIQUE_SCHOOL_NAME
+from .paper_faculty import active_affiliations, link_overrides, sync_faculty_links
 from .store import norm
 
 
@@ -62,7 +62,7 @@ def paper_evidence(conn):
     authors = defaultdict(dict)
     for paper_id, teacher, evidence in conn.execute(
             select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id, paper_faculty.c.evidence)
-            .where(paper_faculty.c.evidence != UNIQUE_SCHOOL_NAME)):
+            .where(paper_faculty.c.evidence.not_in((UNIQUE_SCHOOL_NAME, MANUAL_EVIDENCE)))):
         writings[teacher].append(paper_text[paper_id])
         authors[paper_id][teacher] = evidence
     coworkers = Counter()
@@ -180,6 +180,7 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
             if not codes or codes - targets.keys():
                 raise ValueError("请提供存在的专利编号")
             record_ids = set(targets.values())
+        included, excluded = link_overrides(conn, "patents", record_ids)
         valid, teacher_units, academic = active_affiliations(conn)
         groups_by_faculty = faculty_groups(conn)
         academic_teachers = {teacher for teacher, unit in teacher_units.items() if unit in academic}
@@ -236,6 +237,7 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
                     domains[teacher] = "ipc_match"
             matched = inventor_links(candidates, scoped, academic_teachers, domains,
                                      coworkers, co_patents, patent_id, row["confirmed_unit"] in valid, groups_by_faculty)
+            matched = {name: pair for name, pair in matched.items() if (patent_id, pair[0]) not in excluded}
             seen_people = set()
             for name, (teacher, evidence) in matched.items():
                 person = canonical_faculty(groups_by_faculty, teacher)
@@ -260,10 +262,13 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
             for link in conn.execute(select(patent_faculty).where(
                     patent_faculty.c.patent_id.in_(legacy_candidates))).mappings():
                 patent_id, teacher = link["patent_id"], link["faculty_id"]
-                if (patent_id, teacher) not in desired and teacher in legacy_candidates[patent_id]:
+                pair = patent_id, teacher
+                if (pair not in desired and pair not in excluded and link["evidence"] != MANUAL_EVIDENCE
+                        and teacher in legacy_candidates[patent_id]):
                     # Keep unresolved historical links without using their unit to establish new matches.
                     desired[patent_id, teacher] = dict(link)
                     legacy_retained += 1
+        desired.update(included)
         report = sync_faculty_links(conn, patent_faculty, "patent_id", desired, dry_run, record_ids=record_ids)
         if not dry_run:
             stamp = now()

@@ -3,12 +3,14 @@ import unicodedata
 from collections import Counter, defaultdict
 
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
 
-from .db import paper_faculty, records
+from .db import paper_faculty, paper_source_authors, records
 
 
 AUTHOR_FIELDS = ("作者", "第一作者", "通讯作者/联系人")
 UNIQUE_SCHOOL_NAME = "unique_school_name"
+MANUAL_EVIDENCE = "manual"
 HAN_NAME = re.compile(r"[\u3400-\u9fff]{2,4}")
 SEPARATOR = re.compile(r"([,，、;；])")
 WESTERN_WORDS = re.compile(r"[A-Za-zÀ-ž.'’\-‐‑– ]+")
@@ -36,10 +38,19 @@ def linked_author_names(conn, paper_id=None):
     query = select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id, paper_faculty.c.author_name,
                    faculty.c["values"]["姓名"].as_string()).select_from(paper_faculty).join(
                        faculty, faculty.c.id == paper_faculty.c.faculty_id).where(
-                           paper_faculty.c.evidence != UNIQUE_SCHOOL_NAME)
+                           paper_faculty.c.evidence.not_in((UNIQUE_SCHOOL_NAME, MANUAL_EVIDENCE)))
     if paper_id is not None:
         query = query.where(paper_faculty.c.paper_id == paper_id)
     return conn.execute(query)
+
+
+def remember_source_authors(conn, paper_id, fields):
+    table = paper_source_authors
+    previous = conn.scalar(select(table.c.fields).where(table.c.paper_id == paper_id)) or {}
+    merged = previous | fields
+    if merged != previous:
+        stmt = insert(table).values(paper_id=paper_id, fields=merged)
+        conn.execute(stmt.on_conflict_do_update(index_elements=["paper_id"], set_={"fields": stmt.excluded.fields}))
 
 
 def authors_by_key(linked):

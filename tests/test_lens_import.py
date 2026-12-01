@@ -123,16 +123,18 @@ class LensAndImport(unittest.TestCase):
             self.assertFalse(requests["cache_response"])
             self.assertEqual(requests["headers"], {"Authorization": f"Bearer {TOKEN}"})
             query = requests["json_body"]["query"]
-            found = [work(1), work(2)] if "terms" in query else [
-                work(3), work(4, authors=[]), work(5, title="Correction: Lens title"),
-                work(6, title="OpenAlex title 1"), work(7, publication_type="book chapter"),
-            ]
+            if "terms" in query:
+                self.assertEqual(query["terms"]["ids.doi"], ["10.1000/1"])
+                found = [work(1)]
+            else:
+                found = [work(3), work(4, authors=[]), work(5, title="Correction: Lens title"),
+                         work(6, title="OpenAlex title 1"), work(7, publication_type="book chapter")]
             return json.dumps({"data": found, "total": len(found)}).encode()
 
         with patch.dict("os.environ", {"LENS_API_TOKEN": TOKEN}), \
                 patch.object(LensScholarCollector, "fetch", side_effect=fetch):
             run = RunManager(self.db).execute(SCHOLAR, overrides={"publication_year": 2025})
-        self.assertEqual((run["inserted"], run["updated"], run["skipped"], run["failed"]), (1, 1, 1, 0), run)
+        self.assertEqual((run["inserted"], run["updated"], run["skipped"], run["failed"]), (1, 1, 0, 0), run)
         first, locked, added = self.all("papers")
         self.assertEqual(
             (first["values"]["论文标题"], first["values"]["技术摘要"], first["source_url"], first["source_id"]),

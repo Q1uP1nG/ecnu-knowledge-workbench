@@ -2,12 +2,13 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from .collectors.faculty import norm, person_name, profile_key
-from .db import attachments, faculty_profile_checks, now, org, paper_faculty, patent_faculty, records, runs, tombstones
+from .db import (attachments, faculty_profile_checks, now, org, paper_faculty, patent_faculty, records,
+                 request_refresh, research_link_overrides, runs, tombstones)
 from .faculty_identity import combine_memberships
-from .paper_faculty import RANK as PAPER_EVIDENCE_RANK
+from .paper_faculty import RANK as PAPER_EVIDENCE_RANK, write_manual_link
 from .store import Conflict
 
-PATENT_EVIDENCE_RANK = {"patent_unit": 4, "coauthor": 3, "co_inventors": 3, "topic_match": 2, "ipc_match": 1}
+PATENT_EVIDENCE_RANK = {"manual": 5, "patent_unit": 4, "coauthor": 3, "co_inventors": 3, "topic_match": 2, "ipc_match": 1}
 
 
 def merge_research_links(conn, table, work_key, rank, keep, remove, dry_run):
@@ -27,6 +28,21 @@ def merge_research_links(conn, table, work_key, rank, keep, remove, dry_run):
             set_={column.name: stmt.excluded[column.name] for column in table.c
                   if column.name not in {work_key, "faculty_id"}}), replacements)
     return len(replacements)
+
+
+def merge_link_overrides(conn, keep, remove, name):
+    table = research_link_overrides
+    decisions = {}
+    query = select(table).where(table.c.faculty_id.in_((keep, *remove))).order_by(
+        table.c.updated_at.desc(), table.c.faculty_id != keep, table.c.faculty_id)
+    for row in conn.execute(query).mappings():
+        decisions.setdefault((row["target_kind"], row["record_id"]), row)
+    for (kind, record_id), row in decisions.items():
+        if row["faculty_id"] != keep:
+            changes = {key: row[key] for key in ("action", "updated_at")}
+            conn.execute(insert(table).values(target_kind=kind, record_id=record_id, faculty_id=keep, **changes)
+                         .on_conflict_do_update(index_elements=["target_kind", "record_id", "faculty_id"], set_=changes))
+        write_manual_link(conn, kind, record_id, keep, name if row["action"] == "include" else None)
 
 
 def merge_faculty(db, groups, *, dry_run=False, prefer_first=False):
@@ -91,6 +107,7 @@ def merge_faculty(db, groups, *, dry_run=False, prefer_first=False):
                             "paper_links_migrated": paper_links, "patent_links_migrated": patent_links})
             if dry_run:
                 continue
+            merge_link_overrides(conn, keep, remove, values["姓名"])
             combine_memberships(conn, group, create=False)
             conn.execute(delete(attachments).where(attachments.c.id.in_(redundant)))
             conn.execute(update(attachments).where(attachments.c.id.in_(moved)).values(record_id=keep))
@@ -106,6 +123,8 @@ def merge_faculty(db, groups, *, dry_run=False, prefer_first=False):
                 values=values, locked_fields=locks, is_manual_locked=bool(locks) or any(row["is_manual_locked"] for row in ranked),
                 review_status=review, updated_at=now()))
             conn.execute(delete(table).where(table.c.id.in_(remove)))
+        if not dry_run:
+            request_refresh(conn, retry=True)
     return {"dry_run": dry_run, "groups": changes, "records_removed": sum(len(group) - 1 for group in groups)}
 
 

@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import httpx
 from sqlalchemy import select, update
 
-from .db import now, paper_faculty, patent_faculty, records, tombstones
+from .db import now, paper_faculty, patent_faculty, records, request_refresh, tombstones
 from .errors import NotFound
 from .faculty_identity import faculty_groups
 from .paper_authors import UNIQUE_SCHOOL_NAME
@@ -309,13 +309,15 @@ def save_enrichment(db, kind, changes, *, overwrite):
         for row, proposed in changes:
             blanks = () if overwrite else (blank_field(table, field) for field in proposed if field != "备注")
             result = conn.execute(update(table).where(
-                table.c.id == row["id"], table.c.updated_at == row["updated_at"],
+                table.c.id == row["id"], table.c.created_at == row["created_at"], table.c.updated_at == row["updated_at"],
                 ~enrichment_blocked(kind, table), *blanks,
             ).values(values=row["values"] | proposed, updated_at=now()))
             if result.rowcount:
                 applied.append((row, proposed))
             else:
                 conflicts.append(row["id"])
+        if kind == "faculty" and applied:
+            request_refresh(conn, retry=True)
     return applied, conflicts
 
 

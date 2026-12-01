@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>华东师大科技园｜知识库工作台</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=audit-fixes">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js"></script>
+  <script type="module" src="/static/workbench.js?v=audit-fixes"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -40,7 +40,7 @@
         <button v-if="page === 'dashboard'" class="button" @click="loadDashboard">刷新总览</button>
         <button v-if="page === 'units'" class="button primary" @click="openUnit(null, activeUnit?.id)">新增院系</button>
         <div v-if="page === 'library' && schema[kind]" class="actions">
-          <button type="button" class="button" @click="openTombstones">重采拦截</button>
+          <button type="button" class="button" @click="openTombstones">禁止重新采集的记录</button>
           <button class="button primary" @click="openRecord(null)">新增条目</button>
         </div>
       </header>
@@ -54,33 +54,66 @@
         </section>
         <section v-else-if="dashboard.recent_failed" class="panel dashboard-summary" aria-label="任务摘要">
           <button class="summary-action" @click="navigate('sources', { tab: 'runs', filter: 'running' })">
-            <strong>{{ dashboard.running_runs }}</strong><span>采集运行中</span>
+            <strong>{{ formatNumber(dashboard.running_runs) }}</strong><span>采集运行中</span>
           </button>
           <button class="summary-action" @click="dashboard.recent_failed.length ? openRun(dashboard.recent_failed[0]) : navigate('sources', { tab: 'runs' })">
-            <strong :class="{ 'num-danger': dashboard.recent_failed.length }">{{ dashboard.recent_failed.length }}</strong><span>最近 6 次采集异常</span>
+            <strong :class="{ 'num-danger': dashboard.recent_failed.length }">{{ formatNumber(dashboard.recent_failed.length) }}</strong><span>最近 6 次采集异常</span>
           </button>
           <button class="summary-action" @click="navigate('sources')">
-            <strong>{{ dashboard.schedule_enabled }} / {{ dashboard.schedule_total }}</strong><span>已启用采集计划</span>
+            <strong>{{ formatNumber(dashboard.schedule_enabled) }} / {{ formatNumber(dashboard.schedule_total) }}</strong><span>已启用采集计划</span>
           </button>
           <button class="summary-action" @click="navigate('sources')">
             <strong>{{ researchStatusName(dashboard.research_refresh) }}</strong><span>科研关联</span>
           </button>
           <button v-if="dashboard.paper_task" class="summary-action" @click="chooseKind('papers')">
-            <strong>{{ dashboard.paper_task.processed }} / {{ dashboard.paper_task.total }}</strong><span>论文整理 · {{ statusName(dashboard.paper_task.status) }}</span>
+            <strong>{{ formatNumber(dashboard.paper_task.processed) }} / {{ recordCount(dashboard.paper_task.total, 'papers') }}</strong><span>论文整理 · {{ statusName(dashboard.paper_task.status) }}</span>
           </button>
         </section>
         <section class="stats" aria-label="知识库记录数">
-          <button class="stat" :class="'stat-tone-' + index" v-for="(group, index) in libraries" :key="group.id" @click="openLibrary(group.id)">
+          <button class="stat" v-for="(group, index) in libraries" :key="group.id" @click="openLibrary(group.id)">
             <div class="stat-top">
               <span class="stat-icon" :class="'tone-' + index"><svg viewBox="0 0 24 24" aria-hidden="true"><path :d="group.icon"/></svg></span>
               <span class="stat-arrow" aria-hidden="true">→</span>
             </div>
             <span class="stat-name">{{ group.label }}</span>
             <div class="stat-figure">
-              <strong class="tabular-nums">{{ dashboard.groups?.[group.statsKey] ?? '—' }}</strong>
+              <strong class="tabular-nums">{{ formatNumber(dashboard.groups?.[group.statsKey]) }}</strong>
               <span class="stat-unit">条记录</span>
             </div>
           </button>
+        </section>
+        <section v-if="dashboard.research_review && dashboard.paper_core_problem" class="panel school-progress">
+          <div class="panel-head"><h2>学校侧审核与整理进度</h2></div>
+          <div class="school-progress-grid">
+            <div class="school-review">
+              <h3>审核进度</h3>
+              <div v-for="assetKind in researchKinds" :key="assetKind" class="school-review-row">
+                <button type="button" class="row-link" @click="openResearchReview(assetKind)">{{ schema[assetKind]?.label }}</button>
+                <div class="review-progress-track" aria-hidden="true">
+                  <span v-for="status in ['approved', 'pending', 'ignored']" :key="status" :class="status"
+                        :style="{ width: reviewSegment(dashboard.research_review[assetKind][status], dashboard.research_review[assetKind].total) }"></span>
+                </div>
+                <div class="school-review-counts">
+                  <span>通过 {{ formatNumber(dashboard.research_review[assetKind].approved) }}</span>
+                  <button type="button" class="text-button" :aria-label="schema[assetKind]?.label + '待审核 ' + recordCount(dashboard.research_review[assetKind].pending, assetKind)"
+                          @click="openResearchReview(assetKind, 'pending')">待审核 {{ recordCount(dashboard.research_review[assetKind].pending, assetKind) }}</button>
+                  <span>忽略 {{ formatNumber(dashboard.research_review[assetKind].ignored) }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="school-paper-progress">
+              <h3>论文核心问题整理</h3>
+              <div class="school-paper-rate">
+                <strong class="tabular-nums">{{ formatNumber(paperCorePercent) }}%</strong>
+                <span>{{ formatNumber(dashboard.paper_core_problem.filled) }} / {{ recordCount(paperCoreTotal, 'papers') }} <small>已填 / 可提取总数</small></span>
+              </div>
+              <progress :value="dashboard.paper_core_problem.filled" :max="paperCoreTotal || 1" aria-label="论文核心问题整理完成率"></progress>
+              <div class="school-paper-links">
+                <button v-for="state in ['filled', 'pending', 'no_abstract']" :key="state" type="button" class="button"
+                        @click="openPaperProgress(state)">{{ coreLabels[state] }} {{ recordCount(dashboard.paper_core_problem[state], 'papers') }}</button>
+              </div>
+            </div>
+          </div>
         </section>
         <div class="dashboard-grid">
           <section class="panel chart-panel">
@@ -90,16 +123,16 @@
                       @click="selectedMetric = item.id"><i :class="item.id"></i>{{ item.label }}</button>
             </div>
             <div class="chart" v-if="dashboard.trend">
-              <div class="axis" aria-hidden="true"><span v-for="tick in chartTicks" :key="tick">{{ tick }}</span></div>
-              <div class="chart-main">
+              <div class="axis" aria-hidden="true"><span v-for="tick in chartTicks" :key="tick">{{ formatNumber(tick) }}</span></div>
+              <div class="chart-main" :style="{ '--tick-spacing': 100 / (chartTicks.length - 1) + '%' }">
                 <div class="gridlines" aria-hidden="true"></div>
                 <div class="bars">
                   <button v-for="day in dashboard.trend" :key="day.date" class="bar-slot" :class="{ pinned: selectedDay === day.date }"
-                          :title="day.date + ' · ' + metricLabel + ' ' + day[selectedMetric]"
-                          :aria-label="day.date + ' ' + metricLabel + ' ' + day[selectedMetric]"
+                          :title="day.date + ' · ' + metricLabel + ' ' + formatNumber(day[selectedMetric])"
+                          :aria-label="day.date + ' ' + metricLabel + ' ' + formatNumber(day[selectedMetric])"
                           @click="selectedDay = selectedDay === day.date ? '' : day.date">
-                    <span class="bar-value tabular-nums">{{ day[selectedMetric] }}</span>
-                    <span class="bar" :class="selectedMetric" :style="{ height: barHeight(day[selectedMetric]) }"></span>
+                    <span class="bar-value tabular-nums">{{ formatNumber(day[selectedMetric]) }}</span>
+                    <span v-if="day[selectedMetric] > 0" class="bar" :class="selectedMetric" :style="{ height: barHeight(day[selectedMetric]) }"></span>
                     <span class="bar-date">{{ day.date.slice(5) }}</span>
                   </button>
                 </div>
@@ -110,13 +143,13 @@
           <section class="panel coverage">
             <div class="panel-head">
               <div><h2>院系覆盖</h2><p>已采到师资的院系</p></div>
-              <span class="coverage-pct tabular-nums">{{ coveragePercent }}%</span>
+              <span class="coverage-pct tabular-nums">{{ formatNumber(coveragePercent) }}%</span>
             </div>
-            <div class="coverage-data"><strong>{{ dashboard.covered ?? '—' }}</strong><span> / {{ dashboard.eligible ?? '—' }} 个可采集院系</span></div>
+            <div class="coverage-data"><strong>{{ formatNumber(dashboard.covered) }}</strong><span> / {{ formatNumber(dashboard.eligible) }} 个可采集院系</span></div>
             <progress :value="dashboard.covered || 0" :max="dashboard.eligible || 1" aria-label="院系覆盖进度"></progress>
             <div class="coverage-meta">
-              <div class="coverage-detail"><span>院系及机构节点</span><b class="tabular-nums">{{ dashboard.units ?? '—' }}</b></div>
-              <div class="coverage-detail"><span>原始响应快照</span><b class="tabular-nums">{{ dashboard.snapshots ?? '—' }}</b></div>
+              <div class="coverage-detail"><span>院系及机构节点</span><b class="tabular-nums">{{ formatNumber(dashboard.units) }}</b></div>
+              <div class="coverage-detail"><span>原始响应快照</span><b class="tabular-nums">{{ formatNumber(dashboard.snapshots) }}</b></div>
             </div>
             <button class="text-button coverage-link" @click="navigate('units')">查看院系架构 →</button>
           </section>
@@ -127,11 +160,11 @@
             <table><thead><tr><th>采集来源</th><th>状态</th><th>开始时间</th><th class="num-col">新增</th><th class="num-col">更新</th><th class="num-col">失败</th></tr></thead>
               <tbody><tr v-for="run in dashboard.recent" :key="run.id">
                 <td><button class="row-link" @click="openRun(run.id)">{{ sourceName(run.source_id) }}</button></td>
-                <td><span class="badge" :class="runStatus(run)">{{ statusName(runStatus(run)) }}</span></td>
+                <td><span class="badge" :class="runStatus(run).tone">{{ runStatus(run).label }}</span></td>
                 <td class="tabular-nums">{{ formatTime(run.started_at) }}</td>
-                <td class="num-col tabular-nums">{{ run.inserted }}</td>
-                <td class="num-col tabular-nums">{{ run.updated }}</td>
-                <td class="num-col tabular-nums" :class="{ 'num-danger': run.failed > 0 }">{{ run.failed }}</td>
+                <td class="num-col tabular-nums">{{ formatNumber(run.inserted) }}</td>
+                <td class="num-col tabular-nums">{{ formatNumber(run.updated) }}</td>
+                <td class="num-col tabular-nums" :class="{ 'num-danger': run.failed > 0 }">{{ formatNumber(run.failed) }}</td>
               </tr></tbody></table>
           </div>
           <div v-else class="empty"><p>暂无采集任务</p><button class="button primary" @click="navigate('sources')">选择采集来源</button><button class="text-button" @click="seedExample">载入内置示例</button></div>
@@ -140,32 +173,35 @@
 
       <template v-if="page === 'units'">
         <div class="units-layout">
-          <button class="button unit-picker-toggle" :aria-expanded="unitPickerOpen" aria-controls="unit-tree" @click="unitPickerOpen = !unitPickerOpen">选择院系</button>
           <section id="unit-tree" class="panel unit-tree" :class="{ 'unit-picker-collapsed': !unitPickerOpen }">
-            <div class="panel-head">
-              <div><h2>院系目录</h2><p>共 {{ units.length }} 个节点</p></div>
-              <div v-if="units.length" class="tree-tools">
-                <button class="text-button muted" @click="expandAllUnits">展开</button>
-                <button class="text-button muted" @click="collapseAllUnits">折叠</button>
+            <button type="button" class="button unit-picker-toggle" :aria-expanded="unitPickerOpen"
+                    aria-controls="unit-tree-content" @click="unitPickerOpen = !unitPickerOpen">选择院系</button>
+            <div id="unit-tree-content" class="unit-tree-content">
+              <div class="panel-head">
+                <div><h2>院系目录</h2><p>共 {{ formatNumber(units.length) }} 个节点</p></div>
+                <div v-if="units.length" class="tree-tools">
+                  <button class="text-button muted" @click="expandAllUnits">展开</button>
+                  <button class="text-button muted" @click="collapseAllUnits">折叠</button>
+                </div>
               </div>
-            </div>
-            <div v-if="units.length" class="tree-search">
-              <input v-model="unitQuery" type="search" placeholder="筛选院系名称或类型…" aria-label="筛选院系">
-            </div>
-            <div v-if="filteredTree.length" class="tree-list">
-              <div v-for="unit in filteredTree" :key="unit.id" class="tree-row" :class="{ selected: unit.id === activeUnit?.id }" :style="{ '--depth': unit.depth }">
-                <button v-if="unit.hasChildren && !unitQuery.trim()" @click="toggleBranch(unit.id)" :aria-expanded="!collapsed[unit.id]" :aria-label="unit.name" class="branch">{{ collapsed[unit.id] ? '+' : '−' }}</button>
-                <span v-else class="tree-leaf">·</span>
-                <button class="tree-name" @click="selectUnit(unit.id)">{{ unit.name }}
-                  <small v-if="!unit.enabled" class="tag-muted">停用</small>
-                  <small v-else-if="unit.research_platform" class="tag-muted" title="跨院科研平台，师资按关联成果聚合展示">科研平台</small>
-                  <small v-else-if="unit.directory_hint" class="tag-muted">由归口院系采集</small>
-                  <small v-else-if="!unitEligibility.get(unit.id)" class="tag-muted">未配置教师目录</small>
-                </button>
+              <div v-if="units.length" class="tree-search">
+                <input v-model="unitQuery" type="search" placeholder="筛选院系名称或类型…" aria-label="筛选院系">
               </div>
+              <div v-if="filteredTree.length" class="tree-list">
+                <div v-for="unit in filteredTree" :key="unit.id" class="tree-row" :class="{ selected: unit.id === activeUnit?.id }" :style="{ '--depth': unit.depth }">
+                  <button v-if="unit.hasChildren && !unitQuery.trim()" @click="toggleBranch(unit.id)" :aria-expanded="!collapsed[unit.id]" :aria-label="unit.name" class="branch">{{ collapsed[unit.id] ? '+' : '−' }}</button>
+                  <span v-else class="tree-leaf">·</span>
+                  <button class="tree-name" @click="selectUnit(unit.id)">{{ unit.name }}
+                    <small v-if="!unit.enabled" class="tag-muted">停用</small>
+                    <small v-else-if="unit.research_platform" class="tag-muted" title="跨院科研平台，师资按关联成果聚合展示">科研平台</small>
+                    <small v-else-if="unit.directory_hint" class="tag-muted">由其他院系采集</small>
+                    <small v-else-if="!unitEligibility.get(unit.id)" class="tag-muted">未配置独立教师目录</small>
+                  </button>
+                </div>
+              </div>
+              <div v-else-if="units.length" class="empty"><p>没有匹配的院系节点</p><button class="text-button" @click="unitQuery = ''">清空筛选</button></div>
+              <div v-else class="empty"><p>暂无院系节点</p><button class="button primary" @click="startRun('ecnu_faculty')">同步院系与师资</button></div>
             </div>
-            <div v-else-if="units.length" class="empty"><p>没有匹配的院系节点</p><button class="text-button" @click="unitQuery = ''">清空筛选</button></div>
-            <div v-else class="empty"><p>暂无院系节点</p><button class="button primary" @click="startRun('ecnu_faculty')">同步院系与师资</button></div>
           </section>
           <section class="panel unit-detail" v-if="activeUnit">
             <nav v-if="activeUnitPath.length > 1" class="unit-crumb" aria-label="院系层级路径">
@@ -175,27 +211,45 @@
                 <span v-else class="crumb-current">{{ node.name }}</span>
               </template>
             </nav>
-            <div class="panel-head"><div><h2>{{ activeUnit.name }}</h2><p>{{ activeUnit.type }} · {{ activeUnit.enabled ? '参与采集' : '已停用' }}</p></div>
-              <div class="actions"><button class="button" @click="openUnit(activeUnit)">编辑</button><button class="button primary" :disabled="!unitEligibility.get(activeUnit.id) || isRunning('ecnu_faculty')" @click="startRun('ecnu_faculty', 'incremental', false, [activeUnit.id])">立即采集</button></div>
+            <div class="panel-head"><div><h2>{{ activeUnit.name }}</h2>
+              <p>{{ activeUnit.type }} · <span>{{ unitCollectionLabel }}</span><span v-if="(activeUnit.research_platform || directoryHint) && unitEligibility.get(activeUnit.id)"> · 可独立采集</span></p>
             </div>
-            <div class="unit-meta">
+              <div class="actions">
+                <button class="button" @click="openUnit(activeUnit)">{{ missingUnitDirectory ? '编辑补充目录' : '编辑' }}</button>
+                <button v-if="!activeUnit.research_platform && directoryHint" class="text-button" @click="selectUnit(directoryHint.id)">查看 {{ directoryHint.name }} →</button>
+                <button v-if="unitEligibility.get(activeUnit.id) || (!activeUnit.enabled && !activeUnit.research_platform && !directoryHint)"
+                        class="button" @click="toggleUnit">{{ activeUnit.enabled ? '暂停采集' : '启用采集' }}</button>
+                <button v-if="unitEligibility.get(activeUnit.id)" class="button primary" :disabled="isRunning('ecnu_faculty')"
+                        @click="startRun('ecnu_faculty', 'incremental', false, [activeUnit.id])">{{ isRunning('ecnu_faculty') ? '师资采集中' : '立即采集' }}</button>
+              </div>
+            </div>
+            <div v-if="activeUnit.website_url || activeUnit.faculty_url" class="unit-meta">
               <a v-if="activeUnit.website_url" class="meta-link" :href="safeLink(activeUnit.website_url)" target="_blank" rel="noreferrer">院系官网 ↗</a>
               <a v-if="activeUnit.faculty_url" class="meta-link" :href="safeLink(activeUnit.faculty_url)" target="_blank" rel="noreferrer">教师主页目录 ↗</a>
-              <button class="text-button" @click="toggleUnit">{{ activeUnit.enabled ? '暂停采集' : '启用采集' }}</button>
             </div>
             <div v-if="unitKind === 'faculty' && unitRecords.platform_scholars" class="unit-hint-bar">
-              <span class="form-hint">成果关联学者 · 按平台关联成果聚合 · 主归属院系保留原院系</span>
+              <span class="form-hint">每条学者记录旁显示其主归属院系。</span>
             </div>
-            <div v-else-if="activeUnit.enabled && !activeUnit.research_platform && !unitEligibility.get(activeUnit.id)" class="unit-hint-bar">
-              <span class="form-hint">{{ directoryHint ? '教师名单通过 ' + directoryHint.name + ' 采集' : '未配置教师目录，可在编辑中补充。' }}</span>
-              <button v-if="directoryHint" class="text-button" @click="selectUnit(directoryHint.id)">查看{{ directoryHint.name }} →</button>
+            <div class="unit-assets-bar">
+              <div class="tabs" aria-label="院系相关记录">
+                <button v-for="kind in researchKinds" :key="kind" :class="{ active: kind === unitKind }"
+                        :aria-pressed="kind === unitKind" @click="chooseUnitKind(kind)">
+                  {{ schema[kind]?.label }} <span v-if="unitCounts?.[kind] != null" class="unit-tab-count">{{ formatNumber(unitCounts[kind]) }}</span>
+                </button>
+              </div>
+              <div class="unit-asset-actions">
+                <button type="button" class="text-button muted" @click="openRecord(null, unitKind)">新增记录</button>
+                <button type="button" class="text-button" @click="openUnitLibrary">在知识库中筛选/处理 →</button>
+              </div>
             </div>
-            <div class="tabs" aria-label="院系相关记录">
-              <button v-for="kind in researchKinds" :key="kind" :class="{ active: kind === unitKind }" @click="chooseUnitKind(kind)">{{ schema[kind]?.label }}</button>
-            </div>
-            <div v-if="unitRecords.items.length" class="unit-records">
-              <button v-for="record in unitRecords.items" :key="record.id" @click="openRecord(record, unitKind)">
-                <span class="unit-record-title">{{ record.values[schema[unitKind].title] }}</span>
+            <div v-if="unitRecordRows.length" class="unit-records">
+              <button v-for="{ record, secondary } in unitRecordRows" :key="record.id" @click="openRecord(record, unitKind)">
+                <span class="unit-record-main">
+                  <span class="unit-record-title">{{ record.values[schema[unitKind].title] }}</span>
+                  <span v-if="secondary.length" class="unit-record-secondary">
+                    <span v-for="(column, index) in secondary" :key="column.label">{{ index ? ' · ' : '' }}{{ column.value }}</span>
+                  </span>
+                </span>
                 <span class="unit-record-meta">
                   <span v-if="unitRecords.platform_scholars" class="tag-muted">{{ unitName(record.org_unit_id) }}</span>
                   <span v-if="lockedFieldCount(record)" class="lock-pill">已锁 {{ lockedFieldCount(record) }}</span>
@@ -205,7 +259,7 @@
             </div>
             <div v-else class="empty">该节点暂无{{ schema[unitKind]?.label }}记录。</div>
             <div class="table-foot" v-if="unitRecords.total > pageSize">
-              <span>共 {{ unitRecords.total }} 条 · 第 {{ unitCurrentPage }} / {{ unitTotalPages }} 页</span>
+              <span>共 {{ recordCount(unitRecords.total, unitKind) }} · 第 {{ formatNumber(unitCurrentPage) }} / {{ formatNumber(unitTotalPages) }} 页</span>
               <button class="button" :disabled="unitOffset === 0" @click="turnUnit(-1)">上一页</button>
               <button class="button" :disabled="unitOffset + pageSize >= unitRecords.total" @click="turnUnit(1)">下一页</button>
             </div>
@@ -246,14 +300,22 @@
                   <span aria-hidden="true"></span>{{ sourceSaving[source.id] ? '保存中' : source.enabled ? '已开启' : '已关闭' }}
                 </button>
                 <button class="text-button plan-frequency" :aria-expanded="!!sourceDrafts[source.id]" @click="openPlanEditor(source)">{{ cronLabel(source.cron) }}</button>
-                <span class="plan-next tabular-nums"><small class="narrow-only">下次运行 </small>{{ source.enabled ? (source.next_run ? formatTime(source.next_run) : '待调度') : '已关闭' }}</span>
+                <span class="plan-next tabular-nums" :class="{ 'muted-dash': !source.enabled }">
+                  <small class="narrow-only">下次运行 </small>{{ source.enabled ? (source.next_run ? formatTime(source.next_run) : '待调度') : '—' }}
+                </span>
                 <button v-if="source.latest_run" class="text-button plan-result" @click="openRun(source.latest_run.id)">
-                  <span v-if="source.latest_run.status === 'partial' && cleanBatch(source)" class="badge succeeded">批次完成</span>
-                  <span v-else class="badge" :class="runStatus(source.latest_run)">{{ statusName(runStatus(source.latest_run)) }}</span>
+                  <span class="badge" :class="runStatus(source.latest_run).tone">{{ runStatus(source.latest_run).label }}</span>
                   <small>{{ formatTime(source.latest_run.finished_at || source.latest_run.started_at) }}</small>
                 </button>
                 <span v-else class="muted-dash">暂无运行记录</span>
-                <button class="button plan-run" @click="startRun(source.id)" :disabled="isRunning(source.id)">{{ isRunning(source.id) ? '采集中' : '立即增量采集' }}</button>
+                <div class="plan-actions">
+                  <button class="button plan-run" @click="startRun(source.id)" :disabled="isRunning(source.id)">{{ isRunning(source.id) ? '采集中' : '立即增量采集' }}</button>
+                  <button type="button" class="text-button plan-more-toggle" :aria-expanded="expandedSource === source.id"
+                          :aria-controls="'plan-more-' + source.id" :aria-label="source.label + '高级设置与同步详情'"
+                          @click="expandedSource = expandedSource === source.id ? null : source.id">
+                    {{ expandedSource === source.id ? '收起' : '更多' }}
+                  </button>
+                </div>
               </div>
               <form v-if="sourceDrafts[source.id]" class="plan-editor" @submit.prevent="savePlan(source, source.enabled, true)">
                 <label class="inline-field">运行频率
@@ -271,16 +333,17 @@
                 <button type="button" class="button" :disabled="sourceSaving[source.id]" @click="delete sourceDrafts[source.id]">取消</button>
               </form>
               <p v-if="sourceErrors[source.id]" class="plan-error" role="alert">{{ sourceErrors[source.id] }} · 可重试保存。</p>
-              <details class="plan-more">
-                <summary>高级设置与同步详情</summary>
-                <div class="plan-editor">
+              <div v-show="expandedSource === source.id" :id="'plan-more-' + source.id" class="plan-more">
+                <div class="plan-more-data">
                   <span>最近批次 {{ formatTime(source.last_batch_at) }}</span><span>最近完整同步 {{ formatTime(source.last_synced_at) }}</span>
-                  <span v-if="source.id === 'ecnu_openalex_papers' && paperWindow(source)">扫描第 {{ paperWindow(source).page }} 页 · 已读 {{ paperWindow(source).offset }} 条</span>
+                  <span v-if="source.id === 'ecnu_openalex_papers' && paperWindow(source)">扫描第 {{ formatNumber(paperWindow(source).page) }} 页 · 已读 {{ recordCount(paperWindow(source).offset, 'papers') }}</span>
+                </div>
+                <div class="actions">
                   <button class="text-button" :disabled="sourceSaving[source.id]" @click="openSource(source)">采集配置</button>
                   <button class="text-button" @click="confirmFull(source)" :disabled="isRunning(source.id)">全量采集</button>
                   <button class="text-button" :disabled="isRunning(source.id)" @click="startRun(source.id, 'incremental', false, [], true)">重解析快照</button>
                 </div>
-              </details>
+              </div>
             </section>
           </div>
         </section>
@@ -291,13 +354,13 @@
             <div v-if="visibleRuns.length" class="run-list">
               <button v-for="run in visibleRuns" :key="run.id" :class="{ selected: run.id === activeRun }" @click="openRun(run.id)">
                 <span><b>{{ sourceName(run.source_id) }}</b><small class="tabular-nums">{{ formatTime(run.started_at) }} · #{{ run.id }}</small></span>
-                <span class="badge" :class="runStatus(run)">{{ statusName(runStatus(run)) }}</span>
+                <span class="badge" :class="runStatus(run).tone">{{ runStatus(run).label }}</span>
               </button>
             </div><div v-else class="empty">暂无运行记录。</div>
           </section>
           <section class="panel log-panel">
             <div class="panel-head"><div><h2>任务日志 <span v-if="runInfo" class="run-id">#{{ runInfo.id }}</span></h2>
-              <p v-if="runInfo">{{ runInfo.mode === 'full' ? '全量' : '增量' }} · {{ statusName(runStatus(runInfo)) }}<span v-if="runInfo.elapsed_ms != null"> · {{ (runInfo.elapsed_ms / 1000).toFixed(1) }} 秒</span></p>
+              <p v-if="runInfo">{{ runInfo.mode === 'full' ? '全量' : '增量' }} · <span class="badge" :class="runStatus(runInfo).tone">{{ runStatus(runInfo).label }}</span><span v-if="runInfo.elapsed_ms != null"> · {{ (runInfo.elapsed_ms / 1000).toFixed(1) }} 秒</span></p>
             </div><button v-if="runInfo?.status === 'running'" class="button danger-outline" :disabled="runInfo.cancel_requested_at" @click="cancelRun">{{ runInfo.cancel_requested_at ? '正在中止…' : '中止任务' }}</button></div>
             <div v-if="runInfo" class="run-counts">
               <span class="count-chip">新增 <b class="tabular-nums">{{ runInfo.inserted }}</b></span>
@@ -305,11 +368,22 @@
               <span class="count-chip">跳过 <b class="tabular-nums">{{ runInfo.skipped }}</b></span>
               <span class="count-chip" :class="{ 'chip-danger': runInfo.failed > 0 }">失败 <b class="tabular-nums">{{ runInfo.failed }}</b></span>
             </div>
-            <div v-if="runLogs.length" class="logs" aria-label="任务日志明细">
+            <div v-if="runInfo" class="page-tools">
+              <label class="inline-field">日志级别
+                <select :value="runLogLevel" @change="setRunLogLevel($event.target.value)">
+                  <option value="">全部</option><option value="info">信息</option>
+                  <option value="warning">提示</option><option value="error">错误</option>
+                </select>
+              </label>
+              <button v-if="runLogHasOlder" type="button" class="button" :disabled="runLogLoading" @click="loadOlderLogs">更早日志</button>
+              <button v-if="runLogHistory" type="button" class="button" :disabled="runLogLoading"
+                      @click="loadLogs(activeRun, { latest: true })">返回最新</button>
+            </div>
+            <div v-if="runLogs.length" class="logs" aria-label="任务日志明细" :aria-busy="runLogLoading">
               <div v-for="line in runLogs" :key="line.id">
                 <time>{{ formatTime(line.created_at, true) }}</time><b :class="line.level">{{ logLevel(line.level) }}</b><span>{{ line.message }}</span>
               </div>
-            </div><div v-else class="empty">{{ runInfo ? '等待任务输出。' : '选择一个任务查看详情。' }}</div>
+            </div><div v-else class="empty">{{ runLogLoading ? '正在读取日志…' : runInfo ? '当前级别暂无日志。' : '选择一个任务查看详情。' }}</div>
           </section>
         </div>
       </template>
@@ -335,46 +409,80 @@
                   <option v-for="item in reviews" :key="item" :value="item">{{ statusName(item) }}</option>
                 </select>
               </label>
+              <label v-if="researchKinds.includes(kind)" class="inline-field library-unit-filter" title="选择院系后也包含下级院系">
+                <span>所属院系</span>
+                <select v-model="libraryUnitId" aria-label="所属院系" aria-describedby="library-unit-hint" @change="applyFilters">
+                  <option :value="null">全部院系</option>
+                  <option v-if="libraryUnitId != null && !unitName(libraryUnitId)" :value="libraryUnitId">院系 #{{ libraryUnitId }}</option>
+                  <option v-for="unit in unitOptions" :key="unit.id" :value="unit.id">{{ '　'.repeat(unit.depth) }}{{ unit.name }}</option>
+                </select>
+                <span id="library-unit-hint" class="sr-only">选择院系后也包含下级院系。</span>
+              </label>
               <template v-if="kind === 'faculty'">
                 <label class="inline-field">单位范围
                   <select v-model="unitScope" aria-label="单位范围" @change="applyFilters">
                     <option value="all">全部单位</option><option value="academic">仅教学科研院系</option>
                   </select>
                 </label>
-                <label class="inline-field">画像状态
-                  <select v-model="profileState" aria-label="画像状态" @change="applyFilters">
-                    <option value="all">全部</option><option value="complete">非空壳</option>
-                    <option value="bare">空壳</option><option value="bare_with_outputs">空壳且有产出</option>
-                    <option value="bare_no_outputs">空壳且无产出</option>
+                <label class="inline-field" title="基础资料包含职称、研究方向、代表性成果和联系邮箱，填有任一项即视为有基础资料">师资资料
+                  <select v-model="profileState" aria-label="师资资料" aria-describedby="faculty-profile-hint" @change="applyFilters">
+                    <option v-for="(label, value) in profileLabels" :key="value" :value="value">{{ label }}</option>
                   </select>
                 </label>
+                <span id="faculty-profile-hint" class="sr-only">基础资料包含职称、研究方向、代表性成果和联系邮箱，填有任一项即视为有基础资料。</span>
               </template>
               <label v-if="kind === 'papers'" class="inline-field">核心问题
                 <select v-model="coreState" aria-label="核心问题" @change="applyFilters">
                   <option v-for="(label, value) in coreLabels" :key="value" :value="value">{{ label }}</option>
                 </select>
               </label>
+              <label v-if="yearKinds.includes(kind)" class="inline-field">关联核对
+                <select v-model="linkReview" aria-label="关联核对" @change="applyFilters">
+                  <option value="all">全部</option><option value="ambiguous">同名待核对</option>
+                </select>
+              </label>
+              <div v-if="yearKinds.includes(kind)" class="year-controls">
+                <form class="year-filter" aria-label="年份筛选" @submit.prevent="applyYears">
+                  <span>{{ kind === 'papers' ? '发表年份' : '授权年份' }}</span>
+                  <input v-model="yearDraftFrom" type="text" inputmode="numeric" maxlength="4" aria-label="起始年份" placeholder="起始">
+                  <span aria-hidden="true">至</span>
+                  <input v-model="yearDraftTo" type="text" inputmode="numeric" maxlength="4" aria-label="截止年份" placeholder="截止">
+                  <button type="submit" class="button">应用</button>
+                </form>
+                <label class="inline-field">排序
+                  <select v-model="librarySort" aria-label="排序" @change="applyFilters">
+                    <option v-for="(label, value) in recordSorts" :key="value" :value="value">{{ label }}</option>
+                  </select>
+                </label>
+                <p v-if="yearFilterError" class="year-error" role="alert">{{ yearFilterError }}</p>
+              </div>
               <button type="button" class="button" :disabled="!selectionCurrent || downloading.list || !records.total" @click="download('xlsx', true)">
-                {{ downloading.list ? '生成中…' : '导出筛选结果（' + records.total + (kind === 'papers' ? ' 篇）' : ' 条）') }}
+                {{ downloading.list ? '生成中…' : '导出筛选结果（' + recordCount(records.total) + '）' }}
               </button>
               <button v-if="hasLibraryFilter" type="button" class="text-button muted" @click="clearLibraryFilters">清空筛选</button>
             </div>
           </div>
-          <p class="list-scope" role="status">
-            {{ recordsLoading ? '正在读取列表…' : appliedKind === kind ? '当前结果 · ' + (filterSummary.length ? filterSummary.join(' · ') : '全部') + ' · ' + records.total + ' 条' : '列表暂不可用' }}
+          <div class="bulk-bar library-bulk" :class="{ active: selectionCount && selectionCurrent }" aria-label="筛选结果与批量操作">
+            <div class="bulk-context" role="status">
+              <span v-if="recordsLoading">正在读取列表…</span>
+              <span v-else-if="appliedKind !== kind">列表暂不可用</span>
+              <template v-else>
+                <span>{{ filterSummary.length ? '筛选 · ' + filterSummary.join(' · ') : '全部' }} <b>{{ recordCount(records.total) }}</b></span>
+                <span v-if="records.total" class="bulk-count">{{ selectAllMatches ? '已选全部' : '已勾选' }} <b>{{ recordCount(selectionCount) }}</b></span>
+              </template>
+            </div>
             <button v-if="!recordsLoading && appliedKind !== kind" class="text-button" @click="loadRecords()">重试</button>
-          </p>
-          <div v-if="appliedKind === kind && records.total" class="bulk-bar" :class="{ active: selectionCount }" aria-label="批量操作">
-            <span class="bulk-count" aria-live="polite">{{ selectAllMatches ? '已选当前筛选全部 ' : '已勾选 ' }}<b>{{ selectionCount }}</b> {{ kind === 'papers' ? '篇' : '条' }}</span>
-            <button v-if="!selectAllMatches" class="text-button" :disabled="!selectionCurrent || reviewingBulk" @click="selectAllMatches = true">选择全部 {{ records.total }} {{ kind === 'papers' ? '篇' : '条' }}</button>
-            <button v-if="selectionCount" class="text-button muted" :disabled="reviewingBulk" @click="clearSelection">清除选择</button>
-            <button v-if="kind === 'papers'" class="button primary" :disabled="!selectionCurrent || !selectionCount || paperTaskActive || paperTaskBusy || reviewingBulk" @click="startPaperTask">提取核心问题</button>
-            <button class="button" :disabled="!selectionCurrent || !selectionCount || reviewingBulk" @click="bulkReview('approved')">审核通过</button>
-            <button class="button" :disabled="!selectionCurrent || !selectionCount || reviewingBulk" @click="bulkReview('ignored')">忽略</button>
+            <div v-if="appliedKind === kind && records.total" class="bulk-actions">
+              <button v-if="!selectAllMatches" class="text-button" :disabled="!selectionCurrent || reviewingBulk" @click="selectAllMatches = true">选择全部 {{ recordCount(records.total) }}</button>
+              <button v-if="selectionCount" class="text-button muted" :disabled="reviewingBulk" @click="clearSelection">清除选择</button>
+              <button v-if="kind === 'papers'" class="button primary" :disabled="!selectionCurrent || !selectionCount || paperTaskActive || paperTaskBusy || reviewingBulk" @click="startPaperTask">提取核心问题</button>
+              <button class="button" :disabled="!selectionCurrent || !selectionCount || reviewingBulk" @click="bulkReview('approved')">审核通过</button>
+              <button class="button" :disabled="!selectionCurrent || !selectionCount || reviewingBulk" @click="bulkReview('ignored')">忽略</button>
+            </div>
           </div>
           <div v-if="kind === 'papers' && paperTask" class="paper-task bulk-bar">
             <span role="status" class="tabular-nums">
-              已处理 {{ paperTask.processed }} / {{ paperTask.total }} 篇（更新 {{ paperTask.updated }}，跳过 {{ paperTask.skipped }}，失败 {{ paperTask.failed }}）
+              已处理 {{ formatNumber(paperTask.processed) }} / {{ recordCount(paperTask.total, 'papers') }}（更新 {{ formatNumber(paperTask.updated) }}，跳过 {{ formatNumber(paperTask.skipped) }}，失败 {{ formatNumber(paperTask.failed) }}）
               <span v-if="paperTask.status !== 'running'"> · {{ paperTask.status === 'cancelling' ? '正在停止' : statusName(paperTask.status) }}</span>
             </span>
             <progress :value="paperTask.processed" :max="paperTask.total" aria-label="论文核心问题整理进度"></progress>
@@ -382,7 +490,7 @@
             <span v-if="paperTask.error" class="paper-task-error">{{ paperTask.error }}</span>
           </div>
           <details v-if="kind === 'papers' && !paperTaskActive && paperTask?.samples?.length" :key="paperTask.id" class="paper-samples">
-            <summary>看本次结果（{{ paperTask.samples.length }} 篇）</summary>
+            <summary>看本次结果（{{ recordCount(paperTask.samples.length, 'papers') }}）</summary>
             <details v-for="sample in paperTask.samples" :key="sample.id" class="paper-sample">
               <summary>{{ sample.title }}</summary>
               <div class="sample-grid"><div><h3>技术摘要</h3><p>{{ sample.abstract }}</p></div><div><h3>本次生成的核心问题</h3><p>{{ sample.core_problem }}</p></div></div>
@@ -404,9 +512,11 @@
                 <td v-for="column in rowColumns(item)" :key="column.label" class="record-column">{{ column.value || '—' }}</td>
                 <td><span class="badge" :class="item.review_status">{{ statusName(item.review_status) }}</span></td>
                 <td class="tabular-nums record-column">{{ formatTime(item.updated_at) }}</td>
-                <td class="row-actions"><button class="text-button" @click="openRecord(item, kind, 'edit', true)">编辑</button>
+                <td class="row-actions"><div class="row-actions-inner">
+                  <button class="text-button" @click="openRecord(item, kind, 'edit', true)">编辑</button>
                   <button v-if="item.review_status !== 'approved'" class="text-button" :disabled="recordsLoading" @click="quickReview(item, 'approved')">通过</button>
-                  <button v-if="item.review_status !== 'ignored'" class="text-button muted" :disabled="recordsLoading" @click="quickReview(item, 'ignored')">忽略</button></td>
+                  <button v-if="item.review_status !== 'ignored'" class="text-button muted" :disabled="recordsLoading" @click="quickReview(item, 'ignored')">忽略</button>
+                </div></td>
               </tr></tbody>
             </table>
           </div>
@@ -414,12 +524,17 @@
             <button v-if="hasLibraryFilter" class="button" @click="clearLibraryFilters">清空筛选条件</button>
           </div>
           <div v-if="appliedKind === kind" class="table-foot">
-            <span>共 {{ records.total }} 条 · 第 {{ currentPage }} / {{ totalPages }} 页</span>
+            <span>共 {{ recordCount(records.total) }} · 第 {{ formatNumber(currentPage) }} / {{ formatNumber(totalPages) }} 页</span>
             <label class="inline-field">每页 <select v-model.number="listSize" :disabled="!selectionCurrent" @change="applyFilters">
               <option v-for="size in pageSizes" :key="size" :value="size">{{ size }}</option>
             </select></label>
             <button class="button" :disabled="!selectionCurrent || offset === 0" @click="changeListPage(-1)">上一页</button>
             <button class="button" :disabled="!selectionCurrent || offset + listSize >= records.total" @click="changeListPage(1)">下一页</button>
+            <form class="page-jump" aria-label="页码直达" @submit.prevent="jumpToPage">
+              <label>跳至第 <input type="text" inputmode="numeric" :value="pageJump ?? currentPage" @input="pageJump = $event.target.value"
+                                  aria-label="跳至页码" :disabled="!selectionCurrent || totalPages <= 1"> 页</label>
+              <button type="submit" class="button" :disabled="!selectionCurrent || totalPages <= 1">前往</button>
+            </form>
           </div>
         </section>
       </template>
@@ -433,24 +548,23 @@
           <div class="panel-head">
             <div><h2>Excel 批量导入</h2>
               <p v-if="importPolicy.can_write">确认导入可新增记录，也可用工作簿里的非空值更新匹配到的记录。空白单元格保留原值，遇错整批回滚。</p>
-              <p v-else-if="importPolicy.can_preview">批量入库已暂时封存。可下载模板、预检文件，预检结果不会保存到工作库。</p>
-              <p v-else>当前页面仅可下载导入模板。</p>
+              <p v-else-if="!importPolicy.can_preview">当前页面仅可下载导入模板。</p>
             </div>
             <button class="button" :disabled="downloading.template" @click="downloadTemplate">{{ downloading.template ? '生成中…' : '下载标准模板' }}</button>
           </div>
           <div v-if="importPolicy.can_preview" class="export-body">
+            <div v-if="!importPolicy.can_write" class="import-seal"><strong>批量入库暂时封存</strong><span>可预检文件，预检结果不会写入工作库。</span></div>
             <label class="import-dropzone" :class="{ dragging: dragImport, 'has-file': !!importFile }"
                    @dragenter.prevent="dragImport = true" @dragover.prevent="dragImport = true"
                    @dragleave.prevent="dragImport = false"
                    @drop.prevent="chooseImportFile($event.dataTransfer.files[0])">
-              <input type="file" accept=".xlsx" :disabled="importBusy"
+              <input type="file" accept=".xlsx" aria-label="选择 Excel 工作簿" :disabled="importBusy"
                      @change="chooseImportFile($event.target.files[0]); $event.target.value = ''">
               <svg class="drop-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <div class="drop-copy">
+              <span class="drop-copy">
                 <strong>{{ importFile ? importFile.name : '点击选择或将 .xlsx 工作簿拖放到此处' }}</strong>
                 <small>{{ importFile ? '点击可重新选择文件' : '支持完整 4 表工作簿或单张科研分区表（最大 25 MiB）' }}</small>
-              </div>
-              <button v-if="importFile && !importBusy" type="button" class="text-button muted" @click.prevent="chooseImportFile(null)">清除</button>
+              </span>
             </label>
             <div class="import-controls">
               <label v-if="importPolicy.can_write" class="inline-field">新记录审核状态
@@ -461,6 +575,7 @@
               <label v-if="importPolicy.can_write" class="checkbox"><input type="checkbox" v-model="overwriteReview" :disabled="importBusy"
                 @change="importResult = null">同时更改已有记录的审核状态</label>
               <div class="actions import-actions">
+                <button v-if="importFile && !importBusy" type="button" class="text-button muted" @click="chooseImportFile(null)">清除文件</button>
                 <button class="button" :disabled="!importFile || importBusy" @click="submitImport(true)">预检文件</button>
                 <button v-if="importPolicy.can_write" class="button primary" :disabled="importBusy || !importResult?.dry_run || !!importResult.errors.length"
                   @click="submitImport(false)">确认导入</button>
@@ -496,12 +611,30 @@
         </section>
 
         <section v-else class="panel exchange-panel">
-          <div class="panel-head"><h2>选择交付格式</h2></div>
+          <div class="panel-head"><h2 id="export-format-heading">选择交付格式</h2></div>
           <div class="export-body">
-            <div class="tabs" aria-label="交付格式">
-              <button :class="{ active: exportFormat === 'xlsx' }" :aria-pressed="exportFormat === 'xlsx'" @click="exportFormat = 'xlsx'">可回编工作簿 · Excel</button>
-              <button :class="{ active: exportFormat === 'bundle' }" :aria-pressed="exportFormat === 'bundle'" @click="exportFormat = 'bundle'">含原件交付包 · ZIP</button>
-              <button :class="{ active: exportFormat === 'jsonl' }" :aria-pressed="exportFormat === 'jsonl'" @click="exportFormat = 'jsonl'">结构化数据 · JSONL</button>
+            <div class="export-formats" role="radiogroup" aria-labelledby="export-format-heading">
+              <label class="export-format">
+                <input class="sr-only" type="radio" name="export-format" v-model="exportFormat" value="xlsx" aria-labelledby="export-xlsx-title" aria-describedby="export-xlsx-summary">
+                <span class="export-format-content">
+                  <strong id="export-xlsx-title">Excel 工作簿</strong><span class="format-extension">.xlsx</span>
+                  <span id="export-xlsx-summary" class="format-summary">适合查阅、编辑和二次汇总。</span>
+                </span>
+              </label>
+              <label class="export-format">
+                <input class="sr-only" type="radio" name="export-format" v-model="exportFormat" value="bundle" aria-labelledby="export-zip-title" aria-describedby="export-zip-summary">
+                <span class="export-format-content">
+                  <strong id="export-zip-title">ZIP 交付包</strong><span class="format-extension">.zip</span>
+                  <span id="export-zip-summary" class="format-summary">打包交付工作簿及采集原件。</span>
+                </span>
+              </label>
+              <label class="export-format">
+                <input class="sr-only" type="radio" name="export-format" v-model="exportFormat" value="jsonl" aria-labelledby="export-jsonl-title" aria-describedby="export-jsonl-summary">
+                <span class="export-format-content">
+                  <strong id="export-jsonl-title">JSONL 数据</strong><span class="format-extension">.jsonl</span>
+                  <span id="export-jsonl-summary" class="format-summary">逐行输出结构化记录，方便脚本处理。</span>
+                </span>
+              </label>
             </div>
             <div class="export-filter-row">
               <label v-if="exportFormat === 'bundle'" class="inline-field">导出范围
@@ -516,17 +649,18 @@
               </label>
               <label class="inline-field">审核状态<select v-model="exportReview"><option value="">全部</option><option v-for="item in reviews" :key="item" :value="item">{{ statusName(item) }}</option></select></label>
               <label v-if="exportFormat !== 'jsonl'" class="checkbox"><input v-model="strictExport" type="checkbox">超长单元格时停止导出</label>
+              <button class="button primary export-submit" :disabled="downloading.export" @click="download(exportFormat === 'jsonl' ? 'jsonl/' + exportKind : exportFormat)">
+                {{ downloading.export ? '生成中…' : '下载' + { xlsx: ' Excel', bundle: ' ZIP 交付包', jsonl: ' JSONL' }[exportFormat] }}
+              </button>
             </div>
-            <button class="button primary" :disabled="downloading.export" @click="download(exportFormat === 'jsonl' ? 'jsonl/' + exportKind : exportFormat)">
-              {{ downloading.export ? '生成中…' : '下载' + { xlsx: ' Excel', bundle: ' ZIP 交付包', jsonl: ' JSONL' }[exportFormat] }}
-            </button>
           </div>
         </section>
       </template>
     </div>
   </main>
 
-  <dialog ref="dialog" aria-labelledby="detail-dialog-title" @close="closeDialog" @cancel.prevent="requestClose" :class="{ drawer: modal === 'record' }">
+  <dialog ref="dialog" aria-labelledby="detail-dialog-title" @close="closeDialog" @cancel.prevent="requestClose"
+          :class="{ drawer: modal === 'record', 'source-config-dialog': modal === 'source' }">
     <header class="dialog-head"><div>
       <button v-if="drawerStack.length" type="button" class="text-button drawer-back" @click="backInDrawer">← 返回 {{ drawerStack.at(-1).title }}</button>
       <h2 id="detail-dialog-title" tabindex="-1">{{ modalTitle }}</h2>
@@ -543,22 +677,24 @@
               <span v-else-if="editKind === 'papers' && original.org_unit_ids?.length">{{ original.org_unit_ids.map(unitName).filter(Boolean).join('、') }}</span>
             </div>
             <dl class="read-grid">
-              <div v-for="field in detailFields" :key="field.name" v-show="field.name !== schema[editKind].title && (original.values[field.name] || editKind === 'papers' && ['技术摘要', '解决的核心问题'].includes(field.name))"
-                   :class="{ 'wide': field.long && !(editKind === 'papers' && ['技术摘要', '解决的核心问题'].includes(field.name)) }">
+              <div v-for="field in detailFields" :key="field.name"
+                   :class="{ wide: field.wide, 'paper-core-problem': field.paperFocus && field.name === '解决的核心问题' }">
                 <dt>{{ field.name }} <em v-if="isFieldLocked(field.name)" class="field-lock" title="重新采集时保留此值">已人工保护</em></dt>
-                <dd>{{ original.values[field.name] || '暂无' }}</dd>
+                <dd><a v-if="field.href" :href="field.href" target="_blank" rel="noreferrer">{{ field.text }}</a><template v-else>{{ String(field.text ?? '').trim() ? field.text : '暂无' }}</template></dd>
               </div>
             </dl>
             <section v-for="section in schema[editKind].sections" :key="section.name" class="subform">
               <h3>{{ section.name }}</h3>
               <dl v-for="(item, idx) in original.values[section.name] || []" :key="idx" class="read-grid">
-                <div v-for="field in section.fields" v-show="item[field.name]" :key="field.name" :class="{ wide: field.long }">
-                  <dt>{{ field.name }}</dt><dd>{{ item[field.name] }}</dd>
+                <div v-for="field in readFields(section.fields, item)" :key="field.name" :class="{ wide: field.wide }">
+                  <dt>{{ field.name }}</dt>
+                  <dd><a v-if="field.href" :href="field.href" target="_blank" rel="noreferrer">{{ field.text }}</a><template v-else>{{ field.text }}</template></dd>
                 </div>
               </dl>
             </section>
           </template>
-          <div v-if="recordMode === 'edit'" class="form-grid">
+          <fieldset v-if="recordMode === 'edit'" class="record-edit-fields" :disabled="saving" aria-label="记录编辑">
+          <div class="form-grid">
             <label v-for="field in schema[editKind].fields" :key="field.name" class="form-field" :class="{ wide: field.long }">
               <span class="field-label">{{ field.name }}<em v-if="isFieldLocked(field.name)" class="field-lock" title="该字段已人工锁定，自动采集不会覆盖">已锁</em></span>
               <small v-if="field.hint">{{ field.hint }}</small>
@@ -582,7 +718,6 @@
               <input v-model="draft.source_url" type="url" placeholder="https://">
             </label>
           </div>
-          <template v-if="recordMode === 'edit'">
           <section class="subform" v-for="section in schema[editKind].sections" :key="section.name">
             <div class="subform-head"><h3>{{ section.name }}</h3><button type="button" class="button" @click="draft.values[section.name].push({})">新增明细</button></div>
             <div v-if="!draft.values[section.name].length" class="form-hint">暂无明细</div>
@@ -597,22 +732,118 @@
               </div>
             </div>
           </section>
-          </template>
+          </fieldset>
           <section class="subform" v-for="(relation, target) in related" :key="target">
-            <div class="subform-head"><h3>{{ { papers: '关联论文', patents: '关联专利', faculty: editKind === 'patents' ? '关联发明人教师' : '关联教师' }[target] }} <small v-if="relation.total">（{{ relation.total }}）</small></h3></div>
+            <div class="subform-head">
+              <h3>{{ editKind === 'patents' ? '关联发明人教师' : '关联' + relationLabel(target) }} <small v-if="relation.total">（{{ recordCount(relation.total, target) }}）</small></h3>
+              <button type="button" class="button" :aria-expanded="!!relationSearch[target]" :aria-controls="'relation-search-' + target"
+                      :disabled="saving || relationEdits[target]?.busy" @click="toggleRelationSearch(target)">
+                {{ relationSearch[target] ? '收起搜索' : '+ 关联' + relationLabel(target) }}
+              </button>
+            </div>
+            <div v-if="relationSearch[target]" :id="'relation-search-' + target" class="relation-search">
+              <div class="relation-search-controls">
+                <input :id="'relation-query-' + target" type="search" :aria-label="'搜索' + relationLabel(target)"
+                       :placeholder="{ faculty: '输入姓名或院系', papers: '输入论文标题或作者', patents: '输入专利名称或专利号' }[target]"
+                       v-model="relationSearch[target].q" @keydown.enter.prevent="searchRelations(target)">
+                <button type="button" class="button" :disabled="!relationSearch[target].q.trim()"
+                        @click="searchRelations(target)">搜索</button>
+              </div>
+              <template v-if="relationSearch[target].q.trim() === relationSearch[target].submitted">
+                <p v-if="relationSearch[target].loading" class="form-hint" role="status">正在搜索…</p>
+                <p v-else-if="relationSearch[target].error" class="form-hint" role="alert">{{ relationSearch[target].error }}</p>
+                <template v-else-if="relationSearch[target].items">
+                  <p v-if="!relationSearch[target].items.length" class="form-hint" role="status">没有匹配记录。可换个关键词再试。</p>
+                  <ul v-else class="relation-list">
+                    <li v-for="candidate in relationSearch[target].items" :key="candidate.id">
+                      <div><strong>{{ candidate.values[schema[target].title] }}</strong><small>{{ relationCandidateInfo(target, candidate) }}</small></div>
+                      <button type="button" class="button" :disabled="candidate.already_related || saving || relationEdits[target]?.busy"
+                              :aria-label="(candidate.already_related ? '已关联 ' : '关联 ') + candidate.values[schema[target].title]"
+                              @click="changeRelated(target, candidate)">{{ candidate.already_related ? '已关联' : '关联' }}</button>
+                    </li>
+                  </ul>
+                  <div v-if="relationSearch[target].total" class="page-tools">
+                    <span class="form-hint">共 {{ formatNumber(relationSearch[target].total) }} 条候选</span>
+                    <button v-if="relationSearch[target].offset" type="button" class="button"
+                            @click="pageRelationSearch(target, -1)">上一页</button>
+                    <button v-if="relationSearch[target].offset + relationSearch[target].items.length < relationSearch[target].total"
+                            type="button" class="button" @click="pageRelationSearch(target, 1)">下一页</button>
+                  </div>
+                </template>
+              </template>
+            </div>
+            <p v-if="relationEdits[target]?.error" class="form-hint" role="alert">{{ relationEdits[target].error }}</p>
             <p class="form-hint" v-if="relation.loading">正在读取关联…</p>
             <p class="form-hint" v-else-if="relation.error" role="alert">{{ relation.error }}</p>
             <p class="form-hint" v-else-if="!relation.total">暂无关联</p>
-            <ul class="original-list" v-else>
+            <ul class="relation-list" v-else>
               <li v-for="item in relation.items" :key="item.id">
-                <button type="button" class="text-button" :disabled="uploading || saving" @click="openRelated(target, item)">{{ item.title }}</button>
-                <small>{{ [item.detail, item.author_name, relationEvidence(item.evidence)].filter(Boolean).join(' · ') }}</small>
+                <div>
+                  <button type="button" class="text-button" :disabled="uploading || saving" @click="openRelated(target, item)">{{ item.title }}</button>
+                  <small>{{ [item.detail, item.author_name, item.evidence !== 'manual' && relationEvidence(item.evidence)].filter(Boolean).join(' · ') }}
+                    <span v-if="item.evidence === 'manual'" class="relation-manual">{{ relationEvidence(item.evidence) }}</span>
+                    <button type="button" class="text-button relation-reason-toggle" :aria-expanded="!!relationReason(target, item)"
+                            @click="toggleRelationReason(target, item)">{{ relationReason(target, item) ? '收起理由' : '查看理由' }}</button>
+                  </small>
+                </div>
+                <button type="button" class="text-button relation-remove" :disabled="saving || relationEdits[target]?.busy"
+                        :aria-label="'解除关联 ' + item.title" @click="changeRelated(target, item, 'exclude')">解除关联</button>
+                <template v-for="reason in [relationReason(target, item)]" :key="relationKey(item)">
+                  <div v-if="reason" class="relation-reason">
+                    <p v-if="reason.loading" class="form-hint" role="status">正在读取关联理由…</p>
+                    <p v-else-if="reason.error" class="form-hint" role="alert">{{ reason.error }}</p>
+                    <template v-else>
+                      <dl>
+                        <dt>原文署名</dt><dd>{{ reason.data.author_name || '未找到可核对的原文姓名' }}</dd>
+                        <dt>原文署名单位</dt><dd>
+                          {{ reason.data.affiliations.join('；') || '原始记录未提供署名单位' }}
+                          <small v-if="reason.data.affiliation_scope === 'work'">成果记录所载单位，未定位到该作者或发明人</small>
+                        </dd>
+                        <dt>匹配教师</dt><dd>{{ [reason.data.faculty.name, reason.data.faculty.unit_name, reason.data.faculty.title].filter(Boolean).join(' · ') }}</dd>
+                        <dt>关联依据</dt><dd>{{ relationEvidence(reason.data.evidence) }} · {{ relationSource(reason.data.source_id) }}
+                          <span v-if="reason.data.updated_at"> · {{ formatTime(reason.data.updated_at) }}</span>
+                        </dd>
+                      </dl>
+                      <div v-if="reason.data.work.attachments.length || safeLink(reason.data.work.source_url)" class="relation-source-links">
+                        <a v-for="file in reason.data.work.attachments" :key="file.id" :href="'/api/attachments/' + file.id">下载 {{ file.filename }}</a>
+                        <a v-if="safeLink(reason.data.work.source_url)" :href="safeLink(reason.data.work.source_url)" target="_blank" rel="noreferrer">查看来源原文 ↗</a>
+                      </div>
+                    </template>
+                  </div>
+                </template>
               </li>
             </ul>
             <div class="subform-head" v-if="relation.total > 10">
-              <button type="button" class="button" :disabled="relation.loading || relation.offset === 0" @click="loadRelated(target, relation.offset - 10)">上一页</button>
-              <button type="button" class="button" :disabled="relation.loading || relation.offset + 10 >= relation.total" @click="loadRelated(target, relation.offset + 10)">下一页</button>
+              <button type="button" class="button" :disabled="relation.loading || relationEdits[target]?.busy || relation.offset === 0" @click="loadRelated(target, relation.offset - 10)">上一页</button>
+              <button type="button" class="button" :disabled="relation.loading || relationEdits[target]?.busy || relation.offset + 10 >= relation.total" @click="loadRelated(target, relation.offset + 10)">下一页</button>
             </div>
+            <p v-if="relatedExcluded[target]?.error && !relatedExcluded[target].total" class="form-hint" role="alert">
+              已解除的关联读取失败。<button type="button" class="text-button" @click="loadExcluded(target)">重试</button>
+            </p>
+            <details v-if="relatedExcluded[target]?.total > 0" class="relation-excluded">
+              <summary>已解除的关联（{{ formatNumber(relatedExcluded[target].total) }}）</summary>
+              <p v-if="relatedExcluded[target].error" class="form-hint" role="alert">{{ relatedExcluded[target].error }}</p>
+              <ul class="relation-list">
+                <li v-for="item in relatedExcluded[target].items" :key="relationKey(item)">
+                  <div>
+                    <button type="button" class="text-button" :disabled="uploading || saving" @click="openRelated(target, item)">{{ item.title }}</button>
+                    <small>{{ [item.detail, item.qualification, item.author_name, '解除于 ' + formatTime(item.updated_at)].filter(Boolean).join(' · ') }}</small>
+                  </div>
+                  <div class="relation-excluded-actions">
+                    <button type="button" class="text-button" :disabled="saving || relationEdits[target]?.busy"
+                            @click="changeRelated(target, item, 'relink')">重新关联</button>
+                    <button type="button" class="text-button muted" :disabled="saving || relationEdits[target]?.busy"
+                            @click="changeRelated(target, item, 'restore')">恢复自动判断</button>
+                  </div>
+                </li>
+              </ul>
+              <div class="subform-head" v-if="relatedExcluded[target].total > 10">
+                <button type="button" class="button" :disabled="relatedExcluded[target].loading || relationEdits[target]?.busy || relatedExcluded[target].offset === 0"
+                        @click="loadExcluded(target, relatedExcluded[target].offset - 10)">上一页</button>
+                <button type="button" class="button" :disabled="relatedExcluded[target].loading || relationEdits[target]?.busy || relatedExcluded[target].offset + 10 >= relatedExcluded[target].total"
+                        @click="loadExcluded(target, relatedExcluded[target].offset + 10)">下一页</button>
+              </div>
+            </details>
           </section>
           <section class="subform" v-if="editingId">
             <div class="subform-head"><h3>关联原件</h3></div>
@@ -645,40 +876,122 @@
           <label class="form-field wide">上级单位<select v-model="draft.parent_id"><option :value="null">顶层</option><option v-for="unit in units.filter(u => u.id !== editingId)" :key="unit.id" :value="unit.id">{{ unit.name }}</option></select></label>
           <label class="form-field wide">院系官网<input type="url" v-model="draft.website_url"></label>
           <label class="form-field wide">教师主页目录<input type="url" v-model="draft.faculty_url"></label>
-          <label class="checkbox"><input type="checkbox" v-model="draft.enabled">参与采集</label>
+          <label class="checkbox"><input type="checkbox" v-model="draft.enabled">允许采集该院系师资</label>
           <button v-if="editingId && draft.type !== '学校'" type="button" class="text-button danger" :disabled="saving" @click="deleteUnit">删除院系</button>
         </div>
-        <div v-if="modal === 'source'" class="form-grid">
-          <label class="checkbox wide"><input type="checkbox" v-model="draft.enabled">启用定时采集</label>
-          <label class="form-field wide">Cron（Asia/Shanghai）<input v-model="draft.cron" required placeholder="10 4 * * *"></label>
-          <button type="button" class="text-button" @click="restoreSourceDefaults">恢复默认采集参数</button>
-          <label v-for="key in Object.keys(draft.options)" :key="key" class="form-field">
-            {{ optionLabels[key] || key }}
-            <select v-if="key === 'sync_strategy'" v-model="draft.options[key]"><option value="publication">发表日期</option><option value="updated">更新日期（Daily Sync）</option></select>
-            <select v-else-if="key === 'sort_order'" v-model="draft.options[key]"><option value="desc">最新在前</option><option value="asc">最早在前</option></select>
-            <input v-else-if="key === 'download_attachments'" type="checkbox" v-model="draft.options[key]">
-            <input v-else-if="key === 'from_updated_date' || key === 'from_date'" type="date" v-model="draft.options[key]">
-            <input v-else type="number" min="0" v-model.number="draft.options[key]">
-          </label>
-          <p class="form-hint wide">采集数量填 0 时取消抽样上限。OpenAlex 发表年份留空时不限定年份。</p>
-        </div>
+        <fieldset v-if="modal === 'source'" class="source-config-fields" :disabled="saving">
+          <legend class="sr-only">采集配置</legend>
+          <section class="source-config-card source-schedule" aria-labelledby="source-schedule-title">
+            <header class="source-config-header">
+              <div class="source-schedule-heading">
+                <h3 id="source-schedule-title">定时计划</h3>
+                <button type="button" class="plan-switch" role="switch" aria-label="定时采集"
+                        :aria-checked="draft.enabled" @click="draft.enabled = !draft.enabled">
+                  <span aria-hidden="true"></span>{{ draft.enabled ? '已开启' : '已关闭' }}
+                </button>
+              </div>
+              <output class="source-schedule-preview" :class="{ 'is-enabled': draft.enabled }" role="status">{{ sourceSchedulePreview }}</output>
+            </header>
+            <div class="source-segments" role="group" aria-label="运行频率">
+              <button v-for="(label, mode) in { daily: '每天', weekly: '每周', custom: '自定义 Cron' }" :key="mode"
+                      type="button" :aria-pressed="sourceSchedule.frequency === mode" @click="setSourceScheduleMode(mode)">{{ label }}</button>
+            </div>
+            <div v-if="sourceSchedule.frequency === 'custom'" class="form-field source-cron-field">
+              <label for="source-cron">Cron 表达式</label>
+              <input id="source-cron" :value="draft.cron" @input="updateCustomCron($event.target.value)"
+                     required placeholder="10 4 * * *" autocomplete="off" spellcheck="false" aria-describedby="source-cron-hint">
+              <p id="source-cron-hint" class="form-hint">按分钟、小时、日、月、星期填写 5 段表达式。</p>
+            </div>
+            <template v-else>
+              <div class="source-schedule-controls">
+                <div v-if="sourceSchedule.frequency === 'weekly'" class="form-field" role="group" aria-labelledby="source-weekdays-label">
+                  <span id="source-weekdays-label">运行星期</span>
+                  <div class="source-weekdays">
+                    <button v-for="day in [1, 2, 3, 4, 5, 6, 0]" :key="day" type="button"
+                            :aria-pressed="sourceSchedule.weekday === day" @click="setSourceWeekday(day)">{{ weekdays[day] }}</button>
+                  </div>
+                </div>
+                <label class="form-field source-time-field" for="source-schedule-time">运行时间
+                  <input id="source-schedule-time" type="time" :value="sourceSchedule.time"
+                         @input="setSourceTime($event.target.value)" required>
+                </label>
+              </div>
+              <details class="source-cron-preview">
+                <summary>Cron 预览</summary><code>{{ draft.cron || '待填写时间' }}</code>
+              </details>
+            </template>
+          </section>
+          <section class="source-config-card source-parameters" aria-labelledby="source-parameters-title">
+            <header class="source-config-header">
+              <h3 id="source-parameters-title">采集参数</h3>
+              <button type="button" class="button source-defaults" @click="restoreSourceDefaults">恢复默认</button>
+            </header>
+            <div class="form-grid">
+              <div v-for="key in Object.keys(draft.options)" :key="key" class="source-option-item form-field"
+                   v-show="key !== 'from_updated_date' || draft.options.sync_strategy === 'updated'">
+                <span :id="'source-label-' + key">{{ optionLabels[key] || key }}</span>
+                <template v-if="key.startsWith('max_')">
+                  <div class="source-segments source-limit-segments" role="group" :aria-labelledby="'source-label-' + key">
+                    <button type="button" :aria-pressed="!isSourceLimited(key)" @click="setSourceLimit(key, false)">不限</button>
+                    <button type="button" :aria-pressed="isSourceLimited(key)" @click="setSourceLimit(key, true)">限量</button>
+                  </div>
+                  <div v-if="isSourceLimited(key)" class="source-option-input">
+                    <input :id="'source-option-' + key" type="number" min="1" step="1" required v-model.number="draft.options[key]"
+                           placeholder="请输入正整数" :aria-labelledby="'source-label-' + key"
+                           :aria-describedby="sourceOptionUnits[key] ? 'source-unit-' + key : null">
+                    <span v-if="sourceOptionUnits[key]" :id="'source-unit-' + key" class="source-option-unit">{{ sourceOptionUnits[key] }}</span>
+                  </div>
+                  <p v-else class="source-unlimited form-hint">不限制数量</p>
+                </template>
+                <template v-else-if="key === 'sync_strategy'">
+                  <select :value="draft.options[key]" :aria-labelledby="'source-label-' + key" aria-describedby="source-strategy-preview"
+                          @change="setSourceStrategy($event.target.value)">
+                    <option value="publication">发表日期</option><option value="updated">更新日期（Daily Sync）</option>
+                  </select>
+                  <output id="source-strategy-preview" class="form-hint" role="status">{{ draft.options[key] === 'updated' ? '本次按更新日期采集' : '本次按发表日期采集' }}</output>
+                </template>
+                <select v-else-if="key === 'sort_order'" v-model="draft.options[key]" :aria-labelledby="'source-label-' + key">
+                  <option value="desc">最新在前</option><option value="asc">最早在前</option>
+                </select>
+                <button v-else-if="key === 'download_attachments'" type="button" class="plan-switch" role="switch"
+                        :aria-labelledby="'source-label-' + key" :aria-checked="!!draft.options[key]"
+                        @click="draft.options[key] = !draft.options[key]">
+                  <span aria-hidden="true"></span>{{ draft.options[key] ? '已开启' : '已关闭' }}
+                </button>
+                <input v-else-if="key === 'from_updated_date' || key === 'from_date'" type="date" v-model="draft.options[key]"
+                       :aria-labelledby="'source-label-' + key">
+                <input v-else-if="key === 'publication_year'" type="number" min="0" step="1" v-model.number="draft.options[key]"
+                       :aria-labelledby="'source-label-' + key" placeholder="留空不限年份">
+                <template v-else-if="key === 'skip_recent_days'">
+                  <div class="source-option-input">
+                    <input type="number" min="0" step="1" v-model.number="draft.options[key]"
+                           :aria-labelledby="'source-label-' + key" aria-describedby="source-unit-skip_recent_days source-skip-hint">
+                    <span id="source-unit-skip_recent_days" class="source-option-unit">天</span>
+                  </div>
+                  <p id="source-skip-hint" class="form-hint">0 表示不跳过近期已采记录</p>
+                </template>
+                <input v-else type="number" min="0" v-model.number="draft.options[key]" :aria-labelledby="'source-label-' + key">
+              </div>
+            </div>
+          </section>
+        </fieldset>
         <div v-if="modal === 'full'">
           <p>从当前范围的起点重新扫描。取消抽样上限后，任务耗时取决于数据量和来源限额。</p>
           <label class="checkbox"><input type="checkbox" v-model="draft.unlimited">取消本次抽样上限</label>
         </div>
         <label v-if="modal === 'record' && recordMode === 'edit' && editingId" class="checkbox">
-          <input type="checkbox" v-model="allowRecrawl">删除时允许后续重采
+          <input type="checkbox" v-model="allowRecrawl">删除后允许重新采集
         </label>
         <div v-if="modal === 'tombstones'">
-          <p class="form-hint">解除拦截后，下次采集可重新入库。</p>
+          <p class="form-hint">允许重新采集后，下次采集到这条记录时，可以重新入库（不会立即找回已删除的历史记录）。</p>
           <p v-if="tombstoneBusy" role="status">正在处理…</p>
-          <p v-else-if="!tombstoneRows.length && !modalError">当前类别没有重采拦截。</p>
+          <p v-else-if="!tombstoneRows.length && !modalError">当前类别没有禁止重新采集的记录。</p>
           <div v-if="tombstoneRows.length" class="table-scroll">
             <table class="compact-table">
               <thead><tr><th>记录标识</th><th>操作</th></tr></thead>
               <tbody><tr v-for="item in tombstoneRows" :key="item.key">
                 <td>{{ item.record_key || item.key }}</td>
-                <td><button type="button" class="text-button" :disabled="tombstoneBusy" @click="restoreTombstone(item)">解除拦截</button></td>
+                <td><button type="button" class="text-button" :disabled="tombstoneBusy" @click="restoreTombstone(item)">允许重新采集</button></td>
               </tr></tbody>
             </table>
           </div>
@@ -688,8 +1001,9 @@
         <template v-if="modal === 'record' && recordMode === 'read'">
           <button type="button" class="button" :disabled="saving" @click="recordMode = 'edit'">编辑</button>
           <template v-if="reviewCursor && !drawerStack.length && original.review_status === 'pending'">
-            <button type="button" class="button" :disabled="saving" @click="reviewNext(false)">暂跳过</button>
-            <button type="button" class="button primary" :disabled="saving" @click="reviewNext(true)">通过并看下一条</button>
+            <button type="button" class="button" :disabled="saving" @click="reviewNext(null)">暂跳过</button>
+            <button type="button" class="button" :disabled="saving" @click="reviewNext('ignored')">忽略并看下一条</button>
+            <button type="button" class="button primary" :disabled="saving" @click="reviewNext('approved')">通过并看下一条</button>
           </template>
         </template>
         <template v-else>

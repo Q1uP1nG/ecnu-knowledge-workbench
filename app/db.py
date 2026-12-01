@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 
 import yaml
 from sqlalchemy import (
-    JSON, Boolean, Column, ForeignKey, Index, Integer, LargeBinary, MetaData,
-    String, Table, Text, UniqueConstraint, create_engine, event, select, update,
+    JSON, Boolean, CheckConstraint, Column, ForeignKey, Index, Integer, LargeBinary, MetaData,
+    String, Table, Text, UniqueConstraint, case, create_engine, event, select, update,
 )
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import URL
@@ -28,8 +28,9 @@ def paper_keys_need_cascade(conn):
                for row in conn.exec_driver_sql("PRAGMA foreign_key_list(paper_keys)"))
 
 def research_schema_needs_migration(execute):
-    return (not list(execute("PRAGMA table_info(paper_doi_conflicts)")) or
-            not list(execute("PRAGMA table_info(faculty_profile_checks)")) or
+    return (any(not list(execute(f"PRAGMA table_info({table})")) for table in (
+                "paper_doi_conflicts", "faculty_profile_checks", "research_link_overrides",
+                "paper_source_authors", "patent_revoked_keys")) or
             "basis" not in {row[1] for row in execute("PRAGMA table_info(paper_org_units)")} or
             not {"org_unit_basis", "number_key"} <= {row[1] for row in execute("PRAGMA table_info(kb_patents)")})
 
@@ -138,6 +139,17 @@ research_refresh = Table("research_refresh", metadata,
     Column("owner", String),
     Column("results", JSON, nullable=False, default=dict),
 )
+
+
+def request_refresh(conn, *, retry=False):
+    table = research_refresh
+    stmt = insert(table).values(id=1, requested=1, status="pending")
+    changes = {"requested": table.c.requested + 1}
+    if retry:
+        changes["status"] = case((table.c.status == "running", "running"), else_="pending")
+    conn.execute(stmt.on_conflict_do_update(index_elements=["id"], set_=changes))
+
+
 news_items = Table("park_news_items", metadata,
     Column("url", Text, primary_key=True),
     Column("content_hash", String, nullable=False),
@@ -198,6 +210,10 @@ paper_faculty = Table("paper_faculty_links", metadata,
     Column("author_ref", String, nullable=False),
     Column("evidence", String, nullable=False),
 )
+paper_source_authors = Table("paper_source_authors", metadata,
+    Column("paper_id", ForeignKey("kb_papers.id", ondelete="CASCADE"), primary_key=True),
+    Column("fields", JSON, nullable=False),
+)
 patent_faculty = Table("patent_faculty_links", metadata,
     Column("patent_id", ForeignKey("kb_patents.id", ondelete="CASCADE"), primary_key=True),
     Column("faculty_id", ForeignKey("kb_faculty.id", ondelete="CASCADE"), primary_key=True, index=True),
@@ -205,9 +221,20 @@ patent_faculty = Table("patent_faculty_links", metadata,
     Column("source_id", String, nullable=False),
     Column("evidence", String, nullable=False),
 )
+research_link_overrides = Table("research_link_overrides", metadata,
+    Column("target_kind", String, CheckConstraint("target_kind IN ('papers', 'patents')"), primary_key=True),
+    Column("record_id", Integer, primary_key=True),
+    Column("faculty_id", ForeignKey("kb_faculty.id", ondelete="CASCADE"), primary_key=True, index=True),
+    Column("action", String, CheckConstraint("action IN ('include', 'exclude')"), nullable=False),
+    Column("updated_at", String, nullable=False),
+)
 patent_keys = Table("patent_keys", metadata,
     Column("key", String, primary_key=True),
     Column("record_id", ForeignKey("kb_patents.id", ondelete="CASCADE"), nullable=False, index=True),
+)
+patent_revoked_keys = Table("patent_revoked_keys", metadata,
+    Column("record_id", ForeignKey("kb_patents.id", ondelete="CASCADE"), primary_key=True),
+    Column("key", String, primary_key=True),
 )
 patent_number_index = Index("ix_kb_patents_number_key", records["patents"].c.number_key)
 faculty_profile_checks = Table("faculty_profile_checks", metadata,
@@ -247,7 +274,10 @@ class Database:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='patent_keys'"
             ).scalar_one_or_none() is None
             rebuild_paper_keys = paper_keys_need_cascade(conn)
+            backfill_source_authors = not conn.exec_driver_sql("PRAGMA table_info(paper_source_authors)").first()
             metadata.create_all(conn)
+            if backfill_source_authors and conn.scalar(select(records["papers"].c.id).limit(1)) is not None:
+                request_refresh(conn, retry=True)
             self._migrate_affiliations_and_patent_numbers(conn)
             if rebuild_paper_keys:
                 conn.exec_driver_sql("CREATE TABLE paper_keys_new (key VARCHAR NOT NULL PRIMARY KEY, "

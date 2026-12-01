@@ -24,3 +24,14 @@ export function recordColumns(kind, record, unitName) {
 }
 
 export const columnLabels = kind => fields[kind];
+
+export function readOnlyValue(label, value) {
+  if (typeof value !== "string") return { text: value, href: "" };
+  const candidate = value.trim();
+  if (/^https?:\/\/\S+$/i.test(candidate)) {
+    try { return { text: value, href: new URL(candidate).href }; }
+    catch { /* Unparseable values remain plain text. */ }
+  }
+  const text = label.includes("关键词") ? value.split(/[;；]/).map(keyword => keyword.trim()).filter(Boolean).join(" · ") : value;
+  return { text, href: "" };
+}

@@ -24,10 +24,15 @@ def abstract_text(index):
     return " ".join(positions[i] for i in sorted(positions)) or None
 
 
-def paper_values(work):
+def paper_author_fields(work):
     authorships = work.get("authorships") or []
     names = [clean((item.get("author") or {}).get("display_name")) for item in authorships]
     corresponding = [name for name, item in zip(names, authorships) if name and item.get("is_corresponding")]
+    return {"作者": ",".join(filter(None, names)) or None, "第一作者": (names[0] or None) if names else None,
+            "通讯作者/联系人": ",".join(corresponding) or None}
+
+
+def paper_values(work):
     tags = []
     seen = set()
     for key in ("keywords", "topics", "concepts"):
@@ -43,9 +48,7 @@ def paper_values(work):
         "发表年份": work.get("publication_year"),
         "技术领域关键词": ",".join(tags[:10]) or None,
         "技术摘要": abstract_text(work.get("abstract_inverted_index")),
-        "作者": ",".join(filter(None, names)) or None,
-        "第一作者": (names[0] or None) if names else None,
-        "通讯作者/联系人": ",".join(corresponding) or None,
+        **paper_author_fields(work),
         "DOI/链接": work.get("doi") or location.get("landing_page_url") or work.get("id"),
     }
 

@@ -1,24 +1,14 @@
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from sqlalchemy import case, select, update
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import select, update
 
-from .db import now, research_refresh, runs
+from .db import now, request_refresh, research_refresh, runs
 from .paper_faculty import link_faculty_papers
 from .patent_faculty import link_faculty_patents
 
 RESEARCH_SOURCES = {"ecnu_faculty", "ecnu_openalex_papers", "ecnu_lens_scholar",
                     "ecnu_lens_patents", "ecnu_kjc_transfer"}
-
-
-def request_refresh(conn, *, retry=False):
-    table = research_refresh
-    stmt = insert(table).values(id=1, requested=1, status="pending")
-    changes = {"requested": table.c.requested + 1}
-    if retry:
-        changes["status"] = case((table.c.status == "running", "running"), else_="pending")
-    conn.execute(stmt.on_conflict_do_update(index_elements=["id"], set_=changes))
 
 
 def refresh_status(db):

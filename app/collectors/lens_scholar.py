@@ -3,7 +3,7 @@ import re
 
 from sqlalchemy import select
 
-from ..db import digest, paper_keys, records
+from ..db import digest, paper_keys, records, tombstones
 from ..store import Entry, doi_key, local_date
 from .base import BaseCollector, FetchError, clean
 from .faculty import norm
@@ -40,6 +40,11 @@ def school_affiliations(work, ror):
                    for item in affiliation.get("ids") or [])]
 
 
+def credited_names(work):
+    return [clean(author.get("collective_name") or " ".join(filter(None, (
+        author.get("first_name"), author.get("last_name"))))) for author in work.get("authors") or []]
+
+
 def article_entry(work, key, ror, names, today):
     title = clean(work.get("title"))
     abstract = clean(work.get("abstract"))
@@ -54,8 +59,7 @@ def article_entry(work, key, ror, names, today):
     affiliations = school_affiliations(work, ror)
     if not affiliations:
         return None
-    people = [clean(author.get("collective_name") or " ".join(filter(None, (
-        author.get("first_name"), author.get("last_name"))))) for author in work.get("authors") or []]
+    people = credited_names(work)
     if not any(people):
         return None
     units = tuple(sorted(set().union(*(match_affiliation_units(item.get("name_original") or item.get("name"), names)
@@ -128,10 +132,13 @@ class LensScholarCollector(BaseCollector):
         today = local_date()
         table = records["papers"]
         with self.ctx.db.engine.connect() as conn:
-            rows = list(conn.scalars(select(table.c["values"])))
+            conn.exec_driver_sql("BEGIN")
+            rows = conn.execute(select(table.c["values"], table.c.locked_fields)).all()
             known_keys = set(conn.scalars(select(paper_keys.c.key)))
-        existing = {key: values for values in rows if (key := doi_key(values.get("DOI/链接")))}
-        titles = {norm(values.get("论文标题")) for values in rows}
+            blocked = set(conn.scalars(select(tombstones.c.key).where(tombstones.c.kind == "papers")))
+        existing = {key: values for values, _ in rows if (key := doi_key(values.get("DOI/链接")))}
+        locked = {key for values, fields in rows if "技术摘要" in fields and (key := doi_key(values.get("DOI/链接")))}
+        titles = {norm(values.get("论文标题")) for values, _ in rows}
         names = paper_unit_names(self.ctx.db)
         ror = self.config["ror_id"]
         done = 0
@@ -141,7 +148,8 @@ class LensScholarCollector(BaseCollector):
             planned = []
             for work in works:
                 key = work_doi(work)
-                if not key or replay and year and work.get("year_published") != year:
+                if (not key or key in blocked or key in locked
+                        or replay and year and work.get("year_published") != year):
                     continue
                 old = existing.get(key)
                 if old:
@@ -155,14 +163,11 @@ class LensScholarCollector(BaseCollector):
                     if key in known_keys:
                         continue
                     entry = article_entry(work, key, ror, names, today)
-                    if not entry or norm(entry.values["论文标题"]) in titles or known_keys.intersection(entry.aliases):
+                    if (not entry or norm(entry.values["论文标题"]) in titles
+                            or known_keys.intersection(entry.aliases) or blocked.intersection(entry.aliases)):
                         continue
-                if limit and done >= limit:
-                    self.ctx.partial = True
-                    break
                 retained = work | {"year_published": old.get("发表年份")} if old else work
                 planned.append((entry, retained))
-                done += 1
                 existing[key] = (old or {}) | entry.values
                 titles.add(norm(entry.values["论文标题"]))
                 known_keys.update(entry.aliases)
@@ -170,7 +175,11 @@ class LensScholarCollector(BaseCollector):
                 data = json.dumps({"data": [work for _, work in planned]}, ensure_ascii=False).encode()
                 self.snapshot(URL, request_key, data, "application/json", 200)
             for entry, _ in planned:
-                self.ctx.emit(entry)
+                if limit and done >= limit:
+                    self.ctx.partial = True
+                    return
+                if self.ctx.emit(entry) in {"inserted", "updated"}:
+                    done += 1
 
         def collect_pages(payload, credential):
             for page_number, page in enumerate(self.pages(payload, credential)):
@@ -190,7 +199,8 @@ class LensScholarCollector(BaseCollector):
         except ValueError:
             raise ValueError("请配置 LENS_API_TOKEN，并确认 Lens 账户已开通 Scholar API。") from None
         missing = sorted(key[4:] for key, values in existing.items()
-                         if not values.get("技术摘要") and (year is None or values.get("发表年份") == year))
+                         if key not in locked and key not in blocked and not values.get("技术摘要")
+                         and (year is None or values.get("发表年份") == year))
         for i in range(0, len(missing), 500):
             collect_pages({"query": {"terms": {"ids.doi": missing[i:i + 500]}},
                            "size": 500, "include": ABSTRACT_FIELDS}, credential)

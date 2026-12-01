@@ -8,7 +8,7 @@ from sqlalchemy import select
 from . import enrich
 from .db import records
 from .errors import NotFound
-from .store import Conflict, record_filters
+from .store import Conflict, record_filters, unit_record_filter
 
 
 logger = logging.getLogger(__name__)
@@ -28,15 +28,24 @@ class PaperEnrichmentTask:
         with self.lock:
             return self.job.copy() if self.job else None
 
-    def start(self, *, ids=None, query="", review=None, core_problem_state="all"):
+    def start(self, *, ids=None, query="", review=None, core_problem_state="all", unit_id=None,
+              year_from=None, year_to=None, link_review="all"):
         with self.lock:
             if self.job and self.job["status"] in ACTIVE:
                 raise Conflict("已有论文核心问题整理任务运行中，请等待完成或停止后再启动")
             table = records["papers"]
-            filters = (table.c.id.in_(ids),) if ids is not None else record_filters(
-                table, query, review, core_problem_state=core_problem_state)
+            if ids is not None:
+                filters = [table.c.id.in_(ids), *record_filters(table, "", None, year_from=year_from,
+                                                              year_to=year_to, link_review=link_review)]
+            else:
+                filters = record_filters(table, query, review, core_problem_state=core_problem_state,
+                                         year_from=year_from, year_to=year_to, link_review=link_review)
             with self.db.engine.connect() as conn:
-                targets = conn.scalars(select(table.c.id).where(*filters).order_by(table.c.id)).all()
+                if unit_id is not None:
+                    conn.exec_driver_sql("BEGIN")
+                    match, _ = unit_record_filter(conn, "papers", unit_id)
+                    filters.append(match)
+                targets = conn.execute(select(table.c.id, table.c.created_at).where(*filters).order_by(table.c.id)).all()
             if ids is not None and len(targets) != len(set(ids)):
                 raise NotFound("选中的论文已有变动，请刷新列表后重试")
             if not targets:
@@ -110,8 +119,9 @@ class PaperEnrichmentTask:
                         status = "failed" if self.job["failed"] == self.job["total"] else "partial"
                     self.job["status"] = status
 
-    def _batch(self, ids, model):
+    def _batch(self, targets, model):
         table = records["papers"]
+        ids = [record_id for record_id, _ in targets]
         try:
             with self.db.engine.connect() as conn:
                 rows = {row["id"]: row for row in conn.execute(select(table).where(
@@ -121,10 +131,14 @@ class PaperEnrichmentTask:
             return [], 0, len(ids), "读取本批论文失败"
         skipped = failed = 0
         changes, error = [], ""
-        for record_id in ids:
+        for record_id, created_at in targets:
             if self.stop.is_set():
                 break
             row = rows.get(record_id)
+            if row is not None and row["created_at"] != created_at:
+                failed += 1
+                error = "部分论文在整理时已变动，保留了最新记录"
+                continue
             evidence = enrich.paper_evidence(row["values"]) if row is not None else {}
             if not evidence:
                 skipped += 1

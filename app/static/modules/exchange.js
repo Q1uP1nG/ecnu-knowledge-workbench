@@ -1,0 +1,76 @@
+import { api, downloadFile, jsonResponse } from "../api.js";
+
+export default {
+  data() {
+    return {
+      excelKind: "all", exportKind: "services", exportReview: "", exportScope: "all",
+      exchangeTab: "import", exportFormat: "xlsx", downloading: {}, strictExport: false,
+      importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
+      importPolicy: { can_preview: false, can_write: false }, dragImport: false,
+    };
+  },
+  methods: {
+    chooseImportFile(file) {
+      this.dragImport = false;
+      if (this.importBusy) return;
+      this.importResult = null;
+      this.importError = file && !/\.xlsx$/i.test(file.name) ? "请选择 .xlsx 工作簿" : "";
+      this.importFile = this.importError ? null : file;
+    },
+    async submitImport(dryRun) {
+      if (!this.importFile || this.importBusy || !this.importPolicy.can_preview ||
+          (!dryRun && !this.importPolicy.can_write)) return;
+      this.importBusy = true;
+      this.importError = "";
+      this.importResult = null;
+      try {
+        const body = new FormData();
+        body.append("file", this.importFile);
+        body.append("dry_run", String(dryRun));
+        body.append("review_status", this.importReview);
+        body.append("overwrite_review", String(this.overwriteReview));
+        const response = await fetch("/api/import/xlsx", { method: "POST", body });
+        const result = await jsonResponse(response, "导入请求失败");
+        this.importResult = result;
+        if (result.committed) {
+          this.showNotice("Excel 导入成功");
+          await this.loadDashboard();
+        }
+      } catch (err) {
+        this.importError = err.message;
+      } finally {
+        this.importBusy = false;
+      }
+    },
+    async download(path, currentList = false) {
+      const key = currentList ? "list" : "export";
+      if (this.downloading[key] || currentList && !this.selectionCurrent) return;
+      this.downloading[key] = true;
+      this.error = "";
+      try {
+        const filters = currentList ? { ...this.appliedFilter, kind: this.kind } : { review: this.exportReview };
+        if (path === "xlsx" && !currentList) filters.kind = this.excelKind;
+        if (path === "bundle") filters.scope = this.exportScope;
+        if (path === "xlsx" || path === "bundle") {
+          if (!currentList && this.strictExport) filters.strict = "true";
+        }
+        const truncated = await downloadFile("export/" + path, filters);
+        if (truncated) {
+          const kind = filters.kind || "all";
+          const count = this.recordCount(truncated, kind) + (kind === "papers" ? "论文" : "记录");
+          this.showNotice(path === "bundle"
+            ? `${count}的 Excel 文本已截断，包内有完整 JSONL。`
+            : `${count}含超长文本，完整内容可从 JSONL 或 ZIP 取得。`);
+        }
+      } catch (err) { this.error = err.message; }
+      finally { this.downloading[key] = false; }
+    },
+    async downloadTemplate() {
+      if (this.downloading.template) return;
+      this.downloading.template = true;
+      try { await downloadFile("import/template"); }
+      catch (err) { this.error = err.message; }
+      finally { this.downloading.template = false; }
+    },
+  },
+};

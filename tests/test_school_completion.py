@@ -1,3 +1,4 @@
+import gzip
 import json
 import unittest
 from io import BytesIO
@@ -16,15 +17,18 @@ from sqlalchemy import insert, select, update
 
 from app.collectors.base import FetchError
 from app.collectors.faculty import FacultyCollector
-from app.db import Database, attachments, now, paper_faculty, paper_org, patent_faculty, records, runs, tombstones
+from app.db import (Database, attachments, now, paper_authorship_evidence, paper_faculty, paper_org, patent_faculty, records,
+                    research_link_overrides, runs, snapshots, tombstones)
 from app.demo import seed
 from app.enrich import LOCAL_NOTE, PAPER_FIELD, enrich_records, useful_tags
 from app.export import MAX_DATA_ROW_HEIGHT, excel_file
+from app.faculty_identity import confirm_identity
 from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx
 from app.main import create_app
-from app.paper_faculty import link_faculty_papers
+from app.paper_faculty import OPENALEX, link_faculty_papers
 from app.patent_faculty import link_faculty_patents
+from app.research_refresh import refresh_links, refresh_status
 from app.runner import RunManager
 from app.schema import POLICY, RESEARCH, SPECS
 from app.store import Entry, Unit, sync_units, units, upsert_entry
@@ -46,6 +50,250 @@ class SchoolCompletion(unittest.TestCase):
         return upsert_entry(conn, "ecnu_faculty", Entry(
             "faculty", key, {"姓名": name, "所属学院/系": "材料学院", **fields},
             f"https://faculty.ecnu.edu.cn/{key}", org_id=self.units[unit]), return_id=True)[1]
+
+    def test_manual_research_links_override_automatic_matches_and_survive_refresh(self):
+        with self.db.write() as conn:
+            automatic = self.teacher(conn, "automatic", "王一", "x")
+            manual = self.teacher(conn, "manual", "王二", "y")
+            paper_id = upsert_entry(conn, OPENALEX, Entry("papers", "openalex:W101",
+                {"论文标题": "测试论文"}, "https://openalex.org/W101"), return_id=True)[1]
+            patent_id = upsert_entry(conn, None, Entry("patents", "test-patent",
+                {"专利名称": "测试专利", "发明人": "王一"}, "", org_id=self.units["x"]), return_id=True)[1]
+            works = [{"id": "W101", "authorships": [{"raw_author_name": "王一", "affiliations": [
+                {"raw_affiliation_string": "华东师范大学", "institution_ids": ["I66867065"]}]}]}]
+            stamp = now()
+            conn.execute(snapshots.insert().values(source_id=OPENALEX, url="https://api.openalex.org/works",
+                request_key="test", content_hash="authorship", content_type="application/json", http_status=200,
+                fetched_at=stamp, last_seen_at=stamp, content_gzip=gzip.compress(json.dumps({"results": works}).encode())))
+        self.assertEqual(refresh_links(self.db, force=True)["status"], "succeeded")
+        with TestClient(create_app(self.path)) as client:
+            for kind, work_id in (("papers", paper_id), ("patents", patent_id)):
+                path = f"/api/records/{kind}/{work_id}/related"
+                auto_path = f"/api/records/faculty/{automatic}/related/{kind}/{work_id}"
+                self.assertEqual([row["id"] for row in client.get(path).json()["items"]], [automatic])
+                self.assertEqual(client.delete(auto_path).status_code, 204)
+                self.assertEqual(client.get(path).json()["total"], 0)
+                self.assertEqual(client.post(path, json={"target": "faculty", "target_id": manual}).json()["evidence"], "manual")
+                self.assertEqual([row["id"] for row in client.get(path).json()["items"]], [manual])
+                search = client.get("/api/records/faculty", params={"q": "王", "limit": 8,
+                    "related_kind": kind, "related_id": work_id}).json()["items"]
+                self.assertEqual({row["id"]: row["already_related"] for row in search}, {automatic: False, manual: True})
+                reverse = client.get(f"/api/records/{kind}", params={"q": "测试", "related_kind": "faculty",
+                    "related_id": manual}).json()["items"]
+                self.assertEqual([(row["id"], row["already_related"]) for row in reverse], [(work_id, True)])
+            report = refresh_links(self.db, force=True)
+            self.assertEqual(report["status"], "succeeded")
+            for label in ("paper_faculty", "patent_faculty"):
+                self.assertEqual([report[label][key] for key in ("added", "removed", "updated")], [0, 0, 0])
+            for kind, work_id in (("papers", paper_id), ("patents", patent_id)):
+                path = f"/api/records/{kind}/{work_id}/related"
+                self.assertEqual([(row["id"], row["author_name"], row["source_id"], row["evidence"])
+                                  for row in client.get(path).json()["items"]], [(manual, "王二", "manual", "manual")])
+                response = client.post(f"/api/records/faculty/{automatic}/related",
+                                       json={"target": kind, "target_id": work_id})
+                self.assertEqual(response.status_code, 200)
+            self.assertEqual(refresh_links(self.db, force=True)["status"], "succeeded")
+            for kind, work_id in (("papers", paper_id), ("patents", patent_id)):
+                items = client.get(f"/api/records/{kind}/{work_id}/related").json()["items"]
+                self.assertEqual({(row["id"], row["evidence"]) for row in items},
+                                 {(automatic, "manual"), (manual, "manual")})
+        with self.db.engine.connect() as conn:
+            self.assertEqual(conn.scalars(select(research_link_overrides.c.action)).all(), ["include"] * 4)
+            self.assertFalse(conn.scalar(select(paper_org.c.unit_id).where(paper_org.c.paper_id == paper_id)))
+
+    def test_manual_research_link_validation_deletion_and_faculty_merge(self):
+        with self.db.write() as conn:
+            keep = self.teacher(conn, "keep", "刘同", "x")
+            drop = self.teacher(conn, "drop", "刘同", "x")
+        with TestClient(create_app(self.path)) as client:
+            def url(kind, id):
+                return f"/api/records/{kind}/{id}"
+
+            def add(path, kind, id):
+                return client.post(path + "/related", json={"target": kind, "target_id": id}).status_code
+
+            def unlink(path, kind, id):
+                return client.delete(path + f"/related/{kind}/{id}").status_code
+
+            paper_id = client.post("/api/records/papers", json={"values": {"论文标题": "清理测试"}}).json()["id"]
+            patent_id = client.post("/api/records/patents", json={"values": {"专利名称": "清理测试"}}).json()["id"]
+            faculty_path, paper_path, patent_path = url("faculty", keep), url("papers", paper_id), url("patents", patent_id)
+            for operation in (add, unlink):
+                self.assertEqual(operation(paper_path, "patents", patent_id), 422)
+                self.assertEqual(operation(url("projects", 99), "faculty", keep), 422)
+                self.assertEqual(operation(paper_path, "faculty", 99), 404)
+                self.assertEqual(operation(url("papers", 99), "faculty", keep), 404)
+            self.assertEqual(add(faculty_path, "papers", paper_id), 200)
+            self.assertEqual(unlink(paper_path, "faculty", drop), 204)
+            self.assertEqual(add(patent_path, "faculty", drop), 200)
+            merge_faculty(self.db, [(keep, drop)], prefer_first=True)
+            self.assertEqual(client.get(paper_path + "/related").json()["total"], 0)
+            self.assertEqual([(row["id"], row["evidence"]) for row in client.get(patent_path + "/related").json()["items"]],
+                             [(keep, "manual")])
+            with self.db.engine.connect() as conn:
+                self.assertEqual(set(conn.execute(select(research_link_overrides.c.target_kind,
+                    research_link_overrides.c.faculty_id, research_link_overrides.c.action))),
+                    {("papers", keep, "exclude"), ("patents", keep, "include")})
+            self.assertEqual(client.delete(paper_path).status_code, 204)
+            self.assertEqual(client.delete(patent_path).status_code, 204)
+            with self.db.engine.connect() as conn:
+                self.assertFalse(conn.execute(select(research_link_overrides)).first())
+            other_paper = client.post("/api/records/papers", json={"values": {"论文标题": "师资清理测试"}}).json()["id"]
+            self.assertEqual(add(faculty_path, "papers", other_paper), 200)
+            self.assertEqual(client.delete(faculty_path).status_code, 204)
+        with self.db.engine.connect() as conn:
+            self.assertFalse(conn.execute(select(research_link_overrides)).first())
+            self.assertFalse(conn.execute(select(paper_faculty)).first())
+
+    def test_relation_evidence_reads_matching_author_and_originals_without_inventing_units(self):
+        with self.db.write() as conn:
+            faculty = self.teacher(conn, "evidence", "王一", "x", 职称="教授")
+            paper_ids = {}
+            stamp = now()
+            for key, author_units in (("W201", ["华东师范大学材料学院", "材料工程联合实验室"]), ("W202", [])):
+                doi_url = "https://openalex.org/" + key
+                paper_id = upsert_entry(conn, OPENALEX, Entry("papers", "openalex:" + key,
+                    {"论文标题": key}, doi_url, org_ids=(self.units["y"],)), return_id=True)[1]
+                paper_ids[key] = paper_id
+                authors = [{"author": {"id": "https://openalex.org/A23"}, "raw_author_name": "王一",
+                            "raw_affiliation_strings": ["另一位作者的单位"]},
+                           {"author": {"id": "https://openalex.org/A24"}, "raw_author_name": "王一",
+                            "raw_affiliation_strings": author_units}]
+                raw = gzip.compress(json.dumps({"results": [{"id": "https://openalex.org/" + key,
+                                                              "authorships": authors}]}).encode())
+                if key == "W201":
+                    conn.execute(insert(paper_authorship_evidence).values(source_id=OPENALEX, work_key=key,
+                        observed_at=stamp, snapshot_id=201, content_gzip=raw))
+                else:
+                    conn.execute(insert(snapshots).values(source_id=OPENALEX, url=doi_url, request_key=key,
+                        content_hash=key, content_type="application/json", http_status=200,
+                        fetched_at=stamp, last_seen_at=stamp, content_gzip=raw))
+                conn.execute(insert(paper_faculty).values(paper_id=paper_id, faculty_id=faculty, source_id=OPENALEX,
+                    evidence="name_unit", author_name="王一", author_ref="A24"))
+            original = conn.execute(insert(attachments).values(kind="papers", record_id=paper_ids["W201"],
+                identity="original", role="original", filename="论文原件.pdf", relative_path="sample.pdf",
+                fetch_status="downloaded")).inserted_primary_key[0]
+            conn.execute(insert(attachments).values(kind="papers", record_id=paper_ids["W201"],
+                identity="remote", role="original", filename="外链.pdf", fetch_status="link_only"))
+            patent_id = upsert_entry(conn, None, Entry("patents", "evidence-patent",
+                {"专利名称": "证据样本", "发明人": "王一"}, "", org_id=self.units["x"]), return_id=True)[1]
+            conn.execute(insert(patent_faculty).values(patent_id=patent_id, faculty_id=faculty,
+                source_id="", evidence="patent_unit", inventor_name="王一"))
+        with TestClient(create_app(self.path)) as client:
+            path = f"/api/records/papers/{paper_ids['W201']}/related/faculty/{faculty}/evidence"
+            evidence = client.get(path).json()
+            self.assertEqual((evidence["author_name"], evidence["source_id"], evidence["affiliation_scope"]),
+                             ("王一", OPENALEX, "author"))
+            self.assertEqual(evidence["affiliations"], ["华东师范大学材料学院", "材料工程联合实验室"])
+            self.assertEqual(evidence["faculty"], {"id": faculty, "name": "王一", "title": "教授", "unit_name": "材料学院"})
+            self.assertEqual(evidence["work"], {"source_url": "https://openalex.org/W201", "attachments": [
+                {"id": original, "filename": "论文原件.pdf", "fetch_status": "downloaded"}]})
+            url = f"/api/records/faculty/{faculty}/related/papers/{paper_ids['W202']}/evidence"
+            no_affiliation = client.get(url).json()
+            self.assertEqual((no_affiliation["author_name"], no_affiliation["affiliations"]), ("王一", []))
+            url = f"/api/records/patents/{patent_id}/related/faculty/{faculty}/evidence"
+            self.assertEqual(client.get(url).json()["affiliations"], ["材料学院"])
+            with self.db.write() as conn:
+                conn.execute(update(records["patents"]).where(records["patents"].c.id == patent_id)
+                             .values(org_unit_basis="inferred"))
+            self.assertEqual(client.get(url).json()["affiliations"], [])
+            self.assertEqual(client.get(f"/api/records/papers/1/related/patents/{patent_id}/evidence").status_code, 422)
+            self.assertEqual(client.get(f"/api/records/papers/999/related/faculty/{faculty}/evidence").status_code, 404)
+
+    def test_excluded_relations_follow_actual_profile_and_restore_automatic_only_on_refresh(self):
+        with self.db.write() as conn:
+            primary = self.teacher(conn, "primary", "张一", "y")
+            actual = self.teacher(conn, "actual", "张一", "x", 职称="副教授")
+            patent_id = upsert_entry(conn, None, Entry("patents", "restore-patent",
+                {"专利名称": "恢复样本", "发明人": "张一", "授权年份": 2025}, "", org_id=self.units["x"]), return_id=True)[1]
+        confirm_identity(self.db, [primary, actual])
+        self.assertEqual(refresh_links(self.db)["status"], "succeeded")
+        with TestClient(create_app(self.path)) as client:
+            link = f"/api/records/patents/{patent_id}/related"
+            pair = link + f"/faculty/{actual}"
+            restore = f"/api/records/faculty/{actual}/related-overrides/patents/{patent_id}"
+            excluded = f"/api/records/faculty/{primary}/related?target=patents&excluded=true"
+            self.assertEqual(client.get(link).json()["items"][0]["faculty_id"], actual)
+            self.assertEqual(client.delete(pair).status_code, 204)
+            result = client.get(excluded).json()
+            item, = result["items"]
+            self.assertEqual((item["id"], item["faculty_id"], item["detail"], item["author_name"]),
+                             (patent_id, actual, "2025", "张一"))
+            self.assertTrue(item["updated_at"])
+            reverse = client.get(link + "?excluded=true").json()["items"][0]
+            self.assertEqual((reverse["id"], reverse["detail"], reverse["qualification"]), (actual, "材料学院", "副教授"))
+            requested = refresh_status(self.db)["requested"]
+            self.assertEqual(client.delete(restore).status_code, 204)
+            self.assertEqual(refresh_status(self.db)["requested"], requested + 1)
+            self.assertEqual(client.get(link).json()["total"], 0)
+            self.assertEqual(client.get(excluded).json()["total"], 0)
+            self.assertEqual(client.delete(restore).status_code, 404)
+            self.assertEqual(refresh_links(self.db)["status"], "succeeded")
+            self.assertEqual(client.get(pair + "/evidence").json()["evidence"], "patent_unit")
+            self.assertEqual(client.delete(pair).status_code, 204)
+            self.assertEqual(client.post(link, json={"target": "faculty", "target_id": actual}).status_code, 200)
+            self.assertEqual(client.get(excluded).json()["total"], 0)
+            evidence = client.get(pair + "/evidence").json()
+            self.assertEqual(evidence["evidence"], "manual")
+            self.assertTrue(evidence["updated_at"])
+
+    def test_ambiguous_research_filters_share_scope_and_count_natural_people(self):
+        sync_units(self.db, [Unit("archived-sample", "退役院系", "学院")])
+        old_unit = next(row["id"] for row in units(self.db) if row["unit_key"] == "archived-sample")
+        with self.db.write() as conn:
+            namesake = self.teacher(conn, "first-person", "钱一", "x")
+            self.teacher(conn, "second-person", "钱一", "y")
+            same_a = self.teacher(conn, "one-person-a", "孙二", "x")
+            same_b = self.teacher(conn, "one-person-b", "孙二", "y")
+            only_active = self.teacher(conn, "active-profile", "李三", "y")
+            upsert_entry(conn, None, Entry("faculty", "archived-profile", {"姓名": "李三"}, "", org_id=old_unit))
+            conn.exec_driver_sql("UPDATE org_units SET archived=1 WHERE id=?", (old_unit,))
+        confirm_identity(self.db, [same_a, same_b])
+        with patch("app.enrich.LLMEnricher") as model, TestClient(create_app(self.path)) as client:
+            model.return_value.enrich.return_value = {PAPER_FIELD: "同名核对范围如何保持一致？"}
+            for kind, link_table, work_key, name_key, weak in (
+                    ("papers", paper_faculty, "paper_id", "author_name", "name_unit"),
+                    ("patents", patent_faculty, "patent_id", "inventor_name", "patent_unit")):
+                ids = {}
+                entries = [("待核对", namesake, weak), ("同一人", same_a, weak), ("已归档", only_active, weak),
+                           ("人工", namesake, "manual"), ("唯一标识", namesake, "orcid"), ("无关联", None, None)]
+                for title, faculty_id, code in entries:
+                    values = {SPECS[kind].title: title, "技术摘要": "核对样本摘要"}
+                    ids[title] = client.post(f"/api/records/{kind}", json={"values": values}).json()["id"]
+                    if faculty_id:
+                        with self.db.write() as conn:
+                            row = {work_key: ids[title], "faculty_id": faculty_id, "evidence": code,
+                                   "source_id": "", name_key: "作者"}
+                            if kind == "papers":
+                                row["author_ref"] = ""
+                            conn.execute(insert(link_table).values(row))
+                params = {"link_review": "ambiguous"}
+                url = f"/api/records/{kind}"
+                listed = client.get(url, params=params).json()
+                self.assertEqual((listed["total"], [row["id"] for row in listed["items"]]), (1, [ids["待核对"]]))
+                response = client.get("/api/export/xlsx", params=params | {"kind": kind})
+                book = load_workbook(BytesIO(response.content), read_only=True)
+                try:
+                    rows = list(book.active.values)
+                    col = rows[1].index(SPECS[kind].title)
+                    self.assertEqual([row[col] for row in rows[2:]], ["待核对"])
+                finally:
+                    book.close()
+                response = client.post(url + "/batch-review",
+                    json=params | {"filtered": True, "target": "approved"})
+                self.assertEqual(response.json(), {"updated": 1})
+                approved = client.get(url, params={"review": "approved"}).json()
+                self.assertEqual([row["id"] for row in approved["items"]], [ids["待核对"]])
+                if kind == "papers":
+                    response = client.post("/api/enrich/papers/jobs", json=params | {"filtered": True})
+                    self.assertEqual(response.status_code, 202, response.text)
+                    job = self.wait_paper_task(client, lambda task: task["status"] == "succeeded")
+                    self.assertEqual((job["total"], [row["id"] for row in job["samples"]]), (1, [ids["待核对"]]))
+            self.assertEqual(client.get("/api/records/faculty", params=params).status_code, 422)
+            self.assertEqual(client.post("/api/records/faculty/batch-review",
+                json=params | {"filtered": True, "target": "approved"}).status_code, 422)
+            self.assertEqual(client.get("/api/export/xlsx", params=params | {"kind": "faculty"}).status_code, 422)
+            self.assertEqual(client.get("/api/records/papers", params={"link_review": "invalid"}).status_code, 422)
 
     def collect_profiles(self, unit, pages):
         source = "ecnu_faculty"
@@ -544,6 +792,205 @@ class SchoolCompletion(unittest.TestCase):
             self.assertEqual(model.return_value.enrich.call_count, 5)
             for record_id in (filled, no_abstract):
                 self.assertEqual(client.get(f"/api/records/papers/{record_id}").json()["review_status"], "pending")
+
+    def test_unit_scope_is_shared_by_list_counts_review_and_excel(self):
+        sync_units(self.db, [Unit("division", "验收学部", "学部"),
+                            Unit("department", "验收学院", "学院", "division"),
+                            Unit("platform", "验收科研平台", "研究机构")])
+        by_key = {row["unit_key"]: row["id"] for row in units(self.db)}
+        parent, child, platform = (by_key[key] for key in ("division", "department", "platform"))
+        other = by_key["y"]
+        kinds = ("faculty", "patents", "papers", "projects")
+        with TestClient(create_app(self.path)) as client:
+            def add(kind, title, unit_id):
+                body = {"values": {SPECS[kind].title: title}, "org_unit_id": unit_id}
+                if kind == "papers":
+                    body["org_unit_ids"] = [unit_id, parent] if unit_id == child else [unit_id]
+                response = client.post(f"/api/records/{kind}", json=body)
+                self.assertEqual(response.status_code, 201, response.text)
+                return response.json()["id"]
+
+            children = {kind: add(kind, f"{kind} 下级", child) for kind in kinds}
+            outside = {kind: add(kind, f"{kind} 外院", other) for kind in kinds}
+            papers_on_platform = add("papers", "平台成果", platform)
+            with self.db.write() as conn:
+                for person in (children["faculty"], outside["faculty"]):
+                    conn.execute(paper_faculty.insert().values(paper_id=papers_on_platform, faculty_id=person,
+                        author_name="", source_id="", author_ref="", evidence="name_unit"))
+
+            for scope in (parent, platform):
+                response = client.get(f"/api/units/{scope}/counts")
+                self.assertEqual(response.status_code, 200, response.text)
+                expected_counts = {kind: 1 for kind in kinds} if scope == parent else {
+                    "faculty": 2, "patents": 0, "papers": 1, "projects": 0,
+                }
+                self.assertEqual(response.json(), expected_counts)
+                for kind, count in expected_counts.items():
+                    with self.subTest(unit_id=scope, kind=kind):
+                        params = {"unit_id": scope, "review": "pending"}
+                        url = f"/api/records/{kind}"
+                        result = client.get(url, params=params).json()
+                        expected = {children[kind]} if scope == parent else {
+                            "faculty": {children["faculty"], outside["faculty"]},
+                            "papers": {papers_on_platform},
+                        }.get(kind, set())
+                        self.assertEqual(result["total"], count)
+                        self.assertEqual({row["id"] for row in result["items"]}, expected)
+                        if scope == platform and kind == "faculty":
+                            self.assertTrue(result["platform_scholars"])
+                        response = client.get("/api/export/xlsx", params=params | {"kind": kind})
+                        self.assertEqual(response.status_code, 200, response.text[:120])
+                        workbook = load_workbook(BytesIO(response.content), read_only=True)
+                        try:
+                            rows = list(workbook.active.values)
+                            title_index = rows[1].index(SPECS[kind].title)
+                            self.assertCountEqual([row[title_index] for row in rows[2:]],
+                                [row["values"][SPECS[kind].title] for row in result["items"]])
+                        finally:
+                            workbook.close()
+                        response = client.post(f"{url}/batch-review", json=params | {
+                            "filtered": True, "target": "ignored",
+                        })
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertEqual(response.json(), {"updated": count})
+                        ignored_ids = {row["id"] for row in client.get(url, params={"review": "ignored"}).json()["items"]}
+                        self.assertEqual(ignored_ids, expected)
+                        # Restore the overlapping records so each scope starts with the same review filter.
+                        for record_id in expected:
+                            self.assertEqual(client.patch(f"{url}/{record_id}", json={"review_status": "pending"}).status_code, 200)
+            self.assertEqual(client.get("/api/units/999999/counts").status_code, 404)
+            self.assertEqual(client.get("/api/records/papers", params={"unit_id": 999999}).json()["total"], 0)
+            response = client.post("/api/records/papers/batch-review", json={
+                "ids": [children["papers"], outside["papers"]], "unit_id": parent, "target": "ignored",
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {"updated": 1})
+            self.assertEqual(client.get(f"/api/records/papers/{outside['papers']}").json()["review_status"], "pending")
+            for kind in ("services", "policies", "companies"):
+                with self.subTest(kind=kind):
+                    self.assertEqual(client.get(f"/api/records/{kind}", params={"unit_id": parent}).status_code, 422)
+                    self.assertEqual(client.post(f"/api/records/{kind}/batch-review", json={
+                        "target": "ignored", "filtered": True, "unit_id": parent,
+                    }).status_code, 422)
+                    self.assertEqual(client.get("/api/export/xlsx", params={"kind": kind, "unit_id": parent}).status_code,
+                                     422)
+
+    def test_paper_enrichment_uses_unit_and_child_affiliations_from_list(self):
+        sync_units(self.db, [Unit("division", "验收学部", "学部"),
+                            Unit("department", "验收学院", "学院", "division")])
+        by_key = {row["unit_key"]: row["id"] for row in units(self.db)}
+        parent, child, other = (by_key[key] for key in ("division", "department", "y"))
+        scoped = self.add_paper("范围内论文")
+        unrelated = self.add_paper("外院论文")
+        legacy = self.add_paper("主院系栏内论文")
+        with self.db.write() as conn:
+            conn.execute(paper_org.insert().values(paper_id=scoped, unit_id=child, basis="manual"))
+            conn.execute(paper_org.insert().values(paper_id=scoped, unit_id=parent, basis="manual"))
+            conn.execute(update(records["papers"]).where(records["papers"].c.id == legacy).values(org_unit_id=child))
+            conn.execute(paper_org.insert().values(paper_id=unrelated, unit_id=other, basis="manual"))
+
+        filters = {"unit_id": parent, "review": "pending", "core_problem_state": "pending"}
+        with patch("app.enrich.LLMEnricher") as model, TestClient(create_app(self.path)) as client:
+            model.return_value.enrich.return_value = {PAPER_FIELD: "如何确定论文的院系范围？"}
+            listed = client.get("/api/records/papers", params=filters).json()
+            self.assertEqual(listed["total"], 2)
+            self.assertEqual({row["id"] for row in listed["items"]}, {scoped, legacy})
+            next_record = client.get("/api/records/papers", params=filters | {"after_id": legacy, "limit": 1}).json()
+            self.assertEqual([row["id"] for row in next_record["items"]], [scoped])
+            response = client.post("/api/enrich/papers/jobs", json=filters | {"filtered": True})
+            self.assertEqual(response.status_code, 202, response.text)
+            job = self.wait_paper_task(client, lambda task: task["status"] == "succeeded")
+            self.assertEqual((job["total"], job["updated"]), (listed["total"], listed["total"]))
+            self.assertEqual({item["id"] for item in job["samples"]}, {scoped, legacy})
+            self.assertFalse(client.get(f"/api/records/papers/{unrelated}").json()["values"].get(PAPER_FIELD))
+
+    def test_year_filter_is_shared_by_list_batch_review_model_and_excel(self):
+        with patch("app.enrich.LLMEnricher") as model, TestClient(create_app(self.path)) as client:
+            model.return_value.enrich.return_value = {PAPER_FIELD: "年份筛选是否一致？"}
+            for kind, year_field in (("papers", "发表年份"), ("patents", "授权年份")):
+                url = f"/api/records/{kind}"
+                ids = {}
+                for year in (2019, 2020, 2022, 2023, None):
+                    response = client.post(url, json={"values": {
+                        SPECS[kind].title: f"年份样本 {year}", year_field: year, "技术摘要": "验收年份筛选",
+                    }})
+                    self.assertEqual(response.status_code, 201, response.text)
+                    ids[year] = response.json()["id"]
+                filters = {"year_from": 2020, "year_to": 2022}
+                result = client.get(url, params=filters).json()
+                members = {ids[2020], ids[2022]}
+                self.assertEqual(result["total"], 2)
+                self.assertEqual({item["id"] for item in result["items"]}, members)
+                self.assertEqual(client.get(url, params={"year_to": 2020}).json()["total"], 2)
+                self.assertEqual(client.get(url, params={"year_from": 2022}).json()["total"], 2)
+                response = client.get("/api/export/xlsx", params=filters | {"kind": kind})
+                self.assertEqual(response.status_code, 200)
+                book = load_workbook(BytesIO(response.content), read_only=True)
+                try:
+                    rows = list(book.active.values)
+                    index = rows[1].index(SPECS[kind].title)
+                    self.assertCountEqual([row[index] for row in rows[2:]], ["年份样本 2020", "年份样本 2022"])
+                finally:
+                    book.close()
+                approved = client.post(f"{url}/batch-review", json=filters | {"filtered": True, "target": "approved"})
+                self.assertEqual(approved.json(), {"updated": 2})
+                self.assertEqual({item["id"] for item in client.get(url, params={"review": "approved"}).json()["items"]}, members)
+                if kind == "papers":
+                    response = client.post("/api/enrich/papers/jobs", json=filters | {"filtered": True, "review": "approved"})
+                    self.assertEqual(response.status_code, 202, response.text)
+                    job = self.wait_paper_task(client, lambda task: task["status"] == "succeeded")
+                    self.assertEqual((job["total"], job["updated"]), (2, 2))
+                    self.assertEqual({item["id"] for item in job["samples"]}, members)
+            for kind, filters in (("papers", {"year_from": 2023, "year_to": 2020}),
+                                  ("patents", {"year_to": 2201}), ("papers", {"year_from": 1599}),
+                                  ("faculty", {"year_from": 2020})):
+                self.assertEqual(client.get(f"/api/records/{kind}", params=filters).status_code, 422)
+                self.assertEqual(client.post(f"/api/records/{kind}/batch-review",
+                    json=filters | {"target": "ignored", "filtered": True}).status_code, 422)
+                self.assertEqual(client.get("/api/export/xlsx", params=filters | {"kind": kind}).status_code, 422)
+                if kind == "papers":
+                    self.assertEqual(client.post("/api/enrich/papers/jobs", json=filters | {"filtered": True}).status_code, 422)
+
+    def test_year_sort_cursor_preserves_ties_and_keeps_missing_years_last(self):
+        with TestClient(create_app(self.path)) as client:
+            for kind, year_field in (("papers", "发表年份"), ("patents", "授权年份")):
+                url = f"/api/records/{kind}"
+                ids = []
+                for label, year in enumerate((2021, None, 2020, 2021, None, 2023)):
+                    response = client.post(url, json={"values": {SPECS[kind].title: f"排序样本 {label}", year_field: year}})
+                    self.assertEqual(response.status_code, 201, response.text)
+                    ids.append(response.json()["id"])
+                with self.db.write() as conn:
+                    conn.execute(update(records[kind]).values(updated_at="2025-01-01T00:00:00Z"))
+                orders = {"year_desc": [5, 3, 0, 2, 4, 1], "year_asc": [2, 3, 0, 5, 4, 1],
+                          "updated_desc": [5, 4, 3, 2, 1, 0]}
+                for sort, order in orders.items():
+                    expected = [ids[i] for i in order]
+                    params = {"sort": sort, "review": "pending"}
+                    self.assertEqual([row["id"] for row in client.get(url, params=params).json()["items"]], expected)
+                    for current, next_id in zip(expected, expected[1:] + [None]):
+                        rows = client.get(url, params=params | {"after_id": current, "limit": 1}).json()["items"]
+                        self.assertEqual([row["id"] for row in rows], [] if next_id is None else [next_id])
+            self.assertEqual(client.get("/api/records/papers", params={"sort": "invalid"}).status_code, 422)
+            self.assertEqual(client.get("/api/records/faculty", params={"sort": "year_desc"}).status_code, 422)
+
+    def test_dashboard_research_progress_matches_library_filters(self):
+        with TestClient(create_app(self.path)) as client:
+            for kind, state in (("faculty", "pending"), ("patents", "approved"), ("projects", "ignored")):
+                response = client.post(f"/api/records/{kind}", json={
+                    "review_status": state, "values": {SPECS[kind].title: "审核统计样本"}})
+                self.assertEqual(response.status_code, 201, response.text)
+            self.add_paper("已填", question="整理结果", abstract=None, review="approved")
+            self.add_paper("待提取")
+            self.add_paper("缺摘要", abstract="\t\u3000", review="ignored")
+            dashboard = client.get("/api/dashboard").json()
+            self.assertEqual(dashboard["paper_core_problem"], {"filled": 1, "pending": 1, "no_abstract": 1})
+            for kind, summary in dashboard["research_review"].items():
+                for state, count in summary.items():
+                    params = {} if state == "total" else {"review": state}
+                    self.assertEqual(client.get(f"/api/records/{kind}", params=params).json()["total"], count)
+            for state, count in dashboard["paper_core_problem"].items():
+                self.assertEqual(client.get("/api/records/papers", params={"core_problem_state": state}).json()["total"], count)
 
     def test_review_cursor_can_retrieve_next_record_before_current_record_exits_filter(self):
         older, middle, newest = [self.add_paper(name) for name in ("审核甲", "审核乙", "审核丙")]
