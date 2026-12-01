@@ -13,7 +13,7 @@ from .db import (attachments, digest, faculty_person_profiles, now, org, paper_d
                  patent_faculty, patent_keys,
                  records, sequences, tombstones)
 from .errors import NotFound
-from .paper_authors import AUTHOR_FIELDS, author_name_updates, linked_author_names
+from .paper_authors import AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates, linked_author_names
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import REVIEW, SPECS, clean_values
 
@@ -533,8 +533,13 @@ def faculty_filters(unit_scope, profile_state):
             member = faculty_person_profiles.alias()
             siblings = select(member.c.faculty_id).join(self_profile, member.c.person_id == self_profile.c.person_id
                 ).where(self_profile.c.faculty_id == table.c.id).correlate(table)
-            outputs = or_(*(select(1).where(or_(link.c.faculty_id == table.c.id, link.c.faculty_id.in_(siblings))).exists()
-                            for link in (paper_faculty, patent_faculty)))
+            def has_outputs(link):
+                query = select(1).where(or_(link.c.faculty_id == table.c.id, link.c.faculty_id.in_(siblings)))
+                if link is paper_faculty:
+                    query = query.where(link.c.evidence != UNIQUE_SCHOOL_NAME)
+                return query.exists()
+
+            outputs = or_(has_outputs(paper_faculty), has_outputs(patent_faculty))
             filters.append(outputs if profile_state == "bare_with_outputs" else ~outputs)
     return filters
 
@@ -567,7 +572,8 @@ def research_platform_units(db):
 def platform_scholars(unit_ids):
     patents = records["patents"]
     linked = select(paper_faculty.c.faculty_id).join_from(paper_faculty, paper_org,
-        paper_faculty.c.paper_id == paper_org.c.paper_id).where(paper_org.c.unit_id.in_(unit_ids)).union(
+        paper_faculty.c.paper_id == paper_org.c.paper_id).where(
+            paper_org.c.unit_id.in_(unit_ids), paper_faculty.c.evidence != UNIQUE_SCHOOL_NAME).union(
         select(patent_faculty.c.faculty_id).join(patents, patents.c.id == patent_faculty.c.patent_id)
         .where(patents.c.org_unit_id.in_(unit_ids))).subquery()
     faculty, people = records["faculty"], faculty_person_profiles

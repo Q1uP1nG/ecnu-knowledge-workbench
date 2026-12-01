@@ -715,6 +715,9 @@ textarea { resize: vertical; line-height: 1.55; }
 .bulk-bar details { font-size: .83rem; margin-left: auto; }
 .bulk-bar details summary { cursor: pointer; font-weight: 550; }
 .bulk-bar details button { margin-left: 10px; }
+.paper-select-all { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.paper-task progress { flex: 1 1 120px; max-width: 240px; height: 8px; accent-color: var(--blue); }
+.paper-task-error { flex-basis: 100%; }
 
 .table-foot { display: flex; align-items: center; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--line); font-size: .82rem; color: var(--muted); background: var(--surface-subtle); border-radius: 0 0 var(--radius) var(--radius); }
 .table-foot span { margin-right: auto; font-variant-numeric: tabular-nums; }

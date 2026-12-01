@@ -8,6 +8,7 @@ from .collectors.faculty import person_name
 from .collectors.transfer import leading_affiliation, person_names
 from .db import now, paper_faculty, patent_faculty, records
 from .faculty_identity import canonical_faculty, faculty_groups, unique_faculty
+from .paper_authors import UNIQUE_SCHOOL_NAME
 from .paper_faculty import active_affiliations, sync_faculty_links
 from .store import norm
 
@@ -60,7 +61,8 @@ def paper_evidence(conn):
     writings = defaultdict(list)
     authors = defaultdict(dict)
     for paper_id, teacher, evidence in conn.execute(
-            select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id, paper_faculty.c.evidence)):
+            select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id, paper_faculty.c.evidence)
+            .where(paper_faculty.c.evidence != UNIQUE_SCHOOL_NAME)):
         writings[teacher].append(paper_text[paper_id])
         authors[paper_id][teacher] = evidence
     coworkers = Counter()

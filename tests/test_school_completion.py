@@ -3,6 +3,8 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,7 +18,7 @@ from app.collectors.base import FetchError
 from app.collectors.faculty import FacultyCollector
 from app.db import Database, attachments, paper_faculty, paper_org, patent_faculty, records, tombstones
 from app.demo import seed
-from app.enrich import LOCAL_NOTE, enrich_records, useful_tags
+from app.enrich import LOCAL_NOTE, PAPER_FIELD, enrich_records, useful_tags
 from app.export import MAX_DATA_ROW_HEIGHT, excel_file
 from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx
@@ -370,6 +372,141 @@ class SchoolCompletion(unittest.TestCase):
                 return_value=fake({"研究方向详述": "关联成果涉及潮汐泥沙输运与图像分割。"})):
             profile = enrich_records(self.db, kind="faculty", mode="llm", ids=[linked])
         self.assertEqual(profile["items"][0]["values"]["研究方向详述"], "关联成果涉及潮汐泥沙输运与图像分割。")
+
+    def add_paper(self, title, *, abstract="可供模型核对的技术摘要", question=None, review="pending", locked=False):
+        with self.db.write() as conn:
+            _, record_id = upsert_entry(conn, None, Entry("papers", title, {
+                "论文标题": title, "技术摘要": abstract, PAPER_FIELD: question,
+            }, ""), return_id=True)
+            conn.execute(update(records["papers"]).where(records["papers"].c.id == record_id).values(
+                review_status=review, locked_fields=[PAPER_FIELD] if locked else [], is_manual_locked=locked))
+        return record_id
+
+    def wait_paper_task(self, client, predicate):
+        end = monotonic() + 4
+        while monotonic() < end:
+            response = client.get("/api/enrich/papers/jobs/current")
+            self.assertEqual(response.status_code, 200, response.text)
+            job = response.json()
+            if job is not None and predicate(job):
+                return job
+            sleep(0.01)
+        self.fail(f"整理进度未达预期：{job}")
+
+    def test_paper_overwrite_covers_manual_value_but_keeps_metadata_and_skips_no_abstract(self):
+        existing = self.add_paper("已有核心问题", question="人工结果？", review="approved", locked=True)
+        blank = self.add_paper("空白核心问题")
+        locked_blank = self.add_paper("空白且锁定", locked=True)
+        no_abstract = self.add_paper("没有摘要", abstract=None, question="保留旧结果？")
+        with patch("app.enrich.LLMEnricher") as model, TestClient(create_app(self.path)) as client:
+            model.return_value.enrich.return_value = {PAPER_FIELD: "新结果？"}
+            form = {"ids": [existing, blank, locked_blank, no_abstract], "mode": "llm", "dry_run": False}
+            result = client.post("/api/enrich/papers", json=form).json()
+            self.assertEqual([item["id"] for item in result["items"]], [blank])
+            self.assertEqual(model.return_value.enrich.call_count, 1)
+            self.assertEqual(client.get(f"/api/records/papers/{existing}").json()["values"][PAPER_FIELD], "人工结果？")
+            result = client.post("/api/enrich/papers", json=form | {"overwrite": True}).json()
+            self.assertEqual([item["id"] for item in result["items"]], [existing, blank, locked_blank])
+            self.assertEqual(model.return_value.enrich.call_count, 4)
+            row = client.get(f"/api/records/papers/{existing}").json()
+            self.assertEqual((row["values"][PAPER_FIELD], row["locked_fields"], row["review_status"], row["is_manual_locked"]),
+                             ("新结果？", [PAPER_FIELD], "approved", True))
+            self.assertEqual(client.get(f"/api/records/papers/{no_abstract}").json()["values"][PAPER_FIELD], "保留旧结果？")
+
+    def test_paper_background_job_updates_selection_and_all_matching_through_multiple_batches(self):
+        chosen = self.add_paper("单独勾选", question="旧结果？", locked=True)
+        good = self.add_paper("专题% 第一篇", review="approved")
+        no_abstract = self.add_paper("专题% 没有摘要", abstract=None, review="approved")
+        self.add_paper("专题% 模型失败", review="approved")
+        self.add_paper("专题% 模型留空", review="approved")
+        later = self.add_paper("专题% 最后一篇", review="approved")
+        excluded = [self.add_paper("专题% 待审核"), self.add_paper("专题其他 已审核", review="approved")]
+        later_started, release = Event(), Event()
+
+        def draft(kind, evidence):
+            title = evidence["论文标题"]
+            if title.endswith("模型失败"):
+                raise ValueError("模拟模型失败")
+            if title.endswith("模型留空"):
+                return {}
+            if title.endswith("最后一篇"):
+                later_started.set()
+                if not release.wait(5):
+                    raise AssertionError("测试未释放模型")
+            return {PAPER_FIELD: title + "？"}
+
+        with (patch("app.enrich.LLMEnricher") as model, patch("app.paper_enrichment.BATCH_SIZE", 2),
+              TestClient(create_app(self.path)) as client):
+            model.return_value.enrich.side_effect = draft
+            self.assertIsNone(client.get("/api/enrich/papers/jobs/current").json())
+            self.assertEqual(client.post("/api/enrich/papers/jobs", json={"ids": [chosen]}).status_code, 202)
+            result = self.wait_paper_task(client, lambda job: job["status"] == "succeeded")
+            self.assertEqual((result["total"], result["processed"], result["updated"]), (1, 1, 1))
+            response = client.post("/api/enrich/papers/jobs", json={"filtered": True, "review": "approved", "q": " 专题% "})
+            self.assertEqual(response.status_code, 202, response.text)
+            try:
+                self.assertTrue(later_started.wait(3))
+                progress = client.get("/api/enrich/papers/jobs/current").json()
+                self.assertEqual((progress["total"], progress["processed"], progress["updated"], progress["skipped"],
+                                  progress["failed"]), (5, 4, 1, 2, 1))
+            finally:
+                release.set()
+            result = self.wait_paper_task(client, lambda job: job["status"] == "partial")
+            self.assertEqual((result["processed"], result["updated"], result["skipped"], result["failed"]), (5, 2, 2, 1))
+            expected = {chosen: "单独勾选？", good: "专题% 第一篇？", later: "专题% 最后一篇？"}
+            for record_id, question in expected.items():
+                self.assertEqual(client.get(f"/api/records/papers/{record_id}").json()["values"][PAPER_FIELD], question)
+            for record_id in (no_abstract, *excluded):
+                self.assertFalse(client.get(f"/api/records/papers/{record_id}").json()["values"].get(PAPER_FIELD))
+            self.assertEqual(model.return_value.enrich.call_count, 5)
+
+    def test_paper_background_job_stops_after_current_request_and_rejects_parallel_start(self):
+        first, second = self.add_paper("第一篇"), self.add_paper("第二篇")
+        model_started, release = Event(), Event()
+
+        def draft(kind, evidence):
+            model_started.set()
+            if not release.wait(5):
+                raise AssertionError("测试未释放模型")
+            return {PAPER_FIELD: "结果？"}
+
+        app = create_app(self.path)
+        with patch("app.enrich.LLMEnricher") as model, TestClient(app) as client:
+            model.return_value.enrich.side_effect = draft
+            response = client.post("/api/enrich/papers/jobs", json={"ids": [first, second]})
+            self.assertEqual(response.status_code, 202, response.text)
+            job_id = response.json()["id"]
+            try:
+                self.assertTrue(model_started.wait(3))
+                fresh_client = TestClient(app)
+                self.add_paper("模型请求期间并行录入")
+                progress = fresh_client.get("/api/enrich/papers/jobs/current").json()
+                self.assertEqual((progress["id"], progress["status"], progress["processed"]), (job_id, "running", 0))
+                duplicate = fresh_client.post("/api/enrich/papers/jobs", json={"ids": [second]})
+                self.assertEqual(duplicate.status_code, 409)
+                self.assertIn("已有", duplicate.json()["detail"])
+                stopped = fresh_client.post(f"/api/enrich/papers/jobs/{job_id}/stop")
+                self.assertEqual((stopped.status_code, stopped.json()["status"]), (202, "cancelling"))
+                self.assertEqual(client.post("/api/enrich/papers/jobs", json={"ids": [second]}).status_code, 409)
+            finally:
+                release.set()
+            result = self.wait_paper_task(client, lambda job: job["status"] == "cancelled")
+            self.assertEqual((result["total"], result["processed"], result["updated"]), (2, 1, 1))
+            self.assertEqual(model.return_value.enrich.call_count, 1)
+            self.assertEqual(client.get(f"/api/records/papers/{first}").json()["values"][PAPER_FIELD], "结果？")
+            self.assertFalse(client.get(f"/api/records/papers/{second}").json()["values"].get(PAPER_FIELD))
+
+    def test_paper_background_job_reports_missing_model_and_validates_scope(self):
+        record_id = self.add_paper("模型配置测试")
+        with (patch("app.enrich.LLMEnricher", side_effect=ValueError("未配置模型。请设置 LLM_API_KEY")) as model,
+              TestClient(create_app(self.path)) as client):
+            for scope in ({}, {"ids": []}, {"filtered": True, "ids": [record_id]}, {"ids": [-1]}):
+                self.assertEqual(client.post("/api/enrich/papers/jobs", json=scope).status_code, 422)
+            model.assert_not_called()
+            response = client.post("/api/enrich/papers/jobs", json={"ids": [record_id]})
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("LLM_API_KEY", response.json()["detail"])
+            self.assertIsNone(client.get("/api/enrich/papers/jobs/current").json())
 
     def test_deepseek_paper_enrichment_asks_for_the_problem_without_the_solution(self):
         _, _, _, _, paper = self.academic_fixture()

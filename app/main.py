@@ -1,4 +1,5 @@
 import re
+from asyncio import to_thread
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from os import getenv
@@ -27,6 +28,7 @@ from .errors import NotFound
 from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
 from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enabled, import_xlsx, template_xlsx
 from .paper_faculty import related_records
+from .paper_enrichment import PaperEnrichmentTask
 from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
@@ -132,6 +134,14 @@ class EnrichForm(BaseModel):
     bare_only: bool = False
     ids: list[int] | None = Field(default=None, max_length=500)
     limit: int | None = Field(default=None, ge=1, le=5000)
+    overwrite: bool = False
+
+
+class PaperEnrichmentForm(BaseModel):
+    ids: list[int] | None = Field(default=None, max_length=5000)
+    filtered: bool = False
+    q: str = ""
+    review: str | None = None
 
 
 class RestoreTombstoneForm(BaseModel):
@@ -183,12 +193,14 @@ def create_app(db_path=None):
         db = Database(db_path)
         db.initialize()
         app.state.db = db
+        app.state.paper_enrichment = PaperEnrichmentTask(db)
         scheduler = Scheduler(RunManager(db))
         app.state.scheduler = scheduler
         scheduler.start()
         try:
             yield
         finally:
+            await to_thread(app.state.paper_enrichment.close)
             scheduler.close()
             db.engine.dispose()
 
@@ -431,6 +443,21 @@ def create_app(db_path=None):
     @app.post("/api/enrich/{kind}")
     def enrich_data(kind: str, form: EnrichForm):
         return enrich_records(app.state.db, kind=kind, **form.model_dump())
+
+    @app.post("/api/enrich/papers/jobs", status_code=202)
+    def start_paper_enrichment(form: PaperEnrichmentForm):
+        if form.filtered == (form.ids is not None) or form.ids is not None and (
+                not form.ids or any(record_id <= 0 for record_id in form.ids)):
+            raise ValueError("请选择论文或明确使用当前筛选条件")
+        return app.state.paper_enrichment.start(ids=form.ids, query=form.q.strip(), review=filter_review(form.review))
+
+    @app.get("/api/enrich/papers/jobs/current")
+    def get_paper_enrichment():
+        return app.state.paper_enrichment.snapshot()
+
+    @app.post("/api/enrich/papers/jobs/{job_id}/stop", status_code=202)
+    def stop_paper_enrichment(job_id: str):
+        return app.state.paper_enrichment.cancel(job_id)
 
     @app.delete("/api/records/{kind}/{record_id}", status_code=204)
     def remove_record(kind: str, record_id: int, expected_updated_at: str | None = None, block_recrawl: bool = True):

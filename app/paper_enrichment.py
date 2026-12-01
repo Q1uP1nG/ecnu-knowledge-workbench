@@ -1,0 +1,147 @@
+import logging
+from threading import Event, Lock, Thread
+from uuid import uuid4
+
+import httpx
+from sqlalchemy import select
+
+from . import enrich
+from .db import records
+from .errors import NotFound
+from .store import Conflict, record_filters
+
+
+logger = logging.getLogger(__name__)
+BATCH_SIZE = 5
+ACTIVE = {"running", "cancelling"}
+
+
+class PaperEnrichmentTask:
+    def __init__(self, db):
+        self.db = db
+        self.lock = Lock()
+        self.stop = Event()
+        self.thread = None
+        self.job = None
+
+    def snapshot(self):
+        with self.lock:
+            return self.job.copy() if self.job else None
+
+    def start(self, *, ids=None, query="", review=None):
+        with self.lock:
+            if self.job and self.job["status"] in ACTIVE:
+                raise Conflict("已有论文核心问题整理任务运行中，请等待完成或停止后再启动")
+            table = records["papers"]
+            filters = (table.c.id.in_(ids),) if ids is not None else record_filters(table, query, review)
+            with self.db.engine.connect() as conn:
+                targets = conn.scalars(select(table.c.id).where(*filters).order_by(table.c.id)).all()
+            if ids is not None and len(targets) != len(set(ids)):
+                raise NotFound("选中的论文已有变动，请刷新列表后重试")
+            if not targets:
+                raise ValueError("当前范围内没有论文")
+
+            client = httpx.Client(timeout=30, trust_env=False)
+            previous = self.job
+            try:
+                model = enrich.LLMEnricher(client)
+                self.stop.clear()
+                self.job = {"id": uuid4().hex, "status": "running", "total": len(targets), "processed": 0,
+                            "updated": 0, "skipped": 0, "failed": 0, "error": ""}
+                thread = Thread(target=self._run, args=(targets, client, model), name="paper-enrichment", daemon=True)
+                thread.start()
+                self.thread = thread
+            except Exception:
+                self.job = previous
+                client.close()
+                raise
+            return self.job.copy()
+
+    def cancel(self, job_id):
+        with self.lock:
+            if self.job is None or self.job["id"] != job_id:
+                raise NotFound("论文核心问题整理任务不存在")
+            if self.job["status"] in ACTIVE:
+                self.stop.set()
+                self.job["status"] = "cancelling"
+            return self.job.copy()
+
+    def close(self):
+        with self.lock:
+            self.stop.set()
+            thread = self.thread
+        if thread:
+            thread.join()
+
+    def _run(self, targets, client, model):
+        status = "succeeded"
+        try:
+            for offset in range(0, len(targets), BATCH_SIZE):
+                if self.stop.is_set():
+                    break
+                updated, skipped, failed, error = self._batch(targets[offset:offset + BATCH_SIZE], model)
+                with self.lock:
+                    self.job["updated"] += updated
+                    self.job["skipped"] += skipped
+                    self.job["failed"] += failed
+                    self.job["processed"] += updated + skipped + failed
+                    if error:
+                        self.job["error"] = error
+        except Exception:
+            logger.exception("论文核心问题任务意外中断")
+            status = "failed"
+        finally:
+            try:
+                client.close()
+            finally:
+                with self.lock:
+                    if status == "failed":
+                        self.job["error"] = "整理任务意外中断，已写入的结果保留"
+                    elif self.job["processed"] < self.job["total"]:
+                        status = "cancelled"
+                    elif self.job["failed"]:
+                        status = "failed" if self.job["failed"] == self.job["total"] else "partial"
+                    self.job["status"] = status
+
+    def _batch(self, ids, model):
+        table = records["papers"]
+        try:
+            with self.db.engine.connect() as conn:
+                rows = {row["id"]: row for row in conn.execute(select(table).where(
+                    table.c.id.in_(ids), ~enrich.enrichment_blocked("papers", table))).mappings()}
+        except Exception:
+            logger.exception("读取本批待整理论文失败")
+            return 0, 0, len(ids), "读取本批论文失败"
+        skipped = failed = 0
+        changes, error = [], ""
+        for record_id in ids:
+            if self.stop.is_set():
+                break
+            row = rows.get(record_id)
+            evidence = enrich.paper_evidence(row["values"]) if row is not None else {}
+            if not evidence:
+                skipped += 1
+                continue
+            try:
+                proposed = model.enrich("papers", evidence)
+            except ValueError as exc:
+                failed += 1
+                error = str(exc)
+                continue
+            except Exception:
+                logger.exception("生成论文 %s 的核心问题失败", record_id)
+                failed += 1
+                error = "模型整理失败"
+                continue
+            if proposed:
+                changes.append((row, proposed))
+            else:
+                skipped += 1
+        try:
+            applied, conflicts = enrich.save_enrichment(self.db, "papers", changes, overwrite=True)
+        except Exception:
+            logger.exception("写入本批论文核心问题失败")
+            return 0, skipped, failed + len(changes), "写入本批论文失败"
+        if conflicts:
+            error = "部分论文在整理时已变动，保留了最新记录"
+        return len(applied), skipped, failed + len(conflicts), error

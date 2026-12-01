@@ -297,19 +297,32 @@
               <button type="button" class="text-button muted" @click="openTombstones">重采拦截</button>
             </div>
           </div>
-          <div v-if="records.total" class="bulk-bar" :class="{ active: selectedRecords.length }" aria-label="批量审核">
-            <span class="bulk-count">已选 <b>{{ selectedRecords.length }}</b> 条</span>
-            <button class="button" :disabled="!selectedRecords.length || reviewingBulk" @click="bulkReview('approved')">通过选中</button>
-            <button class="button" :disabled="!selectedRecords.length || reviewingBulk" @click="bulkReview('ignored')">忽略选中</button>
+          <div v-if="records.total" class="bulk-bar" :class="{ active: selectedRecords.length || (kind === 'papers' && paperSelectAll) }" aria-label="批量操作">
+            <span class="bulk-count">已选 <b>{{ kind === 'papers' ? paperSelectionCount : selectedRecords.length }}</b> {{ kind === 'papers' ? '篇' : '条' }}</span>
+            <template v-if="kind === 'papers'">
+              <label class="paper-select-all"><input type="checkbox" v-model="paperSelectAll" :disabled="!paperSelectionCurrent">全选全部（共 {{ records.total }} 篇）</label>
+              <button class="button primary" :disabled="!paperSelectionCurrent || !paperSelectionCount || paperTaskActive || paperTaskBusy" @click="startPaperTask">提取核心问题</button>
+            </template>
+            <button class="button" :disabled="!selectedRecords.length || reviewingBulk || (kind === 'papers' && paperSelectAll)" @click="bulkReview('approved')">通过选中</button>
+            <button class="button" :disabled="!selectedRecords.length || reviewingBulk || (kind === 'papers' && paperSelectAll)" @click="bulkReview('ignored')">忽略选中</button>
             <details><summary>按当前筛选批量操作</summary>
               <button class="text-button" :disabled="reviewingBulk" @click="bulkReview('approved', true)">通过全部匹配（{{ records.total }}）</button>
               <button class="text-button muted" :disabled="reviewingBulk" @click="bulkReview('ignored', true)">忽略全部匹配（{{ records.total }}）</button>
             </details>
           </div>
+          <div v-if="kind === 'papers' && paperTask" class="paper-task bulk-bar">
+            <span role="status" class="tabular-nums">
+              已处理 {{ paperTask.processed }} / {{ paperTask.total }} 篇（更新 {{ paperTask.updated }}，跳过 {{ paperTask.skipped }}，失败 {{ paperTask.failed }}）
+              <span v-if="paperTask.status !== 'running'"> · {{ paperTask.status === 'cancelling' ? '正在停止' : statusName(paperTask.status) }}</span>
+            </span>
+            <progress :value="paperTask.processed" :max="paperTask.total" aria-label="论文核心问题整理进度"></progress>
+            <button v-if="paperTaskActive" class="button" :disabled="paperTaskBusy || paperTask.status === 'cancelling'" @click="stopPaperTask">停止</button>
+            <span v-if="paperTask.error" class="paper-task-error">{{ paperTask.error }}</span>
+          </div>
           <div class="table-scroll" v-if="records.items.length">
-            <table><thead><tr><th class="check-col"><input type="checkbox" aria-label="选中本页" :checked="selectedPage" @change="toggleSelection"></th><th>{{ schema[kind].title }}</th><th>审核状态</th><th>更新时间</th><th>来源</th><th>操作</th></tr></thead>
-              <tbody><tr v-for="item in records.items" :key="item.id" :class="{ 'row-selected': selectedRecords.includes(item.id) }">
-                <td class="check-col"><input type="checkbox" :aria-label="'选中 ' + item.values[schema[kind].title]" :value="item.id" v-model="selectedRecords"></td>
+            <table><thead><tr><th class="check-col"><input type="checkbox" aria-label="选中本页" :checked="selectedPage" :disabled="kind === 'papers' && paperSelectAll" @change="toggleSelection"></th><th>{{ schema[kind].title }}</th><th>审核状态</th><th>更新时间</th><th>来源</th><th>操作</th></tr></thead>
+              <tbody><tr v-for="item in records.items" :key="item.id" :class="{ 'row-selected': recordSelected(item.id) }">
+                <td class="check-col"><input type="checkbox" :aria-label="'选中 ' + item.values[schema[kind].title]" :checked="recordSelected(item.id)" :disabled="kind === 'papers' && paperSelectAll" @change="selectRecord(item.id, $event.target.checked)"></td>
                 <td>
                   <button class="row-link" @click="openRecord(item)">{{ item.values[schema[kind].title] }}</button>
                   <div class="row-sub" v-if="item.record_code || lockedFieldCount(item)">

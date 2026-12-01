@@ -3,19 +3,23 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, update
 
 from app.db import Database, digest, now, paper_faculty, paper_org, patent_faculty, records, snapshots, sources
+from app.enrich import teacher_works
+from app.faculty_identity import confirm_identity
 from app.main import create_app
 from app.faculty_merge import merge_faculty
-from app.paper_authors import author_name_updates
-from app.paper_cnki import CNKI, CNKI_KEY
-from app.paper_faculty import OPENALEX, link_faculty_papers
+from app.paper_authors import UNIQUE_SCHOOL_NAME, author_name_updates
+from app.paper_cnki import CNKI, CNKI_KEY, cnki_links
+from app.paper_faculty import OPENALEX, link_faculty_papers, related_records
+from app.patent_faculty import paper_evidence
 from app.collectors.openalex import match_affiliation_units, paper_unit_names
 from app.collectors.transfer import patent_affiliation
-from app.store import Entry, Unit, norm, sync_units, units, upsert_entry
+from app.store import Entry, Unit, list_records, norm, platform_scholars, sync_units, units, upsert_entry
 
 
 class PaperFacultyLinks(unittest.TestCase):
@@ -29,6 +33,87 @@ class PaperFacultyLinks(unittest.TestCase):
                         Unit("optics", "测试物理学院", "学院", "school"),
                         Unit("bio", "测试生物学院", "学院", "school")])
         return db, {row["name"]: row["id"] for row in units(db)}
+
+    def test_unique_school_name_augments_each_author_without_using_the_link_as_proof(self):
+        db, unit = self.school_fixture()
+        optics, bio = unit["测试物理学院"], unit["测试生物学院"]
+        sync_units(db, [Unit("platform", "测试研究平台", "研究机构", "school")])
+        platform = next(row["id"] for row in units(db) if row["unit_key"] == "platform")
+        school = "华东师范大学"
+        optics_credit = f"{school}测试物理学院"
+        bio_credit = f"{school}测试生物学院"
+
+        def teacher(conn, key, name, unit_id):
+            return upsert_entry(conn, "ecnu_faculty", Entry("faculty", key, {"姓名": name}, "",
+                                org_id=unit_id), return_id=True)[1]
+
+        def author(name, affiliation, institute="I66867065"):
+            return {"raw_author_name": name, "affiliations": [
+                {"raw_affiliation_string": affiliation, "institution_ids": [institute]}]}
+
+        def paper(conn, work_id, credited, org_ids=(), *, revised=False):
+            url = f"https://openalex.org/{work_id}"
+            fields = {"论文标题": work_id if not revised else f"Updated title {work_id}", "作者": credited,
+                      "第一作者": credited.partition(";")[0], "通讯作者/联系人": credited.partition(";")[0]}
+            return upsert_entry(conn, OPENALEX, Entry("papers", f"openalex:{work_id}", fields, url,
+                                org_ids=org_ids), return_id=True)[1]
+
+        with db.write() as conn:
+            li = teacher(conn, "li", "李明", optics)
+            wang = teacher(conn, "wang", "王小明", optics)
+            wang_other = teacher(conn, "wang2", "王小明", bio)
+            zhou = teacher(conn, "zhou", "周杰", bio)
+            teacher(conn, "zhang1", "张宇", optics)
+            teacher(conn, "zhang2", "张宇", bio)
+            mixed = paper(conn, "W101", "Jie Zhou; Xiaoming Wang", (platform,))
+            weak = paper(conn, "W102", "Ming Li")
+            excluded = paper(conn, "W103", "Ming Li; Yu Zhang; Xiaoming Wang")
+            works = [
+                dict(id="W101", authorships=[author("Jie Zhou", bio_credit), author("Xiaoming Wang", school)]),
+                dict(id="W102", authorships=[author("Ming Li", school)]),
+                dict(id="W103", authorships=[author("Ming Li", bio_credit), author("Yu Zhang", school),
+                                            author("Xiaoming Wang", "其他大学", "I1")]),
+            ]
+            timestamp = now()
+            snapshot = conn.execute(snapshots.insert().values(
+                source_id=OPENALEX, url="https://api.openalex.org/works", request_key="authors",
+                content_hash="original", content_type="application/json", http_status=200,
+                fetched_at=timestamp, last_seen_at=timestamp,
+                content_gzip=gzip.compress(json.dumps({"results": works}).encode())
+            )).inserted_primary_key[0]
+        confirm_identity(db, [wang, wang_other])
+        with patch("app.paper_faculty.cnki_links", wraps=cnki_links) as cnki:
+            result = link_faculty_papers(db)
+            self.assertEqual(set(cnki.call_args.args[1]), {(mixed, zhou)})
+        self.assertEqual(result["by_evidence"], {"name_unit": 1, UNIQUE_SCHOOL_NAME: 2})
+        self.assertEqual([(item["id"], item["evidence"])
+                          for item in related_records(db, "faculty", wang_other, 10, 0)["items"]],
+                         [(mixed, UNIQUE_SCHOOL_NAME)])
+        self.assertEqual({item["id"] for item in related_records(db, "papers", mixed, 10, 0)["items"]}, {zhou, wang})
+        self.assertEqual(related_records(db, "papers", excluded, 10, 0)["total"], 0)
+        self.assertEqual({row["id"] for row in list_records(db, "faculty", profile_state="bare_with_outputs")["items"]},
+                         {zhou})
+        with db.engine.connect() as conn:
+            self.assertEqual(conn.scalars(platform_scholars([platform])).all(), [zhou])
+            self.assertEqual(set(teacher_works(conn, [li, wang, wang_other, zhou])), {zhou})
+            writings, coworkers = paper_evidence(conn)
+            self.assertEqual(set(writings), {zhou})
+            self.assertFalse(coworkers)
+            self.assertFalse(conn.execute(select(paper_org).where(paper_org.c.paper_id == weak)).first())
+        with db.write() as conn:
+            self.assertEqual(paper(conn, "W102", "Ming Li", revised=True), weak)
+        with db.engine.connect() as conn:
+            values = conn.scalar(select(records["papers"].c["values"]).where(records["papers"].c.id == weak))
+            self.assertEqual([values[field] for field in ("作者", "第一作者", "通讯作者/联系人")], ["Ming Li"] * 3)
+        dry = link_faculty_papers(db, dry_run=True)
+        self.assertEqual((dry["added"], dry["removed"], dry["updated"], dry["author_names"]["updated"]), (0, 0, 0, 0))
+        with db.write() as conn:
+            works[1]["authorships"] = [author("Ming Li", optics_credit)]
+            conn.execute(update(snapshots).where(snapshots.c.id == snapshot).values(
+                content_gzip=gzip.compress(json.dumps({"results": works}).encode())))
+        upgraded = link_faculty_papers(db)
+        self.assertEqual((upgraded["added"], upgraded["removed"], upgraded["updated"]), (0, 0, 1))
+        self.assertEqual(related_records(db, "papers", weak, 10, 0)["items"][0]["evidence"], "name_unit")
 
     def test_merge_preserves_verified_doi_from_previous_profile(self):
         db, _ = self.school_fixture()

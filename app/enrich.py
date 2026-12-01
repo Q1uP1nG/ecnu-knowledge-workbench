@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 from .db import now, paper_faculty, patent_faculty, records, tombstones
 from .errors import NotFound
 from .faculty_identity import faculty_groups
+from .paper_authors import UNIQUE_SCHOOL_NAME
 from .store import blank_field, faculty_filters, norm
 
 FACULTY_FIELDS = ("研究方向关键词", "研究方向详述", "代表性成果")
@@ -172,11 +173,13 @@ def teacher_works(conn, ids):
     for kind, links, foreign_key in (("papers", paper_faculty, paper_faculty.c.paper_id),
                                      ("patents", patent_faculty, patent_faculty.c.patent_id)):
         table = records[kind]
-        for fid, rid, values, evidence, evidence_date in conn.execute(
-                select(links.c.faculty_id, table.c.id, table.c["values"], links.c.evidence, table.c.evidence_date)
-                .join(table, table.c.id == foreign_key).where(links.c.faculty_id.in_(recipients))
-                .order_by(links.c.faculty_id, table.c.id)):
-            paper = kind == "papers"
+        paper = kind == "papers"
+        query = (select(links.c.faculty_id, table.c.id, table.c["values"], links.c.evidence, table.c.evidence_date)
+                 .join(table, table.c.id == foreign_key).where(links.c.faculty_id.in_(recipients))
+                 .order_by(links.c.faculty_id, table.c.id))
+        if paper:
+            query = query.where(links.c.evidence != UNIQUE_SCHOOL_NAME)
+        for fid, rid, values, evidence, evidence_date in conn.execute(query):
             title = values.get("论文标题" if paper else "专利名称")
             if not title:
                 continue
@@ -285,12 +288,45 @@ class LLMEnricher(BaseEnricher):
         return {field: value.strip()} if value.strip() else {}
 
 
+def paper_evidence(values):
+    if not str(values.get("技术摘要") or "").strip():
+        return {}
+    return {field: str(values.get(field) or "")[:12000]
+            for field in ("论文标题", "技术摘要", "技术领域关键词")}
+
+
+def enrichment_blocked(kind, table):
+    return select(tombstones.c.key).where(tombstones.c.kind == kind,
+                                          tombstones.c.key == table.c.unique_key).exists()
+
+
+def save_enrichment(db, kind, changes, *, overwrite):
+    table = records[kind]
+    applied, conflicts = [], []
+    if not changes:
+        return applied, conflicts
+    with db.write() as conn:
+        for row, proposed in changes:
+            blanks = () if overwrite else (blank_field(table, field) for field in proposed if field != "备注")
+            result = conn.execute(update(table).where(
+                table.c.id == row["id"], table.c.updated_at == row["updated_at"],
+                ~enrichment_blocked(kind, table), *blanks,
+            ).values(values=row["values"] | proposed, updated_at=now()))
+            if result.rowcount:
+                applied.append((row, proposed))
+            else:
+                conflicts.append(row["id"])
+    return applied, conflicts
+
+
 def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_only=False,
-                   ids=None, limit=None):
+                   ids=None, limit=None, overwrite=False):
     if kind not in {"faculty", "papers"} or mode not in {"offline", "llm"}:
         raise ValueError("无法识别画像整理类别或模式")
     if kind == "papers" and (mode != "llm" or bare_only):
         raise ValueError("论文核心问题使用 llm 模式，bare_only 仅用于师资")
+    if overwrite and kind != "papers":
+        raise ValueError("覆盖整理仅用于论文的核心问题")
     if ids is not None and (not ids or len(ids) > 500 or any(id <= 0 for id in ids)):
         raise ValueError("请提供 1–500 个有效记录 ID")
     if limit is not None and not 1 <= limit <= 5000:
@@ -311,8 +347,8 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
                 bare = set(conn.scalars(select(table.c.id).where(*faculty_filters("all", "bare"))))
                 rows = [row for row in rows if row["id"] in bare]
             blocked = set(conn.scalars(select(tombstones.c.key).where(tombstones.c.kind == kind)))
-            eligible = [(row, [field for field in fields if not str(row["values"].get(field) or "").strip()
-                               and field not in row["locked_fields"]])
+            eligible = [(row, fields if overwrite else [field for field in fields if
+                         not str(row["values"].get(field) or "").strip() and field not in row["locked_fields"]])
                         for row in rows if row["unique_key"] not in blocked]
             eligible = [(row, missing) for row, missing in eligible if missing]
             works = teacher_works(conn, [row["id"] for row, _ in eligible]) if kind == "faculty" else {}
@@ -329,9 +365,7 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
                 result = offline.enrich(kind, {"works": works[id]})
                 if model and "研究方向详述" in missing:
                     model_result = model.enrich(kind, evidence)
-            elif kind == "papers" and str(values.get("技术摘要") or "").strip():
-                evidence = {field: str(values.get(field) or "")[:12000]
-                            for field in ("论文标题", "技术摘要", "技术领域关键词")}
+            elif kind == "papers" and (evidence := paper_evidence(values)):
                 result = {}
                 model_result = model.enrich(kind, evidence)
             else:
@@ -348,22 +382,7 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
                 changes.append((row, proposed))
             if batch_limit and (attempts if model else len(changes)) >= batch_limit:
                 break
-    applied, conflicts = [], []
-    if dry_run:
-        applied = changes
-    else:
-        with db.write() as conn:
-            for row, proposed in changes:
-                blocked = select(tombstones.c.key).where(tombstones.c.kind == kind,
-                                                          tombstones.c.key == row["unique_key"]).exists()
-                result = conn.execute(update(table).where(
-                    table.c.id == row["id"], table.c.updated_at == row["updated_at"], ~blocked,
-                    *(blank_field(table, field) for field in proposed if field != "备注")
-                ).values(values=row["values"] | proposed, updated_at=now()))
-                if result.rowcount:
-                    applied.append((row, proposed))
-                else:
-                    conflicts.append(row["id"])
+    applied, conflicts = (changes, []) if dry_run else save_enrichment(db, kind, changes, overwrite=overwrite)
     return {"kind": kind, "mode": mode, "dry_run": dry_run, "matched": len(rows),
             "updated": len(applied), "conflicts": conflicts,
             "fields": dict(Counter(field for _, proposed in applied for field in proposed)),

@@ -16,7 +16,7 @@ from .db import (now, org, paper_authorship_evidence, paper_doi_conflicts, paper
                  patent_faculty, records, snapshots, tombstones)
 from .errors import NotFound
 from .faculty_identity import canonical_faculty, faculty_groups
-from .paper_authors import AUTHOR_FIELDS, author_name_updates
+from .paper_authors import AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates
 from .paper_cnki import CNKI, cnki_links
 from .paper_evidence import works_in_snapshot
 from .store import doi_key
@@ -28,7 +28,7 @@ ORCID = re.compile(r"\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b", re.I)
 PROFILE_ORCID = re.compile(rb"(?:https?://orcid\.org/|\bORCID\s*(?:iD)?\s*[:=]?\s*)(\d{4}-\d{4}-\d{4}-\d{3}[\dX])\b", re.I)
 DOI = re.compile(r"""10\.\d{4,9}/[^\s<>"'，；。）、]+""", re.I)
 RANK = {"orcid": 5, "email": 5, "profile_doi": 4, "author_id": 3,
-        "profile_title": 3, "name_unit": 2, "cnki_unit": 2, "cnki_coauthors": 1}
+        "profile_title": 3, "name_unit": 2, "cnki_unit": 2, "cnki_coauthors": 1, UNIQUE_SCHOOL_NAME: 0}
 
 
 def name_keys(name):
@@ -283,6 +283,8 @@ def build_links(conn, db, education, education_papers, unit_names):
             person, evidence = next(iter(prior)), "author_id"
         elif len(plausible) == 1 and (not prior or plausible == prior):
             person, evidence = next(iter(plausible)), "name_unit"
+        elif not own_units and len(candidates) == 1 and prior <= candidates:
+            person, evidence = next(iter(candidates)), UNIQUE_SCHOOL_NAME
         else:
             continue
         members = groups.get(person, {person})
@@ -291,8 +293,13 @@ def build_links(conn, db, education, education_papers, unit_names):
         if key not in links or RANK[evidence] > RANK[links[key]["evidence"]]:
             links[key] = dict(paper_id=author.paper_id, faculty_id=faculty_id, author_name=author.name,
                               source_id=author.source_id, author_ref=author.ref, evidence=evidence)
-    verified = {(link["paper_id"], link["faculty_id"]): link for link in links.values()}
-    return verified | cnki_links(conn, verified, groups, education, education_papers)
+    verified = {(link["paper_id"], link["faculty_id"]): link for link in links.values()
+                if link["evidence"] != UNIQUE_SCHOOL_NAME}
+    cnki = cnki_links(conn, verified, groups, education, education_papers)
+    cnki_people = {(paper_id, canonical_faculty(groups, faculty_id)) for paper_id, faculty_id in cnki}
+    fallback = {(link["paper_id"], link["faculty_id"]): link for key, link in links.items()
+                if link["evidence"] == UNIQUE_SCHOOL_NAME and key not in cnki_people}
+    return verified | cnki | fallback
 
 
 def sync_faculty_links(conn, table, key, desired, dry_run, *, record_ids=None):
@@ -386,10 +393,11 @@ def link_faculty_papers(db, *, dry_run=False):
         education_papers = set()
         desired = build_links(conn, db, education, education_papers, unit_names)
         report = sync_faculty_links(conn, paper_faculty, "paper_id", desired, dry_run)
-        report["affiliations"] = infer_paper_affiliations(conn, desired, dry_run, education[0] if education else None,
+        verified = {key: row for key, row in desired.items() if row["evidence"] != UNIQUE_SCHOOL_NAME}
+        report["affiliations"] = infer_paper_affiliations(conn, verified, dry_run, education[0] if education else None,
                                                        education_papers)
-        report["author_names"] = sync_paper_author_names(conn, desired, dry_run)
-        cnki = [(paper, faculty) for (paper, faculty), row in desired.items() if row["source_id"] == CNKI]
+        report["author_names"] = sync_paper_author_names(conn, verified, dry_run)
+        cnki = [(paper, faculty) for (paper, faculty), row in verified.items() if row["source_id"] == CNKI]
         report["cnki"] = {"links": len(cnki), "papers": len({paper for paper, _ in cnki}),
                           "faculty": len({faculty for _, faculty in cnki})}
     return report | {"papers": len({paper for paper, _ in desired})}
