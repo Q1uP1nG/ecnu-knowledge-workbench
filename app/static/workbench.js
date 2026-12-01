@@ -1,4 +1,7 @@
-"use strict";
+import { api, downloadFile, jsonResponse } from "./api.js";
+import { columnLabels, coreLabels, recordColumns } from "./columns.js";
+import { cronLabel, readCron, weekdays, writeCron } from "./cron.js";
+import { pageSizes, readRoute, writeRoute } from "./route.js";
 
 const pages = {
   dashboard: { label: "总览", title: "采集总览", description: "查看知识库规模、院系覆盖与最近采集进度。", icon: "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z" },
@@ -12,7 +15,8 @@ const libraries = [
   { id: "policies", label: "扶持政策知识库", icon: "M12 3a4 4 0 0 1 4 4v3h-8V7a4 4 0 0 1 4-4zm-6 7h12l2 4v4H4v-4zm-3 10h18" },
   { id: "companies", label: "企业信息库", icon: "M3 21h18M5 21V7l8-4v18m0-12h6v12M8 9v1m0 3v1m0 3v1m8-5v1m0 3v1" },
   { id: "research", label: "科研成果库", icon: "M9 3h6m-5 0v7L5 18a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-8V3M7.5 14h9" },
-];
+].map(group => ({ ...group, statsKey: group.label,
+  label: { services: "园区服务", policies: "扶持政策", companies: "企业", research: "师资与科研成果" }[group.id] }));
 const sourceLabels = {
   ecnu_faculty: "华东师大师资与院系",
   ecnu_openalex_papers: "华东师大论文 · OpenAlex",
@@ -20,6 +24,7 @@ const sourceLabels = {
   ecnu_kjc_transfer: "华东师大科技处 · 专利与成果转化",
   shanghai_policies: "扶持政策 · 科技园与上海市",
   ecnu_lens_patents: "华东师大专利 · Lens",
+  ecnu_lens_scholar: "华东师大论文 · Lens",
 };
 const statuses = {
   pending: "待审核", approved: "已通过", ignored: "已忽略",
@@ -36,41 +41,26 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const blankList = () => ({ total: 0, items: [] });
 const compare = (left, right) => JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
 
-async function jsonResponse(response, fallback = "请求失败") {
-  if (response.status === 204) return null;
-  const result = await response.json().catch(() => {
-    throw new Error(`${response.ok ? "服务器返回了无效响应" : fallback} · HTTP ${response.status}`);
-  });
-  if (!response.ok) {
-    const detail = result?.detail;
-    throw new Error(Array.isArray(detail) ? detail.map(item => item.msg).join("；") : detail || `${fallback} · HTTP ${response.status}`);
-  }
-  return result;
-}
-
-async function api(endpoint, method = "GET", body) {
-  const init = { method };
-  if (body !== undefined) {
-    init.headers = { "Content-Type": "application/json" };
-    init.body = JSON.stringify(body);
-  }
-  return jsonResponse(await fetch("/api/" + endpoint, init));
-}
-
 Vue.createApp({
   data() {
     return {
       pages, libraries, navigation: Object.entries(pages).map(([id, value]) => ({ id, ...value })),
-      page: "dashboard", schema: {}, dashboard: {}, units: [], selectedUnit: null, collapsed: {},
+      page: "dashboard", schema: {}, dashboard: {}, dashboardUnavailable: false, dashboardReadAt: "",
+      units: [], selectedUnit: null, collapsed: {}, unitPickerOpen: true,
       researchKinds: ["faculty", "patents", "papers", "projects"],
       unitTypes: ["学部", "书院", "学院", "系", "研究机构", "直属单位", "学校"],
       unitKind: "faculty", unitOffset: 0, unitRecords: blankList(), pageSize: 20, unitQuery: "", pickerQuery: "",
-      sources: [], runs: [], activeRun: null, runInfo: null, runLogs: [], polling: false, startingSources: [],
+      sources: [], sourcesReady: false, sourceTab: "plan", sourceDrafts: {}, sourceSaving: {}, sourceErrors: {},
+      sourceRevision: 0, sourceRunFilter: "", runs: [], activeRun: null, runInfo: null, runLogs: [], polling: false,
+      startingSources: [], weekdays,
       researchRefresh: {}, retryingResearch: false, sourceDefaults: {}, sourceOverrides: {}, sourceInitialOptions: {},
-      library: "services", kind: "services", query: "", review: "", reviews: ["pending", "approved", "ignored"],
-      offset: 0, records: blankList(), excelKind: "all", exportKind: "services", exportReview: "", exportScope: "all",
+      library: "services", kind: "services", query: "", searchText: "", review: "", reviews: ["pending", "approved", "ignored"],
+      offset: 0, listSize: 20, pageSizes, coreLabels, coreState: "all",
+      records: blankList(), excelKind: "all", exportKind: "services", exportReview: "", exportScope: "all",
+      exchangeTab: "import", exportFormat: "xlsx", downloading: {},
       selectedRecords: [], appliedFilter: {}, appliedKind: "", recordRequest: 0, unitScope: "all", profileState: "all",
-      paperSelectAll: false, paperTask: null, paperTaskBusy: false, paperTaskPolling: false,
+      selectAllMatches: false, recordsLoading: false, paperTask: null, paperTaskBusy: false, paperTaskPolling: false,
+      drawerStack: [], recordMode: "read", drawerOrigin: null, reviewCursor: null, confirmation: null,
       strictExport: false, reviewingBulk: false,
       importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
       importPolicy: { can_preview: false, can_write: false },
@@ -111,8 +101,25 @@ Vue.createApp({
     directoryHint() { return this.units.find(unit => unit.id === this.activeUnit?.directory_hint); },
     selectedPage() { return this.records.items.length > 0 && this.records.items.every(item => this.recordSelected(item.id)); },
     paperTaskActive() { return this.isPaperTaskActive(this.paperTask); },
-    paperSelectionCurrent() { return this.appliedKind === "papers" && compare(this.appliedFilter, this.libraryFilters()); },
-    paperSelectionCount() { return this.paperSelectAll ? this.records.total : this.selectedRecords.length; },
+    selectionCurrent() { return !this.recordsLoading && this.appliedKind === this.kind &&
+      compare(this.appliedFilter, this.libraryFilters()); },
+    selectionCount() { return this.selectAllMatches ? this.records.total : this.selectedRecords.length; },
+    visibleRuns() { return this.sourceRunFilter === "running" ? this.runs.filter(run =>
+      run.status === "running" || run.id === this.activeRun) : this.runs; },
+    filterSummary() {
+      const f = this.appliedFilter;
+      return [f.q && `“${f.q}”`, f.review && this.statusName(f.review), f.unit_scope === "academic" && "仅教学科研院系",
+        f.profile_state && f.profile_state !== "all" && ({ complete: "非空壳", bare: "空壳",
+          bare_with_outputs: "空壳且有产出", bare_no_outputs: "空壳且无产出" })[f.profile_state],
+        f.core_problem_state && f.core_problem_state !== "all" && coreLabels[f.core_problem_state]].filter(Boolean);
+    },
+    detailFields() {
+      const priority = { faculty: ["所属学院/系", "职称", "研究方向关键词", "研究方向详述", "代表性成果"],
+        papers: ["技术摘要", "解决的核心问题", "作者", "第一作者", "发表年份"] }[this.editKind] || [];
+      const fields = this.schema[this.editKind]?.fields || [];
+      const rank = name => priority.includes(name) ? priority.indexOf(name) : priority.length;
+      return [...fields].sort((a, b) => rank(a.name) - rank(b.name));
+    },
     legacyImages() {
       if (this.editKind !== "services") return [];
       const urls = String(this.draft.values?.["文档正文"] || "").split("\n")
@@ -198,12 +205,12 @@ Vue.createApp({
       if (!eligible) return 0;
       return Math.min(100, Math.round((Number(this.dashboard.covered || 0) / eligible) * 1000) / 10);
     },
-    currentPage() { return Math.floor(this.offset / this.pageSize) + 1; },
-    totalPages() { return Math.max(1, Math.ceil((this.records.total || 0) / this.pageSize)); },
+    currentPage() { return Math.floor(this.offset / this.listSize) + 1; },
+    totalPages() { return Math.max(1, Math.ceil((this.records.total || 0) / this.listSize)); },
     unitCurrentPage() { return Math.floor(this.unitOffset / this.pageSize) + 1; },
     unitTotalPages() { return Math.max(1, Math.ceil((this.unitRecords.total || 0) / this.pageSize)); },
     hasLibraryFilter() {
-      return Boolean(this.query.trim() || this.review ||
+      return Boolean(this.query.trim() || this.review || this.kind === "papers" && this.coreState !== "all" ||
         this.kind === "faculty" && (this.unitScope !== "all" || this.profileState !== "all"));
     },
     trendRange() {
@@ -219,29 +226,48 @@ Vue.createApp({
   },
   async mounted() {
     try { this.schema = await api("schema"); } catch (err) { this.error = err.message; }
-    const initial = location.hash.slice(1);
-    if (sessionStorage.getItem("workbench-paper-list") === "open") {
-      this.library = "research";
-      this.kind = "papers";
-    }
-    await this.navigate(Object.hasOwn(pages, initial) ? initial : "dashboard");
+    this.routeHash = location.hash;
+    await this.restoreRoute(this.routeHash);
     this.timer = setInterval(() => {
       if (this.page === "sources" && !document.hidden) this.loadSources();
       if (this.page === "library" && this.kind === "papers" && !document.hidden) this.loadPaperTask();
     }, 3000);
-    this.onHash = () => {
-      const page = location.hash.slice(1);
-      if (Object.hasOwn(pages, page) && page !== this.page) this.navigate(page);
+    this.onHash = async () => {
+      const requested = location.hash;
+      if (requested === this.routeHash) return;
+      if (!await this.canLeaveDialog()) {
+        history.replaceState({}, "", this.routeHash || "#dashboard");
+        return;
+      }
+      this.$refs.dialog.close();
+      this.routeHash = requested;
+      await this.restoreRoute(requested);
     };
+    this.onUnload = event => { if (this.recordDirty()) { event.preventDefault(); event.returnValue = ""; } };
     window.addEventListener("hashchange", this.onHash);
+    window.addEventListener("beforeunload", this.onUnload);
   },
   beforeUnmount() {
     clearInterval(this.timer);
     clearTimeout(this.noticeTimer);
     window.removeEventListener("hashchange", this.onHash);
+    window.removeEventListener("beforeunload", this.onUnload);
   },
   methods: {
-    sourceName(key) { return sourceLabels[key] || key; },
+    sourceName(key) { return this.sources.find(source => source.id === key)?.label ||
+      this.dashboard.source_labels?.[key] || sourceLabels[key] || "历史采集来源"; },
+    cronLabel, columnLabels,
+    readSimpleSchedule(source) { return readCron(source.cron); },
+    rowColumns(record) { return recordColumns(this.kind, record, this.unitName); },
+    cleanBatch(source) {
+      return Boolean(source.last_batch_at && source.latest_run?.finished_at === source.last_batch_at);
+    },
+    sourceSync(source) {
+      if (source.id === "ecnu_openalex_papers" && this.paperWindow(source)) {
+        return this.cleanBatch(source) ? "本批已完成，整轮尚未结束" : "整轮尚未结束";
+      }
+      return source.last_synced_at ? "完整同步 " + this.formatTime(source.last_synced_at) : "尚无完整同步记录";
+    },
     statusName(key) { return statuses[key] || key; },
     paperWindow(source) {
       const options = source.options || {};
@@ -274,24 +300,62 @@ Vue.createApp({
       clearTimeout(this.noticeTimer);
       this.noticeTimer = setTimeout(() => { this.notice = ""; }, 4400);
     },
-    async navigate(target) {
+    setAddress(hash, replace = false) {
+      if (location.hash !== hash) history[replace ? "replaceState" : "pushState"]({}, "", hash);
+      this.routeHash = hash;
+    },
+    libraryAddress() {
+      const { q, review, unit_scope, profile_state, core_problem_state } = this.libraryFilters();
+      return writeRoute("library", { kind: this.kind, q, review, unit_scope: unit_scope === "academic" ? unit_scope : "",
+        profile_state: profile_state === "all" ? "" : profile_state,
+        core_problem_state: core_problem_state === "all" ? "" : core_problem_state,
+        page: this.currentPage === 1 ? "" : this.currentPage, size: this.listSize === 20 ? "" : this.listSize });
+    },
+    async navigate(target, params = {}) {
+      const hash = target === "library" ? this.libraryAddress() : writeRoute(target, params);
+      this.setAddress(hash);
+      await this.restoreRoute(hash, params.filter);
+    },
+    async restoreRoute(hash, runFilter = "") {
+      const route = readRoute(hash);
+      const target = route.page;
       this.page = target;
-      if (location.hash !== "#" + target) history.pushState({}, "", "#" + target);
       this.error = "";
       if (target === "dashboard") await this.loadDashboard();
       if (target === "units") await this.loadUnits();
-      if (target === "sources") await this.loadSources();
-      if (target === "library") await Promise.all([
-        this.loadRecords(), this.kind === "papers" ? this.loadPaperTask() : null,
-      ]);
+      if (target === "sources") {
+        this.sourceTab = route.tab;
+        this.sourceRunFilter = runFilter;
+        if (route.run) await this.selectRun(route.run);
+        else if (route.tab === "runs") { this.activeRun = null; this.runInfo = null; this.runLogs = []; }
+        await this.loadSources();
+      }
+      if (target === "library") {
+        const { page, number, pageSize, ...filters } = route;
+        Object.assign(this, filters);
+        this.searchText = this.query;
+        this.listSize = pageSize;
+        this.offset = (number - 1) * pageSize;
+        await Promise.all([this.loadRecords(), this.kind === "papers" ? this.loadPaperTask() : null,
+          this.kind === "faculty" ? this.ensureUnits() : null]);
+      }
       if (target === "export") {
+        this.exchangeTab = route.tab;
         this.importPolicy = { can_preview: false, can_write: false };
         try { this.importPolicy = await api("import/status"); }
         catch (err) { this.error = err.message; }
       }
     },
     async loadDashboard() {
-      try { this.dashboard = await api("dashboard"); } catch (err) { this.error = err.message; }
+      if (this.page === "dashboard") this.error = "";
+      try {
+        this.dashboard = await api("dashboard");
+        this.dashboardUnavailable = false;
+        this.dashboardReadAt = new Date().toISOString();
+      } catch (err) {
+        this.dashboardUnavailable = true;
+        this.error = err.message;
+      }
     },
     async seedExample() {
       try {
@@ -326,7 +390,10 @@ Vue.createApp({
         }
       } catch (err) { this.error = err.message; }
     },
-    selectUnit(id) { this.selectedUnit = id; this.unitOffset = 0; this.unitRecords = blankList(); this.loadUnitRecords(); },
+    selectUnit(id) {
+      this.selectedUnit = id; this.unitOffset = 0; this.unitRecords = blankList();
+      this.unitPickerOpen = false; this.loadUnitRecords();
+    },
     chooseUnitKind(kind) { this.unitKind = kind; this.unitOffset = 0; this.unitRecords = blankList(); this.loadUnitRecords(); },
     turnUnit(direction) { this.unitOffset = Math.max(0, this.unitOffset + direction * this.pageSize); this.loadUnitRecords(); },
     toggleBranch(id) { this.collapsed[id] = !this.collapsed[id]; },
@@ -341,8 +408,18 @@ Vue.createApp({
     isFieldLocked(name) { return Boolean(this.original?.locked_fields?.includes(name)); },
     lockedFieldCount(item) { return (item.locked_fields || []).filter(k => !k.startsWith("@")).length; },
     clearLibraryFilters() {
-      this.query = ""; this.review = ""; this.unitScope = "all"; this.profileState = "all";
-      this.offset = 0; this.loadRecords();
+      this.query = ""; this.searchText = ""; this.review = ""; this.unitScope = "all"; this.profileState = "all"; this.coreState = "all";
+      this.applyFilters();
+    },
+    async ensureUnits() {
+      if (this.units.length) return;
+      try { this.units = await api("units"); } catch (err) { this.error = err.message; }
+    },
+    applyFilters() { this.offset = 0; return this.loadRecords("push"); },
+    searchLibrary() { this.query = this.searchText.trim(); return this.applyFilters(); },
+    changeListPage(direction) {
+      this.offset = Math.max(0, this.offset + direction * this.listSize);
+      return this.loadRecords("push");
     },
     async toggleUnit() {
       try {
@@ -354,12 +431,43 @@ Vue.createApp({
     async loadSources() {
       if (this.polling) return;
       this.polling = true;
+      const revision = this.sourceRevision;
       try {
-        [this.sources, this.runs, this.researchRefresh] = await Promise.all([api("sources"), api("runs"), api("research-refresh")]);
-        if (!this.activeRun && this.runs.length) this.activeRun = this.runs[0].id;
-        if (this.activeRun) await this.loadLogs(this.activeRun);
+        const [sources, runs, refresh] = await Promise.all([api("sources"), api("runs"), api("research-refresh")]);
+        if (revision === this.sourceRevision) this.sources = sources;
+        this.sourcesReady = true;
+        this.runs = this.sourceRunFilter === "running"
+          ? [...new Map([...sources.map(source => source.latest_run).filter(run => run?.status === "running"), ...runs]
+            .map(run => [run.id, run])).values()] : runs;
+        this.researchRefresh = refresh;
+        if (this.sourceTab === "runs" && this.activeRun) await this.loadLogs(this.activeRun);
       } catch (err) { this.error = err.message; }
       finally { this.polling = false; }
+    },
+    openPlanEditor(source) {
+      if (this.sourceSaving[source.id]) return;
+      if (this.sourceDrafts[source.id]) { delete this.sourceDrafts[source.id]; return; }
+      const values = readCron(source.cron);
+      this.sourceErrors[source.id] = "";
+      this.sourceDrafts[source.id] = values || { frequency: "custom", weekday: 1, time: "04:00" };
+    },
+    updateSource(source) {
+      this.sourceRevision++;
+      this.sources = this.sources.map(item => item.id === source.id ? { ...item, ...source } : item);
+    },
+    async savePlan(source, enabled, edited = false) {
+      const id = source.id;
+      if (this.sourceSaving[id]) return;
+      this.sourceSaving[id] = true;
+      this.sourceErrors[id] = "";
+      try {
+        const sourceDraft = this.sourceDrafts[id];
+        const cron = edited && sourceDraft.frequency !== "custom" ? writeCron(sourceDraft) : source.cron;
+        const response = await api("sources/" + id, "PATCH", { enabled, cron });
+        this.updateSource(response);
+        if (edited) delete this.sourceDrafts[id];
+      } catch (err) { this.sourceErrors[id] = err.message; }
+      finally { this.sourceSaving[id] = false; }
     },
     async retryResearch() {
       this.retryingResearch = true;
@@ -391,14 +499,9 @@ Vue.createApp({
       try { await this.loadLogs(id); } catch (err) { this.error = err.message; }
     },
     async openRun(id) {
-      await this.selectRun(id);
-      await this.navigate("sources");
+      await this.navigate("sources", { tab: "runs", run: id });
     },
     isRunning(key) { return this.startingSources.includes(key) || this.sources.some(source => source.id === key && source.running); },
-    sourceRunStatus(key) {
-      const run = this.runs.find(item => item.source_id === key);
-      return this.statusName(this.isRunning(key) && run?.status !== "running" ? "running" : this.runStatus(run)) || "—";
-    },
     async cancelRun() {
       if (!this.runInfo || this.runInfo.cancel_requested_at) return;
       try {
@@ -424,54 +527,63 @@ Vue.createApp({
     async openLibrary(group) {
       this.library = group;
       this.kind = group === "research" ? "faculty" : group;
-      sessionStorage.removeItem("workbench-paper-list");
-      this.query = ""; this.review = ""; this.offset = 0; this.records = blankList();
-      this.appliedKind = "";
+      this.resetList();
       await this.navigate("library");
     },
     chooseLibrary(group) { this.openLibrary(group); },
     chooseKind(kind) {
-      this.kind = kind; this.query = ""; this.offset = 0; this.records = blankList(); this.appliedKind = "";
-      if (kind === "papers") {
-        sessionStorage.setItem("workbench-paper-list", "open");
-        this.loadPaperTask();
-      } else sessionStorage.removeItem("workbench-paper-list");
-      this.loadRecords();
+      this.kind = kind;
+      this.resetList();
+      this.navigate("library");
+    },
+    resetList() {
+      Object.assign(this, { query: "", searchText: "", review: "", offset: 0, unitScope: "all", profileState: "all", coreState: "all",
+        records: blankList(), appliedKind: "" });
+      this.clearSelection();
+    },
+    clearSelection() {
+      this.selectedRecords = [];
+      this.selectAllMatches = false;
     },
     libraryFilters() {
-      const filters = { q: this.query, review: this.review };
+      const filters = { q: this.query.trim(), review: this.review };
       if (this.kind === "faculty") {
         filters.unit_scope = this.unitScope;
         filters.profile_state = this.profileState;
       }
+      if (this.kind === "papers") filters.core_problem_state = this.coreState;
       return filters;
     },
-    recordPosition() { return JSON.stringify([this.kind, this.libraryFilters(), this.offset]); },
-    async loadRecords() {
+    recordPosition() { return JSON.stringify([this.kind, this.libraryFilters(), this.offset, this.listSize]); },
+    async loadRecords(address = "replace") {
       const requested = this.recordPosition();
       const request = ++this.recordRequest;
       const filters = this.libraryFilters();
+      const sameScope = this.appliedKind === this.kind && compare(this.appliedFilter, filters);
+      if (!sameScope) this.clearSelection();
+      this.recordsLoading = true;
       try {
         const result = await api("records/" + this.kind + "?" + new URLSearchParams({
-          ...filters, limit: this.pageSize, offset: this.offset,
+          ...filters, limit: this.listSize, offset: this.offset,
         }));
         if (request === this.recordRequest && requested === this.recordPosition()) {
-          if (result.total > 0 && !result.items.length && this.offset > 0) {
-            this.offset = Math.max(0, Math.floor((result.total - 1) / this.pageSize) * this.pageSize);
-            await this.loadRecords();
+          if (!result.items.length && this.offset > 0) {
+            this.offset = Math.max(0, Math.floor((result.total - 1) / this.listSize) * this.listSize);
+            await this.loadRecords(address);
             return;
           }
           this.records = result;
-          if (this.kind !== "papers" || !this.paperSelectionCurrent) {
-            this.selectedRecords = [];
-            this.paperSelectAll = false;
-          }
           this.appliedFilter = filters;
           this.appliedKind = this.kind;
+          if (this.page === "library") this.setAddress(this.libraryAddress(), address === "replace");
         }
-      } catch (err) { if (request === this.recordRequest) this.error = err.message; }
+      } catch (err) {
+        if (request === this.recordRequest) { this.appliedKind = ""; this.error = err.message; }
+      } finally {
+        if (request === this.recordRequest) this.recordsLoading = false;
+      }
     },
-    recordSelected(id) { return (this.kind === "papers" && this.paperSelectAll) || this.selectedRecords.includes(id); },
+    recordSelected(id) { return this.selectAllMatches || this.selectedRecords.includes(id); },
     selectRecord(id, checked) {
       this.selectedRecords = checked ? [...this.selectedRecords, id] : this.selectedRecords.filter(value => value !== id);
     },
@@ -499,15 +611,14 @@ Vue.createApp({
       } finally { this.paperTaskPolling = false; }
     },
     async startPaperTask() {
-      const count = this.paperSelectionCount;
-      if (this.kind !== "papers" || !this.paperSelectionCurrent || this.paperTaskActive || this.paperTaskBusy || !count) return;
-      if (!confirm(`将处理 ${count} 篇论文，覆盖已有的「解决的核心问题」。没有技术摘要的论文会自动跳过。继续？`)) return;
+      const count = this.selectionCount;
+      if (this.kind !== "papers" || !this.selectionCurrent || this.paperTaskActive || this.paperTaskBusy || !count) return;
+      if (!await this.askConfirm("提取核心问题", `将处理 ${count} 篇论文并覆盖已有核心问题，包括已人工保护的核心问题。没有技术摘要的论文会自动跳过。`, "开始提取")) return;
       this.paperTaskBusy = true;
       try {
-        const scope = this.paperSelectAll ? { filtered: true, ...this.appliedFilter } : { ids: this.selectedRecords };
+        const scope = this.selectAllMatches ? { filtered: true, ...this.appliedFilter } : { ids: this.selectedRecords };
         await this.updatePaperTask(await api("enrich/papers/jobs", "POST", scope));
-        this.selectedRecords = [];
-        this.paperSelectAll = false;
+        this.clearSelection();
       } catch (err) { this.error = err.message; }
       finally { this.paperTaskBusy = false; }
     },
@@ -518,17 +629,17 @@ Vue.createApp({
       catch (err) { this.error = err.message; }
       finally { this.paperTaskBusy = false; }
     },
-    async bulkReview(target, filtered = false) {
-      if (this.reviewingBulk) return;
-      const count = filtered ? this.records.total : this.selectedRecords.length;
-      if (!count || !confirm(`将${filtered ? "当前筛选的" : "选中的"} ${count} 条记录设为「${this.statusName(target)}」？`)) return;
+    async bulkReview(target) {
+      if (this.reviewingBulk || !this.selectionCurrent) return;
+      const filtered = this.selectAllMatches;
+      const count = this.selectionCount;
+      if (!count || !await this.askConfirm("批量审核",
+        `将${filtered ? "当前筛选的" : "选中的"} ${count} 条记录设为「${this.statusName(target)}」。`, "确认更新")) return;
       this.reviewingBulk = true;
       try {
         const body = filtered ? { target, filtered, ...this.appliedFilter } : { target, ids: this.selectedRecords };
         const result = await api("records/" + this.kind + "/batch-review", "POST", body);
-        this.offset = 0;
-        this.selectedRecords = [];
-        this.paperSelectAll = false;
+        this.clearSelection();
         await this.loadRecords();
         this.showNotice(`已更新 ${result.updated} 条记录`);
       } catch (err) { this.error = err.message; }
@@ -546,8 +657,49 @@ Vue.createApp({
       await this.$nextTick();
       if (!this.$refs.dialog.open) this.$refs.dialog.showModal();
     },
-    closeDialog() { this.modal = ""; this.modalError = ""; this.editingId = null; },
-    async openRecord(record, kind = this.kind) {
+    askConfirm(title, message, action, cancel = "取消") {
+      if (this.confirmation) return Promise.resolve(false);
+      return new Promise(resolve => {
+        this.confirmation = { title, message, action, cancel, resolve, origin: document.activeElement };
+        this.$nextTick(() => this.$refs.confirmDialog.showModal());
+      });
+    },
+    answerConfirm(accepted) { this.$refs.confirmDialog.close(accepted ? "accept" : "cancel"); },
+    finishConfirm(event) {
+      const confirmation = this.confirmation;
+      this.confirmation = null;
+      confirmation?.origin?.focus();
+      confirmation?.resolve(event.target.returnValue === "accept");
+    },
+    recordDirty() {
+      return this.modal === "record" && this.recordMode === "edit" && !compare(this.draft, this.initialDraft);
+    },
+    async canLeaveDialog() {
+      if (this.uploading || this.saving) return false;
+      return !this.recordDirty() || await this.askConfirm("放弃未保存的修改？",
+        "离开后这次修改将被丢弃。", "放弃修改", "继续编辑");
+    },
+    async requestClose() {
+      if (await this.canLeaveDialog()) this.$refs.dialog.close();
+    },
+    closeDialog() {
+      if (this.$refs.dialog.open) return;
+      const origin = this.drawerOrigin;
+      this.modal = ""; this.modalError = ""; this.editingId = null;
+      this.drawerStack = []; this.drawerOrigin = null; this.reviewCursor = null;
+      if (origin) this.$nextTick(() => {
+        if (origin.isConnected && ["library", "units"].includes(this.page)) origin.focus();
+        else if (this.page === "library") document.getElementById("query")?.focus({ preventScroll: true });
+      });
+    },
+    async openRecord(record, kind = this.kind, mode = "read", fromList = false) {
+      this.drawerOrigin = document.activeElement;
+      this.drawerStack = [];
+      this.reviewCursor = fromList ? { kind, filters: { ...this.appliedFilter } } : null;
+      await this.showRecord(record, kind, mode);
+    },
+    async showRecord(record, kind, mode = "read") {
+      this.recordMode = record ? mode : "edit";
       this.editKind = kind;
       this.editingId = record?.id || null;
       this.original = record ? clone(record) : null;
@@ -563,17 +715,19 @@ Vue.createApp({
         this.draft.org_unit_ids = clone(record?.org_unit_ids || []);
         delete this.draft.org_unit_id;
       }
-      if (this.researchKinds.includes(kind) && !this.units.length) {
-        try { this.units = await api("units"); } catch (err) { this.error = err.message; }
-      }
-      await this.showDialog("record", (record ? "编辑" : "新增") + this.schema[kind].label + "条目");
+      this.initialDraft = clone(this.draft);
+      if (this.researchKinds.includes(kind)) await this.ensureUnits();
+      await this.showDialog("record", record?.values[this.schema[kind].title] || "新增" + this.schema[kind].label);
+      this.$refs.dialog.querySelector(".dialog-body")?.scrollTo(0, 0);
+      this.$refs.dialog.querySelector("h2")?.focus({ preventScroll: true });
       if (record) {
+        const original = this.original;
         const targets = { faculty: ["papers", "patents"], papers: ["faculty"], patents: ["faculty"] };
         for (const target of targets[kind] || []) this.loadRelated(target);
         try {
           const files = await api("records/" + kind + "/" + record.id + "/attachments");
-          if (this.editingId === record.id && this.editKind === kind) this.originals = files;
-        } catch (err) { if (this.editingId === record.id) this.modalError = err.message; }
+          if (this.original === original && this.modal === "record") this.originals = files;
+        } catch (err) { if (this.original === original && this.modal === "record") this.modalError = err.message; }
       }
     },
     async loadRelated(target, offset = 0) {
@@ -593,12 +747,56 @@ Vue.createApp({
     },
     async openRelated(relatedKind, row) {
       const original = this.original;
-      const { expected_updated_at, values, ...meta } = this.recordChanges();
-      if ((Object.keys(values).length || Object.keys(meta).length) && !confirm("切换记录会放弃未保存的修改，继续吗？")) return;
+      if (!await this.canLeaveDialog()) return;
       try {
         const record = await api(`records/${relatedKind}/${row.id}`);
-        if (this.modal === "record" && this.original === original) await this.openRecord(record, relatedKind);
+        if (this.modal === "record" && this.original === original) {
+          this.drawerStack.push({ kind: this.editKind, id: this.editingId,
+            title: this.modalTitle, scroll: this.$refs.dialog.querySelector(".dialog-body")?.scrollTop });
+          await this.showRecord(record, relatedKind);
+        }
       } catch (err) { if (this.original === original) this.related[relatedKind].error = err.message; }
+    },
+    async backInDrawer() {
+      if (!await this.canLeaveDialog()) return;
+      const entry = this.drawerStack.at(-1);
+      if (!entry) return;
+      try {
+        const record = await api(`records/${entry.kind}/${entry.id}`);
+        if (this.drawerStack.at(-1) !== entry || this.modal !== "record") return;
+        this.drawerStack.pop();
+        await this.showRecord(record, entry.kind);
+        this.$refs.dialog.querySelector(".dialog-body")?.scrollTo(0, entry.scroll || 0);
+      } catch (err) { this.modalError = err.message; }
+    },
+    async reviewNext(approve) {
+      if (this.saving || !this.reviewCursor || this.drawerStack.length || this.original?.review_status !== "pending") return;
+      this.saving = true;
+      this.modalError = "";
+      try {
+        const { kind, filters } = this.reviewCursor;
+        const current = this.original;
+        const result = await api(`records/${kind}?` + new URLSearchParams({
+          ...filters, review: "pending", after_id: current.id, limit: 1,
+        }));
+        if (approve) {
+          await api(`records/${kind}/${current.id}`, "PATCH", {
+            review_status: "approved", expected_updated_at: current.updated_at,
+          });
+          await this.loadRecords();
+        }
+        if (result.items.length) {
+          await this.showRecord(result.items[0], kind);
+        } else {
+          this.$refs.dialog.close();
+          this.showNotice(approve ? "已通过，后面没有待审核记录" : "后面没有待审核记录");
+        }
+      } catch (err) { this.modalError = err.message; }
+      finally { this.saving = false; }
+    },
+    async editPaperSample(sample) {
+      try { await this.openRecord(await api("records/papers/" + sample.id), "papers", "edit"); }
+      catch (err) { this.error = err.message; }
     },
     relationEvidence(value) {
       return { orcid: "ORCID", email: "署名邮箱", profile_doi: "教师主页成果 DOI",
@@ -674,6 +872,7 @@ Vue.createApp({
           for (const field of ["原始文件名", "政策附件"]) {
             if (Object.hasOwn(result.record.values, field) && compare(this.original.values[field], this.draft.values[field])) {
               this.draft.values[field] = result.record.values[field];
+              this.initialDraft.values[field] = result.record.values[field];
             }
           }
           this.original = result.record;
@@ -696,7 +895,7 @@ Vue.createApp({
     async removeRecord() {
       const blockRecrawl = !this.allowRecrawl;
       const detail = blockRecrawl ? "后续采集将跳过这条记录。" : "后续采集可重新入库。";
-      if (this.saving || this.uploading || !confirm("删除这条记录及其原件引用。" + detail + "继续？")) return;
+      if (this.saving || this.uploading || !await this.askConfirm("删除条目", "将删除记录及其原件引用。" + detail, "删除")) return;
       this.saving = true;
       try {
         await api(`records/${this.editKind}/${this.editingId}?` + new URLSearchParams({
@@ -705,7 +904,7 @@ Vue.createApp({
         }), "DELETE");
         this.$refs.dialog.close();
         if (this.page === "units") await this.loadUnitRecords();
-        if (this.page === "library") { this.offset = 0; await this.loadRecords(); }
+        if (this.page === "library") await this.loadRecords();
         this.showNotice("记录已删除");
       } catch (err) { this.modalError = err.message; }
       finally { this.saving = false; }
@@ -750,10 +949,15 @@ Vue.createApp({
         const existing = this.editingId;
         const mode = this.modal;
         const routes = { unit: "units", record: "records/" + this.editKind, source: "sources" };
-        await api(routes[mode] + (existing ? "/" + existing : ""), existing ? "PATCH" : "POST",
+        const saved = await api(routes[mode] + (existing ? "/" + existing : ""), existing ? "PATCH" : "POST",
                   mode === "record" ? this.recordChanges() : mode === "source" ? this.sourceChanges() : this.draft);
-        this.$refs.dialog.close();
-        if (mode === "source") await this.loadSources();
+        if (mode === "record") await this.showRecord(saved, this.editKind);
+        else this.$refs.dialog.close();
+        if (mode === "source") {
+          this.updateSource(saved);
+          delete this.sourceDrafts[existing];
+          await this.loadSources();
+        }
         if (mode === "unit" || this.page === "units") await this.loadUnits();
         if (this.page === "library") await this.loadRecords();
         this.showNotice("已保存");
@@ -761,7 +965,7 @@ Vue.createApp({
       finally { this.saving = false; }
     },
     async deleteUnit() {
-      if (this.saving || !confirm("将从院系目录移除此节点。继续？")) return;
+      if (this.saving || !await this.askConfirm("删除院系", "将从院系目录移除此节点。", "删除")) return;
       this.saving = true;
       try {
         await api("units/" + this.editingId, "DELETE");
@@ -803,33 +1007,31 @@ Vue.createApp({
         this.importBusy = false;
       }
     },
-    async download(path, currentFaculty = false) {
-      if (currentFaculty && this.appliedKind !== "faculty") return;
+    async download(path, currentList = false) {
+      const key = currentList ? "list" : "export";
+      if (this.downloading[key] || currentList && !this.selectionCurrent) return;
+      this.downloading[key] = true;
       this.error = "";
       try {
-        const filters = currentFaculty ? { ...this.appliedFilter, kind: "faculty" } : { review: this.exportReview };
-        if (path === "xlsx" && !currentFaculty) filters.kind = this.excelKind;
+        const filters = currentList ? { ...this.appliedFilter, kind: this.kind } : { review: this.exportReview };
+        if (path === "xlsx" && !currentList) filters.kind = this.excelKind;
         if (path === "bundle") filters.scope = this.exportScope;
         if (path === "xlsx" || path === "bundle") {
-          if (this.strictExport) filters.strict = "true";
+          if (!currentList && this.strictExport) filters.strict = "true";
         }
-        const response = await fetch("/api/export/" + path + "?" + new URLSearchParams(filters));
-        if (!response.ok) {
-          const { detail } = await response.json().catch(() => ({}));
-          throw new Error(Array.isArray(detail) ? detail.map(item => item.msg).join("；")
-            : detail || ("导出失败 · HTTP " + response.status));
-        }
-        const blob = await response.blob(), link = document.createElement("a");
-        const encodedName = response.headers.get("content-disposition")?.split("UTF-8''")[1];
-        link.download = encodedName ? decodeURIComponent(encodedName) : "export";
-        link.href = URL.createObjectURL(blob);
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-        const truncated = Number(response.headers.get("X-Truncated-Records") || 0);
+        const truncated = await downloadFile("export/" + path, filters);
         if (truncated) this.showNotice(path === "bundle"
           ? `${truncated} 条记录的 Excel 文本已截断，包内有完整 JSONL。`
           : `${truncated} 条记录含超长文本，完整内容可从 JSONL 或 ZIP 取得。`);
       } catch (err) { this.error = err.message; }
+      finally { this.downloading[key] = false; }
+    },
+    async downloadTemplate() {
+      if (this.downloading.template) return;
+      this.downloading.template = true;
+      try { await downloadFile("import/template"); }
+      catch (err) { this.error = err.message; }
+      finally { this.downloading.template = false; }
     },
   },
 }).mount("#app");

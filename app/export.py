@@ -180,7 +180,7 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
     return len(affected)
 
 def excel_file(db, review, *, strict=False, with_count=False, school=False, kind=None,
-               query="", unit_scope="all", profile_state="all"):
+               query="", unit_scope="all", profile_state="all", core_problem_state="all"):
     target = BytesIO()
     kinds = SCHOOL_KINDS if kind == "research" or school and kind is None else None
     if kind not in (None, "all", "research"):
@@ -188,10 +188,11 @@ def excel_file(db, review, *, strict=False, with_count=False, school=False, kind
             raise ValueError("无法识别 Excel 导出类别")
         kinds = (kind,)
     filters = ()
-    if query or unit_scope != "all" or profile_state != "all":
-        if kind != "faculty":
-            raise ValueError("师资筛选仅用于单独导出师资")
-        filters = record_filters(records["faculty"], query, None, unit_scope=unit_scope, profile_state=profile_state)
+    if query or unit_scope != "all" or profile_state != "all" or core_problem_state != "all":
+        if kind not in SPECS:
+            raise ValueError("搜索和筛选须指定单独导出的类别")
+        filters = record_filters(records[kind], query, None, unit_scope=unit_scope, profile_state=profile_state,
+                                 core_problem_state=core_problem_state)
     with db.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
         count = save_excel(conn, review, target, strict, kinds_filter=kinds, compact=kind is not None, filters=filters)

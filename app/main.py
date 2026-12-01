@@ -126,6 +126,7 @@ class BulkReviewForm(BaseModel):
     review: str | None = None
     unit_scope: str = "all"
     profile_state: str = "all"
+    core_problem_state: str = "all"
 
 
 class EnrichForm(BaseModel):
@@ -142,6 +143,7 @@ class PaperEnrichmentForm(BaseModel):
     filtered: bool = False
     q: str = ""
     review: str | None = None
+    core_problem_state: str = "all"
 
 
 class RestoreTombstoneForm(BaseModel):
@@ -251,6 +253,10 @@ def create_app(db_path=None):
             faculty = records["faculty"]
             covered = conn.scalar(select(func.count(distinct(faculty.c.org_unit_id))).where(faculty.c.org_unit_id.in_(eligible)))
             recent = [dict(row) for row in conn.execute(select(runs).order_by(runs.c.id.desc()).limit(6)).mappings()]
+            running_runs = conn.scalar(select(func.count()).select_from(runs).where(runs.c.status == "running"))
+            source_labels = {source_id: label for source_id, label in conn.execute(select(sources.c.id, sources.c.label))}
+            schedule_enabled = conn.scalar(select(func.count()).select_from(sources).where(
+                sources.c.id.in_(COLLECTORS), sources.c.enabled))
             lower_bound = (today - timedelta(days=8)).isoformat()
             for row in conn.execute(select(runs).where(runs.c.finished_at >= lower_bound)).mappings():
                 key = datetime.fromisoformat(row["finished_at"]).astimezone(tz).date().isoformat()
@@ -258,7 +264,13 @@ def create_app(db_path=None):
                     for metric in trend[key]:
                         trend[key][metric] += row[metric]
             cache_count = conn.scalar(select(func.count()).select_from(snapshots))
+        task = app.state.paper_enrichment.snapshot()
         return {"groups": {name: sum(count[kind] for kind in kinds) for name, kinds in GROUPS.items()},
+                "source_labels": source_labels, "schedule_enabled": schedule_enabled, "schedule_total": len(COLLECTORS),
+                "running_runs": running_runs, "recent_failed": [row["id"] for row in recent
+                    if row["status"] == "failed" or row["failed"]],
+                "research_refresh": refresh_status(db)["status"],
+                "paper_task": {key: task[key] for key in ("status", "total", "processed", "failed")} if task else None,
                 "units": sum(row["type"] != "学校" for row in nodes), "eligible": len(eligible), "covered": covered,
                 "snapshots": cache_count,
                 "recent": recent, "trend": [{"date": day, **values} for day, values in trend.items()]}
@@ -325,8 +337,12 @@ def create_app(db_path=None):
     def get_sources():
         scheduler = app.state.scheduler
         with app.state.db.engine.connect() as conn:
+            latest_ids = select(func.max(runs.c.id)).group_by(runs.c.source_id)
+            latest = {row["source_id"]: dict(row) for row in conn.execute(
+                select(runs).where(runs.c.id.in_(latest_ids))).mappings()}
             active = set(conn.scalars(select(runs.c.source_id).where(runs.c.status == "running")))
-        return [app.state.db.source(key) | {"next_run": scheduler.next_run(key), "running": key in active}
+        return [app.state.db.source(key) | {"next_run": scheduler.next_run(key), "running": key in active,
+                                          "latest_run": latest.get(key)}
                 for key in COLLECTORS]
 
     @app.patch("/api/sources/{source_id}")
@@ -395,12 +411,14 @@ def create_app(db_path=None):
     @app.get("/api/records/{kind}")
     def get_records(kind: str, q: str = "", review: str | None = None, unit_id: int | None = None,
                     limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
-                    unit_scope: str = "all", profile_state: str = "all"):
+                    unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all",
+                    after_id: int | None = Query(None, gt=0)):
         ensure_kind(kind)
         db = app.state.db
         found = descendants(units(db), unit_id) if unit_id is not None else None
         return list_records(db, kind, query=q.strip(), review=filter_review(review), unit_ids=found,
                             limit=limit, offset=offset, unit_scope=unit_scope, profile_state=profile_state,
+                            core_problem_state=core_problem_state, after_id=after_id,
                             platform=kind == "faculty" and unit_id is not None and unit_id in research_platform_units(db))
 
     @app.post("/api/records/{kind}", status_code=201)
@@ -438,7 +456,7 @@ def create_app(db_path=None):
             raise ValueError("请选择记录或明确使用当前筛选条件")
         return {"updated": batch_review(app.state.db, kind, form.target, ids=form.ids,
                     query=form.q.strip(), review=filter_review(form.review), unit_scope=form.unit_scope,
-                    profile_state=form.profile_state)}
+                    profile_state=form.profile_state, core_problem_state=form.core_problem_state)}
 
     @app.post("/api/enrich/{kind}")
     def enrich_data(kind: str, form: EnrichForm):
@@ -449,7 +467,8 @@ def create_app(db_path=None):
         if form.filtered == (form.ids is not None) or form.ids is not None and (
                 not form.ids or any(record_id <= 0 for record_id in form.ids)):
             raise ValueError("请选择论文或明确使用当前筛选条件")
-        return app.state.paper_enrichment.start(ids=form.ids, query=form.q.strip(), review=filter_review(form.review))
+        return app.state.paper_enrichment.start(ids=form.ids, query=form.q.strip(), review=filter_review(form.review),
+                                                core_problem_state=form.core_problem_state)
 
     @app.get("/api/enrich/papers/jobs/current")
     def get_paper_enrichment():
@@ -528,13 +547,13 @@ def create_app(db_path=None):
 
     @app.get("/api/export/xlsx")
     def export_xlsx(review: str | None = None, strict: bool = False, scope: str = "all", kind: str | None = None,
-                    q: str = "", unit_scope: str = "all", profile_state: str = "all"):
+                    q: str = "", unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all"):
         school = school_scope(scope)
         if kind is not None and kind not in EXCEL_NAMES:
             raise ValueError("无法识别 Excel 导出类别")
         payload, count = excel_file(app.state.db, filter_review(review), strict=strict, with_count=True,
                                     school=school, kind=kind, query=q.strip(), unit_scope=unit_scope,
-                                    profile_state=profile_state)
+                                    profile_state=profile_state, core_problem_state=core_problem_state)
         filename = EXCEL_NAMES[kind] if kind else SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME
         return Response(payload, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers=attachment(filename) | {"X-Truncated-Records": str(count)})

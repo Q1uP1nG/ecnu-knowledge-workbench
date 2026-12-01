@@ -544,7 +544,7 @@ def faculty_filters(unit_scope, profile_state):
     return filters
 
 
-def record_filters(table, query, review, *, unit_scope="all", profile_state="all"):
+def record_filters(table, query, review, *, unit_scope="all", profile_state="all", core_problem_state="all"):
     filters = []
     if query:
         filters.append(cast(table.c["values"], String).contains(query, autoescape=True))
@@ -554,6 +554,16 @@ def record_filters(table, query, review, *, unit_scope="all", profile_state="all
         if table is not records["faculty"]:
             raise ValueError("院系范围和画像状态仅用于师资")
         filters.extend(faculty_filters(unit_scope, profile_state))
+    if core_problem_state != "all":
+        if table is not records["papers"]:
+            raise ValueError("核心问题状态仅用于论文")
+        empty = blank_field(table, "解决的核心问题")
+        no_abstract = blank_field(table, "技术摘要")
+        states = {"filled": ~empty, "pending": and_(empty, ~no_abstract),
+                  "no_abstract": and_(empty, no_abstract)}
+        if core_problem_state not in states:
+            raise ValueError("无法识别核心问题状态")
+        filters.append(states[core_problem_state])
     return filters
 
 
@@ -583,10 +593,17 @@ def platform_scholars(unit_ids):
 
 
 def list_records(db, kind, *, query="", review=None, unit_ids=None, limit=25, offset=0,
-                 unit_scope="all", profile_state="all", platform=False):
+                 unit_scope="all", profile_state="all", platform=False, core_problem_state="all", after_id=None):
     table = records[kind]
-    filters = record_filters(table, query, review, unit_scope=unit_scope, profile_state=profile_state)
+    filters = record_filters(table, query, review, unit_scope=unit_scope, profile_state=profile_state,
+                             core_problem_state=core_problem_state)
     with db.engine.connect() as conn:
+        if after_id is not None:
+            stamp = conn.scalar(select(table.c.updated_at).where(table.c.id == after_id))
+            if stamp is None:
+                raise NotFound("当前记录已删除，请刷新列表")
+            filters.append(or_(table.c.updated_at < stamp,
+                               and_(table.c.updated_at == stamp, table.c.id < after_id)))
         aggregated = False
         if unit_ids is not None:
             match = table.c.org_unit_id.in_(unit_ids)
@@ -603,10 +620,11 @@ def list_records(db, kind, *, query="", review=None, unit_ids=None, limit=25, of
         return result | {"platform_scholars": True} if aggregated else result
 
 
-def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scope="all", profile_state="all"):
+def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scope="all", profile_state="all",
+                 core_problem_state="all"):
     table = records[kind]
     filters = [table.c.id.in_(ids)] if ids is not None else record_filters(
-        table, query, review, unit_scope=unit_scope, profile_state=profile_state)
+        table, query, review, unit_scope=unit_scope, profile_state=profile_state, core_problem_state=core_problem_state)
     with db.write() as conn:
         result = conn.execute(update(table).where(table.c.review_status != target, *filters).values(
             review_status=target, updated_at=now()))

@@ -12,11 +12,11 @@ import httpx
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 
 from app.collectors.base import FetchError
 from app.collectors.faculty import FacultyCollector
-from app.db import Database, attachments, paper_faculty, paper_org, patent_faculty, records, tombstones
+from app.db import Database, attachments, now, paper_faculty, paper_org, patent_faculty, records, runs, tombstones
 from app.demo import seed
 from app.enrich import LOCAL_NOTE, PAPER_FIELD, enrich_records, useful_tags
 from app.export import MAX_DATA_ROW_HEIGHT, excel_file
@@ -453,6 +453,8 @@ class SchoolCompletion(unittest.TestCase):
                 release.set()
             result = self.wait_paper_task(client, lambda job: job["status"] == "partial")
             self.assertEqual((result["processed"], result["updated"], result["skipped"], result["failed"]), (5, 2, 2, 1))
+            self.assertEqual([sample["id"] for sample in result["samples"]], [good, later])
+            self.assertEqual(result["samples"][0]["core_problem"], "专题% 第一篇？")
             expected = {chosen: "单独勾选？", good: "专题% 第一篇？", later: "专题% 最后一篇？"}
             for record_id, question in expected.items():
                 self.assertEqual(client.get(f"/api/records/papers/{record_id}").json()["values"][PAPER_FIELD], question)
@@ -492,6 +494,7 @@ class SchoolCompletion(unittest.TestCase):
                 release.set()
             result = self.wait_paper_task(client, lambda job: job["status"] == "cancelled")
             self.assertEqual((result["total"], result["processed"], result["updated"]), (2, 1, 1))
+            self.assertEqual([sample["id"] for sample in result["samples"]], [first])
             self.assertEqual(model.return_value.enrich.call_count, 1)
             self.assertEqual(client.get(f"/api/records/papers/{first}").json()["values"][PAPER_FIELD], "结果？")
             self.assertFalse(client.get(f"/api/records/papers/{second}").json()["values"].get(PAPER_FIELD))
@@ -507,6 +510,76 @@ class SchoolCompletion(unittest.TestCase):
             self.assertEqual(response.status_code, 422)
             self.assertIn("LLM_API_KEY", response.json()["detail"])
             self.assertIsNone(client.get("/api/enrich/papers/jobs/current").json())
+
+    def test_core_problem_scope_is_shared_by_list_review_export_and_model_job(self):
+        pending = [self.add_paper(f"检验范围 待提取{i}") for i in range(5)]
+        filled = self.add_paper("检验范围 已填", question="旧结果？")
+        no_abstract = self.add_paper("检验范围 缺摘要", abstract=None)
+        filters = {"q": "检验范围", "review": "pending", "core_problem_state": "pending"}
+        with patch("app.enrich.LLMEnricher") as model, TestClient(create_app(self.path)) as client:
+            model.return_value.enrich.return_value = {PAPER_FIELD: "新问题？"}
+            self.assertCountEqual([row["id"] for row in client.get("/api/records/papers", params=filters).json()["items"]],
+                                  pending)
+            for state, record_id in (("filled", filled), ("no_abstract", no_abstract)):
+                result = client.get("/api/records/papers", params=filters | {"core_problem_state": state}).json()
+                self.assertEqual([row["id"] for row in result["items"]], [record_id])
+            response = client.get("/api/export/xlsx", params=filters | {"kind": "papers"})
+            self.assertEqual(response.status_code, 200)
+            workbook = load_workbook(BytesIO(response.content), read_only=True)
+            try:
+                rows = list(workbook.active.values)
+                title_column = rows[1].index("论文标题")
+                self.assertCountEqual([row[title_column] for row in rows[2:]], [
+                    f"检验范围 待提取{i}" for i in range(5)])
+            finally:
+                workbook.close()
+            self.assertEqual(client.post("/api/records/papers/batch-review", json=filters | {
+                "filtered": True, "target": "approved",
+            }).json(), {"updated": 5})
+            response = client.post("/api/enrich/papers/jobs", json=filters | {"review": "approved", "filtered": True})
+            self.assertEqual(response.status_code, 202, response.text)
+            job = self.wait_paper_task(client, lambda task: task["status"] == "succeeded")
+            self.assertEqual((job["updated"], job["skipped"], job["failed"]), (5, 0, 0))
+            self.assertEqual([sample["id"] for sample in job["samples"]], pending[:3])
+            self.assertEqual(model.return_value.enrich.call_count, 5)
+            for record_id in (filled, no_abstract):
+                self.assertEqual(client.get(f"/api/records/papers/{record_id}").json()["review_status"], "pending")
+
+    def test_review_cursor_can_retrieve_next_record_before_current_record_exits_filter(self):
+        older, middle, newest = [self.add_paper(name) for name in ("审核甲", "审核乙", "审核丙")]
+        with TestClient(create_app(self.path)) as client:
+            url = "/api/records/papers"
+            filters = {"q": "审核", "review": "pending", "limit": 1, "after_id": newest}
+            self.assertEqual(client.get(url, params=filters).json()["items"][0]["id"], middle)
+            self.assertEqual(client.patch(f"{url}/{newest}", json={"review_status": "approved"}).status_code, 200)
+            self.assertEqual(client.get(url, params=filters | {"after_id": middle}).json()["items"][0]["id"], older)
+
+    def test_schedule_summary_keeps_low_frequency_source_history_and_advanced_options(self):
+        lens = "ecnu_lens_scholar"
+        openalex = "ecnu_openalex_papers"
+        stamp = now()
+        batch = dict(mode="incremental", trigger="cli", started_at=stamp, heartbeat_at=stamp, finished_at=stamp)
+        with self.db.write() as conn:
+            conn.execute(insert(runs), [
+                dict(batch, source_id=lens, status="succeeded"),
+                *(dict(batch, source_id=openalex, status="partial") for _ in range(31)),
+                dict(batch, source_id=openalex, status="failed"),
+            ])
+        with TestClient(create_app(self.path)) as client:
+            source = f"/api/sources/{openalex}"
+            response = client.patch(source, json={"enabled": False, "cron": "10 4 * * *", "options": {"max_papers": 123}})
+            self.assertEqual(response.status_code, 200, response.text)
+            response = client.patch(source, json={"enabled": True, "cron": "19 5 * * 2"})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["options"]["max_papers"], 123)
+            self.assertIsNotNone(response.json()["next_run"])
+            self.assertNotIn(lens, {row["source_id"] for row in client.get("/api/runs").json()})
+            entries = {entry["id"]: entry for entry in client.get("/api/sources").json()}
+            self.assertEqual(entries[lens]["latest_run"]["status"], "succeeded")
+            summary = client.get("/api/dashboard").json()
+            self.assertEqual(summary["schedule_enabled"], 1)
+            self.assertEqual(summary["source_labels"][lens], entries[lens]["label"])
+            self.assertEqual(summary["recent_failed"], [entries[openalex]["latest_run"]["id"]])
 
     def test_deepseek_paper_enrichment_asks_for_the_problem_without_the_solution(self):
         _, _, _, _, paper = self.academic_fixture()
@@ -694,6 +767,33 @@ class SchoolCompletion(unittest.TestCase):
                 book.close()
             rejected = client.post("/api/import/xlsx", files={"file": ("edited.xlsx", output.getvalue())}).json()
             self.assertTrue(any("截断文本" in e["message"] for e in rejected["errors"]))
+
+    def test_list_excel_export_uses_applied_search_and_review_across_categories(self):
+        with TestClient(create_app(self.path)) as client:
+            for kind, spec in SPECS.items():
+                with self.subTest(kind=kind):
+                    for title, status in (("匹配结果甲", "approved"), ("匹配结果乙", "approved"),
+                                          ("匹配但待审核", "pending"), ("其他结果", "approved")):
+                        created = client.post(f"/api/records/{kind}", json={
+                            "values": {spec.title: title}, "review_status": status,
+                        })
+                        self.assertEqual(created.status_code, 201, created.text)
+                    filters = {"q": "匹配", "review": "approved"}
+                    result = client.get(f"/api/records/{kind}", params=filters | {"limit": 1}).json()
+                    self.assertEqual((result["total"], len(result["items"])), (2, 1))
+
+                    response = client.get("/api/export/xlsx", params=filters | {"kind": kind})
+                    self.assertEqual(response.status_code, 200, response.text[:100])
+                    workbook = load_workbook(BytesIO(response.content), read_only=True)
+                    try:
+                        self.assertEqual(workbook.sheetnames, [spec.sheet])
+                        rows = list(workbook[spec.sheet].values)
+                        header_index = 1 if spec.sheet == RESEARCH else 0
+                        name_column = rows[header_index].index(spec.title)
+                        self.assertCountEqual([row[name_column] for row in rows[header_index + 1:]],
+                                              ["匹配结果甲", "匹配结果乙"])
+                    finally:
+                        workbook.close()
 
     def test_department_supplement_archives_independent_profile_and_keeps_campus_url(self):
         table = records["faculty"]

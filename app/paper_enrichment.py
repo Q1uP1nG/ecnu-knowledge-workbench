@@ -28,12 +28,13 @@ class PaperEnrichmentTask:
         with self.lock:
             return self.job.copy() if self.job else None
 
-    def start(self, *, ids=None, query="", review=None):
+    def start(self, *, ids=None, query="", review=None, core_problem_state="all"):
         with self.lock:
             if self.job and self.job["status"] in ACTIVE:
                 raise Conflict("已有论文核心问题整理任务运行中，请等待完成或停止后再启动")
             table = records["papers"]
-            filters = (table.c.id.in_(ids),) if ids is not None else record_filters(table, query, review)
+            filters = (table.c.id.in_(ids),) if ids is not None else record_filters(
+                table, query, review, core_problem_state=core_problem_state)
             with self.db.engine.connect() as conn:
                 targets = conn.scalars(select(table.c.id).where(*filters).order_by(table.c.id)).all()
             if ids is not None and len(targets) != len(set(ids)):
@@ -47,7 +48,7 @@ class PaperEnrichmentTask:
                 model = enrich.LLMEnricher(client)
                 self.stop.clear()
                 self.job = {"id": uuid4().hex, "status": "running", "total": len(targets), "processed": 0,
-                            "updated": 0, "skipped": 0, "failed": 0, "error": ""}
+                            "updated": 0, "skipped": 0, "failed": 0, "error": "", "samples": ()}
                 thread = Thread(target=self._run, args=(targets, client, model), name="paper-enrichment", daemon=True)
                 thread.start()
                 self.thread = thread
@@ -79,12 +80,18 @@ class PaperEnrichmentTask:
             for offset in range(0, len(targets), BATCH_SIZE):
                 if self.stop.is_set():
                     break
-                updated, skipped, failed, error = self._batch(targets[offset:offset + BATCH_SIZE], model)
+                applied, skipped, failed, error = self._batch(targets[offset:offset + BATCH_SIZE], model)
                 with self.lock:
-                    self.job["updated"] += updated
+                    remaining = 3 - len(self.job["samples"])
+                    self.job["samples"] += tuple({
+                        "id": row["id"], "title": row["values"].get("论文标题", ""),
+                        "abstract": enrich.paper_evidence(row["values"])["技术摘要"],
+                        "core_problem": proposed[enrich.PAPER_FIELD],
+                    } for row, proposed in applied[:remaining] if enrich.PAPER_FIELD in proposed)
+                    self.job["updated"] += len(applied)
                     self.job["skipped"] += skipped
                     self.job["failed"] += failed
-                    self.job["processed"] += updated + skipped + failed
+                    self.job["processed"] += len(applied) + skipped + failed
                     if error:
                         self.job["error"] = error
         except Exception:
@@ -111,7 +118,7 @@ class PaperEnrichmentTask:
                     table.c.id.in_(ids), ~enrich.enrichment_blocked("papers", table))).mappings()}
         except Exception:
             logger.exception("读取本批待整理论文失败")
-            return 0, 0, len(ids), "读取本批论文失败"
+            return [], 0, len(ids), "读取本批论文失败"
         skipped = failed = 0
         changes, error = [], ""
         for record_id in ids:
@@ -141,7 +148,7 @@ class PaperEnrichmentTask:
             applied, conflicts = enrich.save_enrichment(self.db, "papers", changes, overwrite=True)
         except Exception:
             logger.exception("写入本批论文核心问题失败")
-            return 0, skipped, failed + len(changes), "写入本批论文失败"
+            return [], skipped, failed + len(changes), "写入本批论文失败"
         if conflicts:
             error = "部分论文在整理时已变动，保留了最新记录"
-        return len(applied), skipped, failed + len(conflicts), error
+        return applied, skipped, failed + len(conflicts), error
