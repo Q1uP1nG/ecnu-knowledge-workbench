@@ -7,7 +7,6 @@ from app.db import Database
 from app.demo import seed
 from app.enrich import enrich_records
 from app.faculty_identity import confirm_identity, detach_profile, identity_candidates
-from app.faculty_keyword_backfill import backfill_faculty_keywords
 from app.faculty_keyword_import import apply_faculty_keyword_results
 from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx, require_excel_import_write_enabled
@@ -70,11 +69,9 @@ def parser():
     maintain.add_argument("--vacuum", action="store_true", help="清理后压缩 SQLite 文件")
     backfill = commands.add_parser("backfill-patents", help="用本地快照补齐已有专利的编号与公开文献")
     backfill.add_argument("--dry-run", action="store_true", help="使用临时副本预览回填数量和异常")
-    faculty_keywords = commands.add_parser("backfill-faculty-keywords", help="重算师资研究方向关键词并保留人工锁")
+    faculty_keywords = commands.add_parser("backfill-faculty-keywords", help="回写已核验的 DeepSeek 师资关键词")
     faculty_keywords.add_argument("--dry-run", action="store_true", help="使用临时一致副本预览改动")
-    keyword_source = faculty_keywords.add_mutually_exclusive_group()
-    keyword_source.add_argument("--model-results", metavar="DIRECTORY", help="应用已生成并核验的 DeepSeek 关键词批次")
-    keyword_source.add_argument("--from-linked-works", action="store_true", help="用关联论文和专利补齐详述、关键词均为空的记录")
+    faculty_keywords.add_argument("--model-results", required=True, metavar="DIRECTORY", help="已生成并核验的 DeepSeek 关键词批次")
     run = commands.add_parser("run", help="执行一次采集")
     run.add_argument("--source", choices=tuple(COLLECTORS), required=True)
     run.add_argument("--mode", choices=("incremental", "full"), default="incremental")
@@ -154,9 +151,7 @@ def main():
         if args.command == "backfill-patents":
             return backfill_patents(db, dry_run=args.dry_run)
         if args.command == "backfill-faculty-keywords":
-            if args.model_results:
-                return apply_faculty_keyword_results(db, args.model_results, dry_run=args.dry_run)
-            return backfill_faculty_keywords(db, dry_run=args.dry_run, from_linked_works=args.from_linked_works)
+            return apply_faculty_keyword_results(db, args.model_results, dry_run=args.dry_run)
         if args.command == "faculty-identity":
             if args.action == "candidates":
                 with db.preview_copy(require_existing=True) as preview:
