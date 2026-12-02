@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from sqlalchemy import func, select
 
 from ..db import org, records
+from ..patent_documents import APPLICATION_PUBLICATION, GRANT_ANNOUNCEMENT, patent_date, publication_document, publication_summary
 from ..patent_identity import patent_key
 from ..store import Entry, education_affiliation, norm
 from .base import clean, text_of
@@ -20,8 +21,15 @@ LATIN_GIVEN = re.compile(r"[A-Za-z][A-Za-z.'’\-]*(?: [A-Za-z][A-Za-z.'’\-]*)
 INLINE_PATENT = re.compile(r"^(?:\d+\s*[、.]\s*)?(.{3,220}?)\s*[（(]([^）)]{5,95})[）)]\s*[,，]?\s*(发明专利|实用新型(?:专利)?|外观设计(?:专利)?)")
 FIELDS = {
     "name": r"(?:专利(?:成果)?名称|(?:成果|成名)名称|成果完成(?=\d)|技术(?:成果)?名称)",
-    "number": r"(?:专利(?:申请)?(?:号|编号)|申请(?:号|编号))",
-    "publication": r"(?:公开号|公布号|公告号|授权公告号|申请公布号)",
+    "number": r"专利(?:号|编号)",
+    "application_number": r"(?:专利)?申请(?:号|编号)",
+    "application_date": r"(?:专利)?申请(?:日|日期|时间)",
+    "application_publication": r"(?:专利)?(?:申请公布号|公开号|公布号)",
+    "application_publication_date": r"(?:专利)?(?:申请公布|公开|公布)(?:日|日期|时间)",
+    "grant_announcement": r"(?:授权)?公告号",
+    "grant_announcement_date": r"(?:授权)?公告(?:日|日期|时间)",
+    "publication": r"公开[（(/]公告[）)]?号",
+    "publication_date": r"公开[（(/]公告[）)]?(?:日|日期|时间)",
     "people": r"(?:成果)?(?:完成人|发明人|设计人)",
     "type": r"(?:专利|成果)类型",
     "summary": r"(?:技术(?:摘要|说明|简介)|(?:科技)?成果简介|专利摘要)",
@@ -52,7 +60,9 @@ def label_key(label):
 
 def notice_fields(article, lines):
     items, common = [], {}
-    item_fields = {"name", "number", "publication", "people", "type", "summary", "status", "year", "unit"}
+    item_fields = {"name", "number", "application_number", "application_date", "application_publication",
+                   "application_publication_date", "grant_announcement", "grant_announcement_date", "publication",
+                   "publication_date", "people", "type", "summary", "status", "year", "unit"}
     for table in article.select("table"):
         rows = [[text_of(cell) for cell in row.find_all(["th", "td"], recursive=False)]
                 for row in table.select("tr") if row.find_parent("table") is table]
@@ -178,6 +188,35 @@ class TransferCollector(NoticeCollector):
     def affiliation(self, text, people, *, fallback=""):
         return patent_affiliation(self.ctx.db, text, people, fallback=fallback)
 
+    @staticmethod
+    def patent_identifiers(item):
+        explicit_application = item.get("application_number")
+        application = patent_number({"name": "", "number": explicit_application})
+        if explicit_application and not application:
+            document = publication_document(explicit_application)
+            if document and not document["kind_code"]:
+                application = document["full_number"]
+        notice_number = patent_number(item)
+        legacy = notice_number if item.get("number") or notice_number.startswith("ZL") else application or notice_number
+        if not application and re.fullmatch(r"(?:CN)?(?:\d{12}(?:\.[0-9X])?|\d{8}\.[0-9X])", legacy):
+            application = legacy
+        documents = {}
+        sections = (("grant_announcement", GRANT_ANNOUNCEMENT),
+                    ("application_publication", APPLICATION_PUBLICATION), ("publication", None))
+        dated = [field for field, _ in sections if item.get(field)]
+        for field, stage in sections:
+            pub_date = item.get(field + "_date") or (item.get("publication_date") if len(dated) == 1 else "")
+            for raw_number in re.split(r"[、，；;]", item.get(field) or ""):
+                document = publication_document(raw_number, stage=stage, pub_date=pub_date)
+                if document:
+                    existing = documents.setdefault(document["full_number"], document)
+                    if not existing["pub_date"]:
+                        existing["pub_date"] = document["pub_date"]
+        publications = tuple(documents.values())
+        fields = {"申请号": application, "申请日": patent_date(item.get("application_date")),
+                  **publication_summary(publications)}
+        return legacy or application or fields["公开/公告号"], fields, publications
+
     def entries(self, url, raw, listing_date):
         title, article, published, originals = self.parts(url, raw, listing_date)
         lines = article_lines(article)
@@ -220,9 +259,7 @@ class TransferCollector(NoticeCollector):
             name = item.get("name")
             if not name:
                 continue
-            number = patent_number(item)
-            publication = patent_number({"name": "", "number": item.get("publication")})
-            number = number or publication
+            number, identifiers, publications = self.patent_identifiers(item)
             if "现金奖励" in title and not number:
                 continue
             if re.search(r"软件著作权|软件版权|计算机软件", name) and not number:
@@ -246,9 +283,12 @@ class TransferCollector(NoticeCollector):
             inventors = "、".join(person_names(item.get("people")))
             unit, basis = affiliation_evidence(self.ctx.db, item.get("unit") or common.get("unit") or body,
                                                inventors or responsible)
+            aliases = [document["normalized_key"] for document in publications]
+            if identifiers["申请号"]:
+                aliases.append(patent_key("", identifiers["申请号"]))
             yield Entry("patents", patent_key(name, number), {
-                "专利名称": name, "专利号": number, "专利类型": kind, "发明人": inventors,
+                "专利名称": name, "专利号": number, "专利类型": kind, "发明人": inventors, **identifiers,
                 "技术摘要": item.get("summary") or common.get("summary"), "法律状态": status,
                 "授权年份": int(year[0]) if year else None, "原始文件名": originals[0].filename,
             }, url, org_id=unit, org_unit_basis=basis, evidence_date=published, attachments=originals,
-                aliases=(patent_key("", publication),) if publication and publication != number else ())
+                aliases=tuple(dict.fromkeys(aliases)), patent_documents=publications)

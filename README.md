@@ -175,7 +175,16 @@ $env:LENS_API_TOKEN = [PSCredential]::new('lens', $token).GetNetworkCredential()
 .\.venv\Scripts\python.exe cli.py enrich --kind papers --mode llm --limit 10 --dry-run
 ```
 
-离线模式根据已关联的本地论文和专利整理教师的空白研究方向和代表性成果。重复传 `--id` 可指定多条记录。可选模型模式使用 `LLM_API_BASE`（如兼容服务的 `https://example.com/v1`）、`LLM_API_KEY`、`LLM_MODEL`，仅在明确调用时发送整理所需的成果信息。模型可整理空白的师资研究方向详述或根据论文摘要补空白的「解决的核心问题」，每批最多 50 条。日常采集仍独立运行。
+离线模式根据已关联的本地论文和专利整理空白的研究方向详述和代表性成果。重复传 `--id` 可指定多条记录。模型模式使用 `LLM_API_BASE`、`LLM_API_KEY`、`LLM_MODEL`，也可补全师资详述或根据论文摘要整理「解决的核心问题」，每批最多 50 条。
+
+师资「研究方向关键词」使用官方 DeepSeek Flash 非思考模式。凭据优先用 `DEEPSEEK_API_KEY`，也可沿用配有官方地址及 `LLM_MODEL=deepseek-flash` 的 `LLM_API_KEY`。实时采集遇到关键词为空或公开详述发生变化时，只将华东师大公开来源的详述送出，先清除当前教师姓名、链接与常见联系方式。词项和引文须逐字对应详述。接口失败、结果为空或字段受人工保护时，保留原值。可通过 `enrich --kind faculty --mode llm` 补齐有公开详述但关键词为空的记录。
+
+已有、已核验的模型批次可通过以下命令预检及回写。目录中须有 `inputs.jsonl`、`results.jsonl` 和 `summary.json`。正式回写只修改关键词和更新时间，写前自动生成一致备份，保护人工锁和批次生成后改动过的记录。
+
+```powershell
+.\.venv\Scripts\python.exe cli.py backfill-faculty-keywords --model-results "<模型批次目录>" --dry-run
+.\.venv\Scripts\python.exe cli.py --db data/workbench.sqlite3 backfill-faculty-keywords --model-results "<模型批次目录>"
+```
 
 外部模型服务须使用 HTTPS。连接本机模型时可为回环端点配置 HTTP。
 

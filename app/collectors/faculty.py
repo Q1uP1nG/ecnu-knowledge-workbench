@@ -1,6 +1,7 @@
 import gzip
 import json
 import re
+import unicodedata
 from collections import defaultdict
 from copy import copy
 from dataclasses import dataclass
@@ -95,11 +96,53 @@ RECRUITMENT_LINE = re.compile(
     r"(?:招收\s*(?:20\d{2}\s*级\s*)?(?:本科生|硕士生|博士生|研究生)|欢迎[^。！？]{0,55}(?:报考|申请)|非常欢迎)",
     re.I,
 )
+KEYWORD_ORDINAL = r"[0-9０-９一二三四五六七八九十百]+"
+KEYWORD_LIST_MARK = re.compile(rf"(?:[（(]\s*{KEYWORD_ORDINAL}\s*[）)]|{KEYWORD_ORDINAL}\s*[.、．)）]|[①-⑳])\s*")
 KEYWORD_LEAD = re.compile(
-    r"^(?:近年来(?:的)?研究兴趣主要涉及|研究兴趣主要涉及|(?:主要)?(?:研究方向|研究兴趣|研究领域)|"
-    r"目前主要研究|一直致力于|主要从事|主要研究|具体方向涉及|重点关注|"
-    r"依托[^，,；;。]{0,35}?团队)\s*(?:[：:]|为|包括)?\s*"
+    rf"^(?:(?:研究)?方向\s*{KEYWORD_ORDINAL}\s*[：:]|"
+    r"(?:近年来(?:的)?)?研究兴趣主要涉及\s*|"
+    r"(?:(?:近期|近年来)的?)?(?:我的|本人|主要)?(?:研究方向|研究兴趣|研究领域)\s*(?:[：:]|为|是|包括|涉及|$)\s*|"
+    r"(?:目前主要研究|现?主要从事|主要研究|具体方向涉及|重点关注|聚焦于|研究过的知识点包括)\s*[：:]?\s*)"
 )
+KEYWORD_LIST_LEAD = re.compile(
+    r"^(?:主要|具体)?(?:包括(?:但不限于)?|涵盖)"
+    rf"(?:(?:以下|如下)\s*(?:(?:{KEYWORD_ORDINAL}|几|两|数)\s*[个项点]\s*)?(?:研究)?(?:子)?"
+    r"(?:领域|方向|内容|主题|方面)(?:(?:和|与|及)(?:相关)?研究问题)?(?=\s|[:：]|$))?\s*[:：]?\s*"
+)
+KEYWORD_FOCUS_LEAD = re.compile(r"^(?:主要关注|重点关注|研究问题)\s*(?:[:：]\s*|$)")
+KEYWORD_QUESTION = re.compile(r"^(?:如何|怎样|怎么|为何|为什么|是否|能否)|[？?]")
+KEYWORD_NARRATIVE = re.compile(
+    r"^(?:依托|近年来|目前|本(?:团队|课题组|项目|研究)|随着|其中|紧跟|采用|开展|详情|尤其是|"
+    r"以.{3,}为目标|攻克了|形成了|提出了|一般工作在|如何在|请(?:访问|参阅)|主要(?:开展|包括)如下|"
+    r"(?:尤其|特别)(?:擅长|善于)|持续(?:完善|推进|开展|改进)|"
+    r"(?:这|该)(?:一整|一)?(?:段|项|文|工作|研究|成果))|"
+    r"^从.{2,}出发|^在.{2,}的基础上|^针对.{2,}|^面向.{1,}环境$|的环境$|相关应用及技术研究$|"
+    r"^(?:主要)?集中[于在](?:(?:如下|以下)(?:研究)?领域)?$|"
+    r"^(?:并\s*)?在此基础上|^(?:具体工作|曾从事|各种关涉)|"
+    r"^对.{2,}进行|^深入了解|^调查.{2,}遇到|^设计.{2,}(?:问卷|平台|数据库)$|"
+    r"^(?:current|ongoing) projects?$|\b(?:lab(?:oratory)?|research group) of ecnu$|"
+    r"^[a-z0-9][a-z0-9 &/+.-]*-(?:based)?$|"
+    r"围绕|结合.{2,}(?:分析|研究|开展|探讨)|深入开展|致力于|旨在|越来越|总结如下|"
+    r"(?:重大|迫切|实际)需求$|"
+    r"面向.{1,}(?:需求|问题).{2,}|(?:需要|可用于|能够|从而|以期).{3,}",
+    re.I,
+)
+KEYWORD_LINK = re.compile(r"(?:https?://|www\.)[^\s，、；。]+", re.I)
+KEYWORD_NONRESEARCH_LINE = re.compile(r"^\s*(?:(?:招生方向|招生专业|招生信息|联系方式)\s*[:：]|招\s*收|诚招)")
+KEYWORD_EVIDENCE_LINE = re.compile(r"^(?:论文\s*[,，]|[^，,。]{2,32}(?:项目|课题)\s*[,，].*(?:主持|在研|结项))")
+GENERATED_RESEARCH_DETAIL = re.compile(r"^\s*本地关联(?:论文和专利|论文|专利)(?:涉及|包括)")
+KEYWORD_SECTION = re.compile(
+    rf"(?:(?:目前|现)?(?:主要)?的?(?:{RESEARCH_LABEL}|研究内容)|感兴趣的研究方向)"
+    r"(?:\s*(?:为|包括(?:以下(?:几[点项]|内容))?|如下))?\s*[:：]?", re.I
+)
+KEYWORD_SECTION_END = re.compile(r"研究问题|实验室信息|毕业研究生去向")
+ANNOTATION_LEAD = re.compile(r"^(?:聚焦(?:于)?|包括|涵盖|含|如|主要(?:是)?|特别是)\s*[:：]?\s*")
+ANNOTATION_PROSE = re.compile(r"\bnobel prize\b|\bwas awarded\b|\bspecial issue\b|^along with\b", re.I)
+ENROLLMENT_LABEL = re.compile(
+    r"(?:学术(?:型)?研究生|本科生|硕士(?:生)?|博士(?:生|后)?|MBA|其[他它]专业硕士)(?:\s*指导方向)?", re.I
+)
+ANNOTATION_LIST_SEPARATORS = "、，,；;‚。\n"
+KEYWORD_SEPARATOR = ","
 
 
 @dataclass
@@ -248,25 +291,150 @@ def supplement_rank(body, name, stated_role):
     return next(iter(ranks)) if len(ranks) == 1 else None
 
 
-def research_keywords(research):
-    keywords = []
-    separator = (r"[、，,；;。\n]|(?<=[\u3400-\u9fff])[/／](?=[\u3400-\u9fff])"
-                 r"|(?<=\S)\s*聚焦\s*(?=\S)|(?<=的研究)(?:\s*[（(]\s*|\s+(?=[\u3400-\u9fff]))")
-    for term in re.split(separator, research):
-        term = KEYWORD_LEAD.sub("", clean(term).lstrip("·•- "))
-        term = re.sub(r"^(?:[（(]\d+[)）]|\d+[.、．)]|[①-⑳]|[一二三四五六七八九十]+、)\s*", "", term)
-        term = KEYWORD_LEAD.sub("", balanced_brackets(term).strip())
-        term = re.sub(r"\s*(?:等研究(?:研究)*|等等|等方向|研究方向|的研究|等)$", "", term).strip()
-        if term.startswith(("依托", "基于学校", "近年来", "目前", "本团队", "具体方向",
-                            "随着", "其中", "紧跟", "围绕", "采用", "面向", "开展", "详情", "和 ", "尤其是")) or re.search(
-                                r"重大需求|越来越|场景中需要|器件的环境|行为公共管理的研究", term):
+def split_keyword_terms(text, separators="、，,；;‚\n", *, research=False):
+    text = balanced_brackets(text)
+    depth = start = 0
+    for index, char in enumerate(text):
+        if index < start:
             continue
-        limit = 36 if re.search(r"[A-Za-z]", term) else 18
-        if 2 <= len(term) <= limit and re.fullmatch(
-            r"[\u3400-\u9fffA-Za-z0-9][\u3400-\u9fffA-Za-z0-9 &/()（）+.-]*", term
-        ) and term not in keywords:
-            keywords.append(term)
-    return ",".join(keywords[:5]) or None
+        if char in "(（":
+            depth += 1
+        elif char in ")）":
+            depth -= 1
+        if depth or char in "()（）":
+            continue
+        if research and index > start and char in " \t":
+            marker = KEYWORD_LIST_MARK.match(text, index + 1)
+            if marker and marker.end() < len(text) and text[marker.end()].isalpha():
+                yield text[start:index]
+                start = marker.end()
+                continue
+        if research and char in ".．" and (
+                text[start:index].strip().isdigit()
+                or (index > 0 and text[index - 1].isdigit() and text[index + 1:index + 2].isdigit())):
+            continue
+        chinese_slash = (research and char in "/／" and index > 0 and index + 1 < len(text)
+                         and all("\u3400" <= text[i] <= "\u9fff" for i in (index - 1, index + 1)))
+        if char in separators or chinese_slash:
+            yield text[start:index]
+            start = index + 1
+    yield text[start:]
+
+
+def keyword_key(term):
+    return " ".join(unicodedata.normalize("NFKC", term).casefold().split())
+
+
+def join_keywords(terms, *, limit=None):
+    labels = {}
+    for term in terms:
+        value = clean(term)
+        if value:
+            labels.setdefault(keyword_key(value), value)
+    return KEYWORD_SEPARATOR.join(islice(labels.values(), limit)) or None
+
+
+def is_generated_research_detail(text):
+    return bool(GENERATED_RESEARCH_DETAIL.match(text))
+
+
+def keyword_source_lines(research):
+    in_section = False
+    prelude, section = [], []
+    for raw in research.splitlines():
+        line = KEYWORD_LINK.sub("", raw).strip()
+        if (KEYWORD_NONRESEARCH_LINE.match(line) or KEYWORD_EVIDENCE_LINE.match(line)
+                or (KEYWORD_LINK.search(raw) and line.endswith((":", "：")))):
+            continue
+        label = section_label(clean(line.rsplit("。", 1)[-1]).strip("*# "))
+        if KEYWORD_SECTION.fullmatch(label):
+            in_section = True
+            continue
+        if in_section and (SECTION_BOUNDARY.fullmatch(label) or OTHER_SECTION_HEADING.fullmatch(label)
+                           or KEYWORD_SECTION_END.fullmatch(label)):
+            break
+        marker = KEYWORD_LIST_MARK.match(line)
+        if marker:
+            numbered = line[marker.end():]
+            heading, *body = split_keyword_terms(numbered, "：:")
+            explanation = "：".join(body).strip()
+            question = KEYWORD_QUESTION.search(KEYWORD_FOCUS_LEAD.sub("", explanation))
+            if 2 <= len(heading.strip()) <= 40 and (question or (in_section and "。" in explanation)):
+                line = heading.strip()
+            elif in_section:
+                line = numbered
+        if focus := KEYWORD_FOCUS_LEAD.match(line):
+            line = line[focus.end():]
+            if KEYWORD_QUESTION.search(line):
+                continue
+        (section if in_section else prelude).append(line)
+    yield from section or prelude
+
+
+def split_keyword_annotations(term):
+    parts, topics = [], []
+    depth = start = 0
+    for index, char in enumerate(term):
+        if char in "(（":
+            if not depth:
+                parts.append(term[start:index])
+                start = index
+            depth += 1
+        elif char in ")）":
+            depth -= 1
+            if depth:
+                continue
+            body = term[start + 1:index].strip()
+            short = clean(body)
+            lead = ANNOTATION_LEAD.match(body)
+            if not ANNOTATION_PROSE.search(body):
+                if short and len(short) <= 8 and not lead and not any(c in ANNOTATION_LIST_SEPARATORS for c in body):
+                    parts.append(term[start] + short + char)
+                else:
+                    topics.extend(split_keyword_terms(body[lead.end():] if lead else body,
+                                                      ANNOTATION_LIST_SEPARATORS))
+            start = index + 1
+    parts.append(term[start:])
+    return clean("".join(parts)), topics
+
+
+def keyword_group(term):
+    pending = [term]
+    while pending:
+        part = KEYWORD_LIST_LEAD.sub("", pending.pop().strip())
+        part = KEYWORD_FOCUS_LEAD.sub("", part)
+        if not part or KEYWORD_NARRATIVE.search(part) or ENROLLMENT_LABEL.fullmatch(part):
+            continue
+        head, topics = split_keyword_annotations(part)
+        head = re.sub(r"\s*(?:等研究(?:研究)*|等等|等方向|研究方向|的研究|等)$", "", head).strip()
+        limit = 40 if re.search(r"[A-Za-z]", head) else 24
+        if (2 <= len(head) <= limit and not KEYWORD_NARRATIVE.search(head)
+                and not (STANDALONE_RESULTS.fullmatch(head) or STANDALONE_RESEARCH.fullmatch(head)
+                         or SECTION_BOUNDARY.fullmatch(head))
+                and any(char.isalpha() for char in head)
+                and re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9][\u3400-\u9fffA-Za-z0-9 &/／()（）+.,，、;；:：-]*", head)):
+            yield head
+        pending.extend(reversed([re.sub(r"^(?:and\s+|以及|尤其是)", "", topic.strip(), flags=re.I) for topic in topics]))
+
+
+def research_keywords(research):
+    if is_generated_research_detail(research):
+        return None
+    groups = {}
+    research = "\n".join(keyword_source_lines(research))
+    for segment in split_keyword_terms(research, "、，,；;‚。.．\n", research=True):
+        segment = clean(segment).lstrip("·•-Ø ")
+        if marker := KEYWORD_LIST_MARK.match(segment):
+            segment = segment[marker.end():]
+        segment = KEYWORD_LEAD.sub("", segment)
+        if KEYWORD_NARRATIVE.search(segment):
+            continue
+        for term in split_keyword_terms(segment, "：:"):
+            candidates = list(keyword_group(term))
+            if candidates:
+                groups.setdefault(keyword_key(candidates[0]), []).extend(candidates)
+    # Keep the number of main topics bounded without dropping their enumerated subtopics.
+    return join_keywords(term for group in islice(groups.values(), 5) for term in group)
 
 
 def subsection_text(nodes, *, research):
@@ -315,7 +483,7 @@ def adjacent_section(node, *, research):
 
 
 def expanded_sections(body, *, want_research, want_results):
-    research, results = "", {}
+    research, inline_paragraph, results = "", "", {}
     for node in body.select("h1, h2, h3, h4, h5, h6, p, dt, td"):
         if node.find(["p", "td", "dt"], recursive=True):
             continue
@@ -323,7 +491,10 @@ def expanded_sections(body, *, want_research, want_results):
         label = section_label(text)
         if want_research and not research:
             if match := INLINE_RESEARCH.fullmatch(text):
-                research = match[1]
+                if node.name == "p":
+                    inline_paragraph = inline_paragraph or match[1]
+                else:
+                    research = match[1]
             elif STANDALONE_RESEARCH.fullmatch(label):
                 parts = adjacent_section(node, research=True)
                 if parts:
@@ -339,7 +510,7 @@ def expanded_sections(body, *, want_research, want_results):
                 for part in parts:
                     inline = INLINE_RESULTS.fullmatch(part)
                     results.setdefault(inline[1] if inline else part, part)
-    return research, "\n".join(results.values())
+    return research or inline_paragraph, "\n".join(results.values())
 
 
 def unit_type(name, group=""):
@@ -605,13 +776,13 @@ class FacultyCollector(BaseCollector):
             title, email = RANK.search(fields["职称"]), EMAIL.search(fields["联系邮箱"])
             research = fields["研究方向详述"].strip("—-")
             values = {"姓名": name, "所属学院/系": unit["name"], "职称": title.group() if title else None,
-                      "研究方向详述": research, "研究方向关键词": research_keywords(research),
-                      "联系邮箱": email.group() if email else None}
+                      "研究方向详述": research, "联系邮箱": email.group() if email else None}
             if any(values.get(field) for field in FACULTY_DETAIL_FIELDS):
                 url = site["url"]
                 original = Original("page_html", url, "在职教师名录.html", raw)
                 self.ctx.emit(Entry("faculty", profile_key(url), values, url, org_id=unit["id"],
-                                    attachments=(original,), faculty_supplement=True))
+                                    attachments=(original,), faculty_supplement=True,
+                                    faculty_research_source=(url, research) if research else None))
         self.ctx.log("info", f'{unit["name"]} 二级表格匹配 {len(seen)} 人', site["url"])
 
     def supplement_candidates(self, unit_id):
@@ -733,7 +904,8 @@ class FacultyCollector(BaseCollector):
         roster = bool(site.get("subjects"))
         self.ctx.emit(Entry("faculty", profile_key(campus or url), values, campus or url, org_id=unit["id"],
                             aliases=(profile_key(url),), attachments=(original,), faculty_supplement=True,
-                            allow_new_faculty=bool(campus) or roster, checked_profile_keys=checked, faculty_roster=roster))
+                            allow_new_faculty=bool(campus) or roster, checked_profile_keys=checked, faculty_roster=roster,
+                            faculty_research_source=(url, values["研究方向详述"]) if values.get("研究方向详述") else None))
         return True
 
     def supplement_values(self, unit, item, raw, site):
@@ -1092,6 +1264,7 @@ class FacultyCollector(BaseCollector):
 
     def emit_profile(self, values, url, unit_id, raw, *, match_alias=True, checked_profile_keys=(), hinted=None, declared=()):
         key, primary_url = profile_key(url), url
+        detail = values.get("研究方向详述")
         if match_alias and unit_id:
             table = records["faculty"]
             with self.ctx.db.engine.connect() as conn:
@@ -1114,12 +1287,14 @@ class FacultyCollector(BaseCollector):
                         existing = candidates[0]
                         unit_id = existing["org_unit_id"]
                         key, primary_url = existing["unique_key"], existing["source_url"] or primary_url
-                        values = {**values, **{field: value for field, value in existing["values"].items() if value}}
+                        values = {**values, **{field: value for field, value in existing["values"].items()
+                                              if value and field != "研究方向关键词"}}
                         if unit_id in (hinted or {}):
                             values["所属学院/系"] = existing["values"].get("所属学院/系") or hinted[unit_id]["name"]
         original = Original("page_html", url, f'{values["姓名"]}.html', raw, fetchable=raw is not None)
         self.ctx.emit(Entry("faculty", key, values, primary_url, org_id=unit_id, attachments=(original,),
-                            checked_profile_keys=checked_profile_keys))
+                            checked_profile_keys=checked_profile_keys,
+                            faculty_research_source=(url, detail) if raw and detail else None))
 
     def profile_values(self, soup, row, unit_name, department=False, *, supplement=False, rank_override=None):
         body = soup if supplement else preferred(soup, self.selectors["profile"]) or soup
@@ -1150,7 +1325,6 @@ class FacultyCollector(BaseCollector):
         research, results = self.section_values(body)
         return {
             "姓名": name, "职称": rank, "所属学院/系": unit_name, "研究方向详述": research or None,
-            "研究方向关键词": research_keywords(research),
             "代表性成果": results or None, "联系邮箱": email.group() if email else None,
         } | ({"备注": title_note} if title_note else {})
 
@@ -1178,6 +1352,9 @@ class FacultyCollector(BaseCollector):
             if parts and is_results and not results:
                 entries = [part for part in dict.fromkeys(parts) if not re.fullmatch(r"[\u3400-\u9fff]{2,12}[：:]?", part)]
                 results = "\n".join(entries)
+        if not research or not results:
+            extra_research, extra_results = expanded_sections(body, want_research=not research, want_results=not results)
+            research, results = research or extra_research, results or extra_results
         if not research:
             for item in body.select("p, li"):
                 text = text_of(item)
@@ -1185,7 +1362,4 @@ class FacultyCollector(BaseCollector):
                 if match:
                     research = match.group(1)
                     break
-        if not research or not results:
-            extra_research, extra_results = expanded_sections(body, want_research=not research, want_results=not results)
-            research, results = research or extra_research, results or extra_results
         return research, results

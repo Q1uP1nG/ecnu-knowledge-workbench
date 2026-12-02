@@ -1,11 +1,13 @@
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from threading import Event, Lock
 from zoneinfo import ZoneInfo
 
+import httpx
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
@@ -16,8 +18,9 @@ from .collectors import COLLECTORS
 from .collectors.base import public_url
 from .attachments import register_original
 from .db import faculty_profile_checks, logs, now, records, runs, sources
-from .enrich import BaseEnricher
+from .enrich import BaseEnricher, FACULTY_DETAIL, FACULTY_KEYWORDS
 from .errors import Cancelled, NotFound
+from .faculty_keyword_model import KeywordModel, KeywordProviderError, TIMEOUT, deepseek_keyword_key, public_research_source
 from .research_refresh import RESEARCH_SOURCES, refresh_links, refresh_status, request_refresh
 from .schema import SPECS
 from .store import Conflict, upsert_entry
@@ -83,6 +86,7 @@ class RunContext:
         self.db = manager.db
         self.stop = manager.stop
         self.enricher = manager.enricher
+        self.keyword_model = None
         self.source_id = source["id"]
         self.config = self.db.config["sources"][self.source_id]
         self.prior = source["cursor_json"]
@@ -162,16 +166,18 @@ class RunContext:
         if self.enricher is not None:
             additions = self.enricher.enrich(entry.kind, dict(entry.values), entry.url)
             entry = replace(entry, values=entry.values | {name: value for name, value in additions.items()
-                                                        if entry.values.get(name) is None})
+                                                        if entry.values.get(name) is None and
+                                                        not (entry.kind == "faculty" and name == FACULTY_KEYWORDS)})
         if self.dry_run:
             self.count("inserted")
             self.log("info", f"试解析 {entry.kind} · {next(iter(entry.values.values()), '')}", entry.url)
             return "inserted"
         created_at = None
+        prior_faculty = {} if self.keyword_model and entry.faculty_research_source else None
         with self.db.write() as conn:
             self.active(conn)
-            result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True)
-            if record_id and entry.attachments:
+            result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True, prior_faculty=prior_faculty)
+            if record_id and (entry.attachments or prior_faculty is not None):
                 table = records[entry.kind]
                 created_at = conn.scalar(select(table.c.created_at).where(table.c.id == record_id))
             if entry.kind in {"faculty", "papers", "patents"} and result in {"inserted", "updated"}:
@@ -192,7 +198,43 @@ class RunContext:
         if created_at is not None:
             for original in entry.attachments:
                 register_original(self.db, entry.kind, record_id, original, self, created_at=created_at)
+        if prior_faculty is not None and created_at is not None:
+            self.extract_faculty_keywords(entry, record_id, created_at, prior_faculty)
         return result
+
+    def extract_faculty_keywords(self, entry, record_id, created_at, prior):
+        url, detail = entry.faculty_research_source
+        detail = detail.strip()
+        table = records["faculty"]
+        with self.db.engine.connect() as conn:
+            row = conn.execute(select(table).where(table.c.id == record_id,
+                                                   table.c.created_at == created_at)).mappings().one_or_none()
+        if not row or {FACULTY_DETAIL, FACULTY_KEYWORDS} & set(row["locked_fields"]):
+            return
+        values = row["values"]
+        if values.get(FACULTY_DETAIL) != detail or (
+                values.get(FACULTY_KEYWORDS) and ("detail" not in prior or prior["detail"] == detail)):
+            return
+        source = public_research_source(values, url)
+        if not source:
+            return
+        self.heartbeat()
+        try:
+            keywords = self.keyword_model.extract(source)
+        except KeywordProviderError as exc:
+            self.keyword_model = None
+            self.log("warning", f"{exc}，本次采集继续，关键词保留原值")
+            return
+        if not keywords or keywords == values.get(FACULTY_KEYWORDS):
+            return
+        with self.db.write() as conn:
+            self.active(conn)
+            saved = conn.execute(update(table).where(
+                table.c.id == record_id, table.c.created_at == row["created_at"],
+                table.c.updated_at == row["updated_at"],
+            ).values(values=values | {FACULTY_KEYWORDS: keywords}, updated_at=now()))
+            if saved.rowcount:
+                request_refresh(conn)
 
 
 class RunManager:
@@ -257,7 +299,17 @@ class RunManager:
         try:
             ctx.log("info", f"开始{ '增量' if mode == 'incremental' else '全量' }采集" + (" · dry-run" if dry_run else ""))
             try:
-                with COLLECTORS[source_id](ctx) as collector:
+                keyword_key = (deepseek_keyword_key() if source_id == "ecnu_faculty" and not (
+                    dry_run or options.get("replay_cache")) else "")
+                keyword_client = nullcontext()
+                if keyword_key:
+                    try:
+                        keyword_client = httpx.Client(timeout=TIMEOUT, trust_env=False)
+                    except (OSError, ValueError):
+                        ctx.log("warning", "DeepSeek 关键词连接初始化失败，本次采集继续，关键词保留原值")
+                with keyword_client as client, COLLECTORS[source_id](ctx) as collector:
+                    if client is not None:
+                        ctx.keyword_model = KeywordModel(client, keyword_key)
                     collector.collect()
             except Cancelled:
                 raise

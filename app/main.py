@@ -30,6 +30,7 @@ from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enable
 from .paper_faculty import (change_relation, clear_relation_override, mark_related_candidates, related_records,
                             relation_evidence)
 from .paper_enrichment import PaperEnrichmentTask
+from .patent_storage import patent_detail
 from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
@@ -309,10 +310,21 @@ def create_app(db_path=None):
     def get_units():
         db = app.state.db
         entries = units(db)
-        ids = {row["name"]: row for row in entries if row["faculty_url"] and row["enabled"]}
+        directories = [row for row in entries if row["faculty_url"] and row["enabled"]]
+        directory_ids = {row["id"] for row in directories}
+        directory_by_name = {row["name"]: row["id"] for row in directories}
         hints = db.config["sources"]["ecnu_faculty"].get("directory_hints", {})
         platforms = research_platform_units(db)
-        return [row | {"directory_hint": ids.get(hints.get(row["name"]), {}).get("id"),
+
+        def directory_hint(row):
+            target_id = directory_by_name.get(hints.get(row["name"]))
+            if target_id is None or row["faculty_url"]:
+                return None
+            if descendants(entries, row["id"], respect_enabled=True) & directory_ids:
+                return None
+            return target_id
+
+        return [row | {"directory_hint": directory_hint(row),
                        "research_platform": row["id"] in platforms} for row in entries]
 
     @app.get("/api/units/{unit_id}/counts")
@@ -487,9 +499,13 @@ def create_app(db_path=None):
         ensure_kind(kind)
         table = records[kind]
         with app.state.db.engine.connect() as conn:
+            if kind == "patents":
+                conn.exec_driver_sql("BEGIN")
             row = conn.execute(select(table).where(table.c.id == record_id)).mappings().one_or_none()
             if row is None:
                 raise NotFound("记录不存在")
+            if kind == "patents":
+                return patent_detail(conn, row)
             return unit_links(conn, [dict(row)])[0] if kind == "papers" else dict(row)
 
     @app.get("/api/records/{kind}/{record_id}/related")

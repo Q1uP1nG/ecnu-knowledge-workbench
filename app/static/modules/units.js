@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { recordColumns } from "../columns.js?v=workbench-polish";
+import { recordColumns } from "../columns.js?v=patent-application-number";
 import { blankList } from "./shared.js?v=workbench-modules";
 
 export default {
@@ -29,14 +29,19 @@ export default {
       (groups.get(null) || []).forEach(visit);
       return result;
     },
-    directoryHint() { return this.units.find(unit => unit.id === this.activeUnit?.directory_hint); },
+    directoryHint() {
+      const unit = this.activeUnit;
+      if (!unit?.directory_hint || this.unitEligibility.get(unit.id)) return undefined;
+      return this.units.find(target => target.id === unit.directory_hint);
+    },
     unitCollectionLabel() {
       const unit = this.activeUnit;
       if (!unit) return "";
       if (unit.research_platform) return "学者来自关联成果";
-      if (this.directoryHint) return `师资由 ${this.directoryHint.name} 采集`;
       if (!unit.enabled) return "已暂停采集";
-      return this.unitEligibility.get(unit.id) ? "可独立采集" : "未配置独立教师目录";
+      if (this.unitEligibility.get(unit.id)) return "可独立采集";
+      if (this.directoryHint) return `师资由 ${this.directoryHint.name} 采集`;
+      return "未配置独立教师目录";
     },
     missingUnitDirectory() {
       return Boolean(this.activeUnit?.enabled && !this.activeUnit.research_platform &&

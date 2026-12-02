@@ -15,8 +15,9 @@ from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import insert, select, update
 
+from app.collectors import COLLECTORS
 from app.collectors.base import FetchError
-from app.collectors.faculty import FacultyCollector
+from app.collectors.faculty import FacultyCollector, research_keywords
 from app.db import (Database, attachments, now, paper_authorship_evidence, paper_faculty, paper_org, patent_faculty, records,
                     research_link_overrides, runs, snapshots, tombstones)
 from app.demo import seed
@@ -24,6 +25,7 @@ from app.enrich import LOCAL_NOTE, PAPER_FIELD, enrich_records, useful_tags
 from app.export import MAX_DATA_ROW_HEIGHT, excel_file
 from app.faculty_identity import confirm_identity
 from app.faculty_merge import merge_faculty
+from app.faculty_keyword_model import KeywordProviderError
 from app.importer import import_xlsx
 from app.main import create_app
 from app.paper_faculty import OPENALEX, link_faculty_papers
@@ -474,7 +476,7 @@ class SchoolCompletion(unittest.TestCase):
             </div>""", "lxml")
         values = collector.profile_values(page, {"title": "王老师"}, "历史学系", department=True)
         self.assertEqual(values["研究方向详述"], "历史文献学/史学理论\n中国近现代史学史")
-        self.assertEqual(values["研究方向关键词"], "历史文献学,史学理论,中国近现代史学史")
+        self.assertNotIn("研究方向关键词", values)
         self.assertEqual(values["代表性成果"], "1、《地方档案研究》\n2、《近现代史学史》")
         self.assertEqual(values["联系邮箱"], "wang@history.example.edu.cn")
         unlabeled = BeautifulSoup("<main><p>项目编号 wang#history.example.edu.cn</p></main>", "lxml")
@@ -497,6 +499,140 @@ class SchoolCompletion(unittest.TestCase):
         self.assertIn("行政法专题研究", values["代表性成果"])
         self.assertIn("政府信息公开》", values["代表性成果"])
         self.assertNotIn("主持某项目", values["代表性成果"])
+
+    def test_faculty_research_heading_takes_precedence_over_biography(self):
+        config = self.db.config["sources"]["ecnu_faculty"]
+        collector = FacultyCollector(SimpleNamespace(db=self.db, config=config, options={}))
+        # Force the generic structured parser to handle this block.
+        with patch.dict(collector.selectors, {"research_head": ".research-tab"}):
+            for biography in ("个人简介中提到研究兴趣为区域治理。曾任讲师。", "研究兴趣：区域治理。"):
+                with self.subTest(biography=biography):
+                    body = BeautifulSoup(f"""
+                        <main><p>{biography}</p><h3>研究方向</h3>
+                        <ul><li>机器学习</li><li>计算社会科学</li></ul>
+                        <h3>开设课程</h3><p>数据科学导论</p></main>""", "lxml").main
+                    research, _ = collector.section_values(body)
+                    self.assertEqual(research, "机器学习\n计算社会科学")
+
+    def test_faculty_research_keywords_preserve_terms_and_filter_prose(self):
+        self.assertEqual(research_keywords(
+            "1. 人工智能：大模型推理；方向一：量子计算\n（一）教育经济学\n研究方向1：机器学习（含深度学习、强化学习）"
+        ), "人工智能,大模型推理,量子计算,教育经济学,机器学习,深度学习,强化学习")
+        self.assertEqual(research_keywords(
+            "(1) AI，ai、Machine    Learning；machine learning。"
+            "围绕产业需求深入开展跨学科研究，结合实证资料分析社会发展机制；"
+            "致力于改进模型性能；旨在构建高效率工具；面向产业需求开展跨学科研究\n"
+            "人类活动和自然活动双重胁迫下的海岸带碳循环；Computational Methods for Social Choice"
+        ), "AI,Machine Learning,人类活动和自然活动双重胁迫下的海岸带碳循环,Computational Methods for Social Choice")
+        self.assertEqual(research_keywords("1. 物理学科教育 2. 应用物理（薄膜科学与技术）"),
+                         "物理学科教育,应用物理（薄膜科学与技术）")
+
+    def test_faculty_research_keywords_reject_generated_evidence_templates(self):
+        for detail in (
+            "本地关联专利涉及核磁共振等主题。",
+            "本地关联论文和专利涉及抗肿瘤化合物、分子筛选等主题。",
+            "本地关联论文包括《潮汐泥沙输运》《图像分割》。",
+        ):
+            with self.subTest(detail=detail):
+                self.assertIsNone(research_keywords(detail))
+
+    def test_faculty_research_keywords_expand_groups_in_order(self):
+        self.assertEqual(research_keywords("隐私计算与AI安全（聚焦联邦学习、AI攻防、大模型隐私安全）"),
+                         "隐私计算与AI安全,联邦学习,AI攻防,大模型隐私安全")
+        self.assertEqual(research_keywords(
+            "科技地理与科技战略（绿色技术创新、国际科技创新中心建设、科技地缘政治、企业科技创新、国别科技地理）"
+        ), "科技地理与科技战略,绿色技术创新,国际科技创新中心建设,科技地缘政治,企业科技创新,国别科技地理")
+        self.assertEqual(research_keywords(
+            "人工智能（机器学习（深度学习、强化学习）、自然语言处理）；机器学习；量子计算"
+        ), "人工智能,机器学习,深度学习,强化学习,自然语言处理,量子计算")
+        self.assertEqual(research_keywords("生态学；物理学；教育学；地理学；社会学；计算科学"),
+                         "生态学,物理学,教育学,地理学,社会学")
+        self.assertEqual(research_keywords("G蛋白偶联受体（GPCR）、合成孔径雷达（SAR）"),
+                         "G蛋白偶联受体（GPCR）,合成孔径雷达（SAR）")
+
+    def test_faculty_research_keywords_do_not_keep_narrative_fragments(self):
+        self.assertEqual(research_keywords(
+            "研究方向：材料化学、柔性电子；本课题组结合实际问题开展研究，持续完善实验平台和数据库。\n"
+            "半导体器件，环境毒理学"
+        ), "材料化学,柔性电子,半导体器件,环境毒理学")
+
+    def test_faculty_keywords_keep_numbered_topics_from_research_question_profile(self):
+        detail = (
+            "主要研究方向为 应用积极心理学 。主要包括以下三个子方向和研究问题：\n"
+            "（1）积极组织行为（positive organizational behavior）：\n"
+            "主要关注：如何促进和维持（工作）心流体验？如何在长期促进员工的可持续发展和绩效水平？\n"
+            "（2）幸福科学（well-being science）\n"
+            "主要关注：实现幸福感和享乐幸福感的关系是什么？如何提升人的实现幸福感？\n"
+            "（3）积极科技（positive technology）\n"
+            "主要关注：如何将积极心理学的相关理论落地，创造有影响力的产品（如APP）及服务。"
+        )
+        self.assertEqual(research_keywords(detail), (
+            "应用积极心理学,积极组织行为,positive organizational behavior,"
+            "幸福科学,well-being science,积极科技,positive technology"
+        ))
+
+    def test_faculty_keywords_skip_numbered_work_explanations_but_keep_short_focus_list(self):
+        self.assertEqual(research_keywords(
+            "（1）信息检索\n主要关注：如何优化实验室工作流程，设备管理、日程协调？\n"
+            "（2）统计学习\n（3）空间分析\n（4）数据可视化\n（5）计算社会科学"
+        ), "信息检索,统计学习,空间分析,数据可视化,计算社会科学")
+        self.assertEqual(research_keywords("主要关注：量子计算、光量子器件"), "量子计算,光量子器件")
+        self.assertEqual(research_keywords(
+            "（1）信息检索：主要关注：如何优化索引？\n（2）人工智能：大模型推理。"
+        ), "信息检索,人工智能,大模型推理")
+
+    def test_faculty_research_keywords_remove_chinese_introductory_phrases(self):
+        self.assertIsNone(research_keywords("主要集中于如下领域"))
+        self.assertEqual(research_keywords("主要集中于如下领域：\n种群遗传学；古生态学"),
+                         "种群遗传学,古生态学")
+        self.assertEqual(research_keywords("主要集中于：分子生态学；古遗传学"),
+                         "分子生态学,古遗传学")
+
+    def test_faculty_research_keywords_remove_list_introductions_without_losing_topics(self):
+        detail = ("数据管理与信息系统‚包括：Web数据管理、中文Web基础设施、Web搜索与挖掘；"
+                  "数据流与数据挖掘、复杂事件处理与实时商务智能、不确定数据管理及其应用；"
+                  "数据密集的计算、分布存储与计算、对等计算系统及其数据管理、Web服务计算")
+        expected = "数据管理与信息系统,Web数据管理,中文Web基础设施,Web搜索与挖掘,数据流与数据挖掘"
+        self.assertEqual(research_keywords(detail), expected)
+        self.assertEqual(research_keywords(detail.replace("包括：Web", "涵盖Web")), expected)
+        self.assertEqual(research_keywords("水污染控制，主要包括以下方向：雨水排水管网系统优化"),
+                         "水污染控制,雨水排水管网系统优化")
+        self.assertEqual(research_keywords("量子材料：拓扑绝缘体、二维半导体"), "量子材料,拓扑绝缘体,二维半导体")
+
+    def test_faculty_research_keywords_drop_incomplete_english_hyphenated_terms(self):
+        self.assertIsNone(research_keywords("LLM-based；reinforcement-"))
+        self.assertEqual(research_keywords(
+            "LLM-BASED；reinforcement-；LLM-based reasoning；high-dimensional statistics"
+        ), "LLM-based reasoning,high-dimensional statistics")
+        self.assertEqual(research_keywords(
+            "从重大疾病（心血管、肿瘤、罕见病）临床队列出发；面向极端环境；柔性电子器件的环境；"
+            "在单维度组学数据分析的基础上；针对单维度组学数据分析或多组学数据整合分析任务；"
+            "金融领域数据挖掘相关应用及技术研究；Current projects；System Optimization Lab of ECNU；"
+            "环境毒理学"
+        ), "环境毒理学")
+
+    def test_faculty_keywords_use_named_research_section_and_skip_citation_asides(self):
+        self.assertEqual(research_keywords(
+            "*** 实验室信息 ***\nExample Lab （human and AI lab）\n曾任多个项目职务。目前主要的研究方向为：\n"
+            "1. 森林群落多样性监测与保护：基于遥感方法，监测植物群落变化。\n"
+            "2. 海岸带水沙动力（泥沙输运、潮汐动力）\n*** 招生信息 ***\n专业要求：软件工程"
+        ), "森林群落多样性监测与保护,海岸带水沙动力,泥沙输运,潮汐动力")
+        self.assertEqual(research_keywords(
+            "Research Highlights: https://example.test/publications\nCurrent projects:\n"
+            "量子化学（DFT, and QM/MM） (2013 Nobel Prize in Chemistry was awarded to Author A, Author B)\n"
+            "Deep Machine Learning"
+        ), "量子化学,DFT,QM/MM,Deep Machine Learning")
+
+    def test_faculty_keywords_skip_evidence_and_enrollment_labels(self):
+        self.assertEqual(research_keywords(
+            "新闻业转型：\n论文，传播业的转型 [J]. 新闻记者（CSSCI），2018(4):43-62.\n"
+            "上海哲社项目，智能媒体发展（2024BXW005），主持，在研。\n比较传媒体制："
+        ), "新闻业转型,比较传媒体制")
+        self.assertEqual(research_keywords(
+            "感兴趣的研究方向包括以下几点：\n"
+            "1）：战略运营管理（学术研究生、MBA指导方向）\n"
+            "2）：服务运作管理（管理科学与工程、硕士生、博士后指导方向）"
+        ), "战略运营管理,服务运作管理,管理科学与工程")
 
     def test_faculty_profile_collects_distinct_publication_sections(self):
         context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})
@@ -523,7 +659,7 @@ class SchoolCompletion(unittest.TestCase):
               <div class="tt"><h3 class="tit">学术成果</h3></div><div class="con"><p></p></div>
             </div>""", "lxml")
         values = collector.profile_values(page, {"title": "李老师"}, "音乐学院")
-        self.assertEqual(values["研究方向关键词"], "晚清民国词学与女性文学研究")
+        self.assertNotIn("研究方向关键词", values)
         self.assertEqual(values["代表性成果"], "1. 歌剧教学研究，《音乐艺术》，2025年。")
 
     def test_department_publications_survive_heading_tags_and_stop_at_projects(self):
@@ -620,6 +756,125 @@ class SchoolCompletion(unittest.TestCase):
                 return_value=fake({"研究方向详述": "关联成果涉及潮汐泥沙输运与图像分割。"})):
             profile = enrich_records(self.db, kind="faculty", mode="llm", ids=[linked])
         self.assertEqual(profile["items"][0]["values"]["研究方向详述"], "关联成果涉及潮汐泥沙输运与图像分割。")
+
+    def test_faculty_deepseek_enrichment_uses_only_redacted_public_detail(self):
+        detail = "齐老师：人工智能、机器学习（含深度学习、强化学习）\n联系邮箱：test@example.com"
+        with self.db.write() as conn:
+            offline = self.teacher(conn, "offline-keywords", "秦老师", "x", 研究方向详述=detail)
+            online = self.teacher(conn, "llm-keywords", "齐老师", "x", 研究方向详述=detail)
+        result = enrich_records(self.db, ids=[offline], dry_run=False)
+        self.assertEqual(result["updated"], 0)
+
+        responses = []
+        def response(request):
+            self.assertEqual(str(request.url), "https://api.deepseek.com/chat/completions")
+            payload = json.loads(request.content)
+            self.assertEqual((payload["model"], payload["thinking"]), ("deepseek-flash", {"type": "disabled"}))
+            responses.append(json.loads(payload["messages"][1]["content"]))
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"topics": [
+                {"term": "人工智能", "evidence": "人工智能"},
+                {"term": "机器学习（含深度学习、强化学习）", "evidence": "机器学习（含深度学习、强化学习）"},
+                {"term": "计算机视觉", "evidence": "人工智能"},
+                {"term": "深度学习", "evidence": "深度学习，强化学习"},
+            ]})}}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(response))
+        with patch.dict("os.environ", {"DEEPSEEK_API_KEY": "fixture", "LLM_API_BASE": "", "LLM_API_KEY": "", "LLM_MODEL": ""}), \
+                patch("app.enrich.httpx.Client", return_value=client):
+            result = enrich_records(self.db, mode="llm", ids=[online], dry_run=False)
+        self.assertEqual(responses, [{"研究方向详述": "[已隐去]：人工智能、机器学习（含深度学习、强化学习）"}])
+        self.assertEqual(result["items"][0]["values"]["研究方向关键词"],
+                         "人工智能,机器学习（含深度学习、强化学习）")
+        self.assertNotIn("研究方向详述", result["items"][0]["values"])
+
+    def test_faculty_llm_enrichment_merges_only_missing_unlocked_fields(self):
+        linked, _, _, _, _ = self.academic_fixture()
+        faculty = records["faculty"]
+        with self.db.write() as conn:
+            original = conn.scalar(select(faculty.c["values"]).where(faculty.c.id == linked))
+            conn.execute(update(faculty).where(faculty.c.id == linked).values(
+                values=original | {"研究方向关键词": "保留的原关键词"}, locked_fields=["代表性成果"]))
+        with patch("app.enrich.LLMEnricher") as model:
+            model.return_value.enrich.return_value = {"研究方向关键词": "意外返回的新词",
+                "研究方向详述": "模型整理的泥沙输运方向", "代表性成果": "意外返回的锁定字段"}
+            output = enrich_records(self.db, mode="llm", ids=[linked], dry_run=False, overwrite=False)
+        self.assertEqual(output["updated"], 1)
+        self.assertFalse(output["conflicts"])
+        with self.db.engine.connect() as conn:
+            values = conn.scalar(select(faculty.c["values"]).where(faculty.c.id == linked))
+        self.assertEqual(values["研究方向关键词"], "保留的原关键词")
+        self.assertEqual(values["研究方向详述"], "模型整理的泥沙输运方向")
+        self.assertNotIn("代表性成果", values)
+
+    def test_faculty_collection_only_refreshes_keywords_from_live_public_detail(self):
+        run_manager = RunManager(self.db)
+        teacher_url = "https://faculty.ecnu.edu.cn/teacher.htm"
+        table = records["faculty"]
+
+        def entry(name, detail, url=teacher_url):
+            return Entry("faculty", name, {"姓名": name, "研究方向详述": detail}, url,
+                         org_id=self.units["x"], faculty_research_source=(url, detail))
+
+        def values(name):
+            with self.db.engine.connect() as conn:
+                return conn.scalar(select(table.c["values"]).where(table.c.unique_key == name))
+
+        pending = []
+
+        def collect(collector):
+            for item in pending:
+                collector.ctx.emit(item)
+
+        with patch.dict("os.environ", {"DEEPSEEK_API_KEY": "fixture"}), \
+                patch.object(COLLECTORS["ecnu_faculty"], "collect", collect), \
+                patch("app.runner.KeywordModel") as provider:
+            extract = provider.return_value.extract
+            extract.side_effect = lambda source: source
+            pending[:] = [entry("首位教师", "量子计算"), entry("外部来源", "图像分割", "https://outside.invalid/")]
+            result = run_manager.execute("ecnu_faculty")
+            self.assertEqual(result["status"], "succeeded", result)
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子计算")
+            self.assertNotIn("研究方向关键词", values("外部来源"))
+            extract.assert_called_once_with("量子计算")
+
+            pending[:] = [entry("首位教师", "量子纠缠")]
+            self.assertEqual(run_manager.execute("ecnu_faculty")["status"], "succeeded")
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
+            self.assertEqual(extract.call_count, 2)
+            with self.db.write() as conn:
+                conn.execute(update(table).where(table.c.unique_key == "首位教师").values(locked_fields=["研究方向关键词"]))
+            pending[:] = [entry("首位教师", "量子磁性")]
+            self.assertEqual(run_manager.execute("ecnu_faculty")["status"], "succeeded")
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
+            self.assertEqual(extract.call_count, 2)
+
+            with self.db.write() as conn:
+                conn.execute(update(table).where(table.c.unique_key == "首位教师").values(locked_fields=[]))
+            extract.side_effect = KeywordProviderError("服务临时不可用")
+            pending[:] = [entry("首位教师", "实验量子光学"), entry("后续教师", "量子密钥分配")]
+            self.assertEqual(run_manager.execute("ecnu_faculty")["status"], "succeeded")
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
+            self.assertEqual(values("后续教师")["研究方向详述"], "量子密钥分配")
+            self.assertEqual(extract.call_count, 3)
+
+            pending[:] = [entry("首位教师", "半导体光子学")]
+            self.assertEqual(run_manager.execute("ecnu_faculty", dry_run=True)["status"], "succeeded")
+            self.assertEqual(run_manager.execute("ecnu_faculty", overrides={"replay_cache": True})["status"], "succeeded")
+            self.assertEqual(extract.call_count, 3)
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
+
+    def test_faculty_offline_enrichment_preserves_public_detail_and_omits_keywords(self):
+        linked, _, _, _, _ = self.academic_fixture()
+        faculty = records["faculty"]
+        with self.db.write() as conn:
+            original = conn.scalar(select(faculty.c["values"]).where(faculty.c.id == linked))
+            conn.execute(update(faculty).where(faculty.c.id == linked).values(
+                values=original | {"研究方向详述": "方向一：机器学习"}))
+        result = enrich_records(self.db, ids=[linked])
+        values = result["items"][0]["values"]
+        self.assertTrue(values["代表性成果"])
+        self.assertNotIn("研究方向详述", values)
+        self.assertNotIn("研究方向关键词", values)
 
     def add_paper(self, title, *, abstract="可供模型核对的技术摘要", question=None, review="pending", locked=False):
         with self.db.write() as conn:

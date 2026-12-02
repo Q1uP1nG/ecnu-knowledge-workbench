@@ -7,10 +7,13 @@ from app.db import Database
 from app.demo import seed
 from app.enrich import enrich_records
 from app.faculty_identity import confirm_identity, detach_profile, identity_candidates
+from app.faculty_keyword_backfill import backfill_faculty_keywords
+from app.faculty_keyword_import import apply_faculty_keyword_results
 from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx, require_excel_import_write_enabled
 from app.maintenance import cleanup
 from app.paper_faculty import link_faculty_papers
+from app.patent_backfill import backfill_patents
 from app.patent_faculty import link_faculty_patents
 from app.research_refresh import RESEARCH_SOURCES, refresh_links
 from app.runner import OPTIONS, STATUS_KEYS, RunManager, options_for
@@ -65,6 +68,13 @@ def parser():
     maintain.add_argument("--keep-snapshots", type=int, default=1, metavar="N")
     maintain.add_argument("--dry-run", action="store_true", help="仅统计待裁剪快照和孤儿文件")
     maintain.add_argument("--vacuum", action="store_true", help="清理后压缩 SQLite 文件")
+    backfill = commands.add_parser("backfill-patents", help="用本地快照补齐已有专利的编号与公开文献")
+    backfill.add_argument("--dry-run", action="store_true", help="使用临时副本预览回填数量和异常")
+    faculty_keywords = commands.add_parser("backfill-faculty-keywords", help="重算师资研究方向关键词并保留人工锁")
+    faculty_keywords.add_argument("--dry-run", action="store_true", help="使用临时一致副本预览改动")
+    keyword_source = faculty_keywords.add_mutually_exclusive_group()
+    keyword_source.add_argument("--model-results", metavar="DIRECTORY", help="应用已生成并核验的 DeepSeek 关键词批次")
+    keyword_source.add_argument("--from-linked-works", action="store_true", help="用关联论文和专利补齐详述、关键词均为空的记录")
     run = commands.add_parser("run", help="执行一次采集")
     run.add_argument("--source", choices=tuple(COLLECTORS), required=True)
     run.add_argument("--mode", choices=("incremental", "full"), default="incremental")
@@ -133,11 +143,20 @@ def run_all(manager, scope, overrides):
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    args = parser().parse_args()
+    argument_parser = parser()
+    args = argument_parser.parse_args()
+    if args.command in {"backfill-patents", "backfill-faculty-keywords"} and not (args.dry_run or args.db):
+        argument_parser.error("正式回填须使用 --db 显式指定现有 SQLite 文件")
     if args.command == "import" and not args.dry_run:
         require_excel_import_write_enabled()
 
     def execute(db):
+        if args.command == "backfill-patents":
+            return backfill_patents(db, dry_run=args.dry_run)
+        if args.command == "backfill-faculty-keywords":
+            if args.model_results:
+                return apply_faculty_keyword_results(db, args.model_results, dry_run=args.dry_run)
+            return backfill_faculty_keywords(db, dry_run=args.dry_run, from_linked_works=args.from_linked_works)
         if args.command == "faculty-identity":
             if args.action == "candidates":
                 with db.preview_copy(require_existing=True) as preview:

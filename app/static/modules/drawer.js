@@ -1,13 +1,16 @@
 import { api, jsonResponse } from "../api.js";
-import { readOnlyValue } from "../columns.js?v=workbench-polish";
+import { readOnlyValue } from "../columns.js?v=patent-application-number";
 import { clone, compare } from "./shared.js?v=workbench-modules";
+
+const patentIdentifierNames = ["专利号", "申请号", "申请日", "公开/公告号", "公开/公告日"];
+const publicationStages = { application_publication: "申请公布", grant_announcement: "授权公告", publication: "公开" };
 
 export default {
   data() {
     return {
       drawerStack: [], recordMode: "read", drawerOrigin: null, reviewCursor: null, recordSession: 0,
       pickerQuery: "", editKind: "", original: null, originals: [], uploading: false, dragOriginal: false,
-      allowRecrawl: false,
+      allowRecrawl: false, patentPublicationsError: "",
     };
   },
   computed: {
@@ -16,9 +19,14 @@ export default {
         papers: ["解决的核心问题", "技术摘要", "作者", "第一作者", "发表年份"] }[this.editKind] || [];
       const spec = this.schema[this.editKind];
       if (!spec || !this.original) return [];
-      const fields = this.readFields(spec.fields.filter(field => field.name !== spec.title), this.original.values);
+      const fields = this.readFields(spec.fields.filter(field => field.name !== spec.title &&
+        (this.editKind !== "patents" || !patentIdentifierNames.includes(field.name))), this.original.values);
       const rank = name => priority.includes(name) ? priority.indexOf(name) : priority.length;
       return fields.sort((a, b) => rank(a.name) - rank(b.name));
+    },
+    patentIdentifiers() {
+      if (this.editKind !== "patents" || !this.original) return [];
+      return patentIdentifierNames.map(name => ({ name, text: this.original.values[name] }));
     },
     legacyImages() {
       if (this.editKind !== "services") return [];
@@ -40,10 +48,12 @@ export default {
     },
   },
   methods: {
+    publicationStage(stage) { return publicationStages[stage] || publicationStages.publication; },
     readFields(fields, values) {
       return fields.map(field => {
         const paperFocus = this.editKind === "papers" && ["解决的核心问题", "技术摘要"].includes(field.name);
-        return { ...field, ...readOnlyValue(field.name, values[field.name]), wide: field.long || paperFocus, paperFocus };
+        const facultyKeywords = this.editKind === "faculty" && field.name === "研究方向关键词";
+        return { ...field, ...readOnlyValue(field.name, values[field.name]), wide: field.long || paperFocus || facultyKeywords, paperFocus };
       }).filter(field => field.paperFocus || field.text != null && String(field.text).trim());
     },
     originalStatus(status) { return { downloaded: "已归档", manual: "人工上传", link_only: "仅链接", failed: "获取失败" }[status]; },
@@ -107,6 +117,7 @@ export default {
       this.editKind = kind;
       this.editingId = record?.id || null;
       this.original = record ? clone(record) : null;
+      this.patentPublicationsError = "";
       this.originals = [];
       this.related = {};
       this.relatedExcluded = {};
@@ -131,6 +142,8 @@ export default {
       this.$refs.dialog.querySelector("h2")?.focus({ preventScroll: true });
       if (record) {
         const original = this.original;
+        const publications = kind === "patents" && mode === "read" && !Array.isArray(original.publications)
+          ? this.loadPatentPublications(original, token) : null;
         const targets = { faculty: ["papers", "patents"], papers: ["faculty"], patents: ["faculty"] };
         for (const target of targets[kind] || []) {
           this.loadRelated(target, 0, token);
@@ -141,6 +154,16 @@ export default {
           if (token !== this.recordSession || this.original !== original) return;
           this.originals = files;
         } catch (err) { if (token === this.recordSession && this.original === original) this.modalError = err.message; }
+        finally { await publications; }
+      }
+    },
+    async loadPatentPublications(record, token) {
+      const isCurrent = () => token === this.recordSession && this.original === record;
+      try {
+        const detail = await api(`records/patents/${record.id}`);
+        if (isCurrent()) record.publications = detail.publications || [];
+      } catch (err) {
+        if (isCurrent()) this.patentPublicationsError = err.message;
       }
     },
     recordRequestFailed(token, err) {

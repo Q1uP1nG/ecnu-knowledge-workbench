@@ -435,6 +435,45 @@ class FullLibrary(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "未在自定义院系目录匹配"):
                 collector.collect_unit(unit)
 
+    def test_unit_directory_hint_is_a_fallback_for_missing_collectable_directories(self):
+        config = self.db.config["sources"][FACULTY]
+        directories = ["经济与管理学院", "公共管理学院", "统计学院", "中国语言文学系", "历史学系", "哲学系"]
+        sync_units(self.db, [
+            Unit("economics", "经济与管理学部", "学部", faculty_url="https://sem.ecnu.edu.cn/teachers"),
+            Unit("humanities", "人文社会科学学院", "学院", faculty_url="https://www.ecnu.edu.cn/teachers"),
+            *[Unit(f"department-{i}", name, "学院", "economics" if i < 3 else "humanities",
+                   faculty_url=config["department_sources"][name]["url"]) for i, name in enumerate(directories)],
+            Unit("statistics-lab", "统计研究中心", "研究机构", "department-2",
+                 faculty_url="https://stat.ecnu.edu.cn/center/teachers"),
+        ])
+        with TestClient(create_app(self.path)) as client:
+            def get_units_by_name():
+                response = client.get("/api/units")
+                self.assertEqual(response.status_code, 200, response.text)
+                return {unit["name"]: unit for unit in response.json()}
+
+            def edit_unit(name, **fields):
+                response = client.patch(f"/api/units/{rows[name]['id']}", json=fields)
+                self.assertEqual(response.status_code, 200, response.text)
+
+            rows = get_units_by_name()
+            for name in directories:
+                with self.subTest(unit=name):
+                    self.assertIn(name, config["directory_hints"])
+                    self.assertIsNone(rows[name]["directory_hint"])
+
+            edit_unit("哲学系", enabled=False)
+            edit_unit("中国语言文学系", faculty_url="")
+            edit_unit("统计学院", faculty_url="")
+            rows = get_units_by_name()
+            self.assertIsNone(rows["哲学系"]["directory_hint"])
+            self.assertEqual(rows["中国语言文学系"]["directory_hint"], rows["人文社会科学学院"]["id"])
+            self.assertIsNone(rows["统计学院"]["directory_hint"])
+
+            edit_unit("统计研究中心", enabled=False)
+            rows = get_units_by_name()
+            self.assertEqual(rows["统计学院"]["directory_hint"], rows["经济与管理学部"]["id"])
+
     def test_custom_campus_directory_checks_redirect_before_fetching(self):
         collector = self.collector(FacultyCollector, FACULTY)
         collector.response_location = "http://not-campus.example/teachers"

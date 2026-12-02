@@ -30,7 +30,7 @@ def paper_keys_need_cascade(conn):
 def research_schema_needs_migration(execute):
     return (any(not list(execute(f"PRAGMA table_info({table})")) for table in (
                 "paper_doi_conflicts", "faculty_profile_checks", "research_link_overrides",
-                "paper_source_authors", "patent_revoked_keys")) or
+                "paper_source_authors", "patent_revoked_keys", "patent_publications")) or
             "basis" not in {row[1] for row in execute("PRAGMA table_info(paper_org_units)")} or
             not {"org_unit_basis", "number_key"} <= {row[1] for row in execute("PRAGMA table_info(kb_patents)")})
 
@@ -236,6 +236,19 @@ patent_revoked_keys = Table("patent_revoked_keys", metadata,
     Column("record_id", ForeignKey("kb_patents.id", ondelete="CASCADE"), primary_key=True),
     Column("key", String, primary_key=True),
 )
+patent_publications = Table("patent_publications", metadata,
+    Column("patent_id", ForeignKey("kb_patents.id", ondelete="CASCADE"), primary_key=True, index=True),
+    Column("jurisdiction", String, primary_key=True, default="", server_default=""),
+    Column("doc_number", String, primary_key=True),
+    Column("kind_code", String, primary_key=True, default="", server_default=""),
+    Column("full_number", String, nullable=False),
+    Column("stage", String, CheckConstraint("stage IN ('application_publication', 'grant_announcement', 'publication')"),
+           nullable=False),
+    Column("pub_date", String, nullable=False, default="", server_default=""),
+    Column("normalized_key", String, nullable=False, index=True),
+    Column("source_id", String, nullable=False),
+)
+Index("ix_patent_publications_doc_number", patent_publications.c.doc_number)
 patent_number_index = Index("ix_kb_patents_number_key", records["patents"].c.number_key)
 faculty_profile_checks = Table("faculty_profile_checks", metadata,
     Column("profile_key", String, primary_key=True),
@@ -381,10 +394,15 @@ class Database:
         patent_number_index.create(conn, checkfirst=True)
 
     def backup_before_migration(self):
+        return self.backup_existing("before-schema")
+
+    def backup_existing(self, label):
         folder = self.path.parent / "backups"
         folder.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%fZ")
-        target = folder / f"before-schema-{self.path.stem}-{stamp}.sqlite3"
+        target = folder / f"{label}-{self.path.stem}-{stamp}.sqlite3"
+        with target.open("xb"):
+            pass
         try:
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as source, \
                  closing(sqlite3.connect(target)) as backup:
@@ -392,6 +410,7 @@ class Database:
         except BaseException:
             target.unlink(missing_ok=True)
             raise
+        return target
 
     @contextmanager
     def preview_copy(self, *, require_existing=False):

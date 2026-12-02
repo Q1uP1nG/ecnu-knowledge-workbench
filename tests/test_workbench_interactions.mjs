@@ -251,6 +251,89 @@ test("closing or replacing a drawer discards late record responses", async () =>
   assert.deepEqual(state.originals, []);
 });
 
+test("faculty keywords span the record drawer while short metadata stays in two columns", () => {
+  const state = makeWorkbench("faculty");
+  state.editKind = "faculty";
+  state.schema.faculty.fields = [{ name: "所属学院/系" }, { name: "职称" }, { name: "研究方向关键词" }];
+  state.original = { values: { "所属学院/系": "计算机科学与技术学院", 职称: "教授",
+    研究方向关键词: "数据管理与信息系统,Web数据管理,中文Web基础设施,Web搜索与挖掘" } };
+  assert.deepEqual(state.detailFields.map(({ name, wide }) => [name, wide]), [
+    ["所属学院/系", false], ["职称", false], ["研究方向关键词", true],
+  ]);
+});
+
+test("patent list columns and read-only drawer display identifiers and both publication stages", async () => {
+  globalThis.document = { activeElement: null };
+  const state = makeWorkbench("patents");
+  const names = ["专利号", "申请号", "申请日", "公开/公告号", "公开/公告日"];
+  state.schema.patents = { label: "专利", title: "专利名称", sections: [],
+    fields: ["专利名称", ...names, "授权年份"].map(name => ({ name })) };
+  const values = {
+    专利名称: "专利样本", 专利号: "202611232307", 申请号: "CN202611232307.3", 申请日: "2026-08-14",
+    "公开/公告号": "CN122799983B", "公开/公告日": "2026-10-30", 授权年份: 2026,
+  };
+  const row = { id: 80, values, locked_fields: ["申请号"] };
+  const publications = [
+    { stage: "grant_announcement", full_number: "CN122799983B", pub_date: "2026-10-30" },
+    { stage: "application_publication", full_number: "CN122799983A", pub_date: "2026-09-30" },
+  ];
+  const requests = [];
+  globalThis.fetch = async url => {
+    requests.push(url);
+    if (url === "/api/records/patents/80") return json({ ...row, publications });
+    if (url === "/api/units" || url.endsWith("/attachments")) return json([]);
+    return json({ total: 0, items: [] });
+  };
+  const columns = [
+    { label: "申请号", value: "CN202611232307.3" },
+    { label: "公开/公告号", value: "CN122799983B" },
+    { label: "授权年份", value: 2026 },
+  ];
+  assert.deepEqual(state.columnLabels("patents"), columns.map(column => column.label));
+  assert.deepEqual(state.rowColumns(row), columns);
+  assert.deepEqual(state.rowColumns({ values: { 专利号: "202611232307" } })[0], { label: "申请号", value: "" });
+  state.unitKind = "patents";
+  state.unitRecords = { items: [row], total: 1 };
+  assert.deepEqual(state.unitRecordRows[0].secondary, columns);
+  await state.openRecord(row, "patents", "read", true);
+  assert.equal(requests.filter(url => url === "/api/records/patents/80").length, 1);
+  assert.deepEqual(state.patentIdentifiers, names.map(name => ({ name, text: values[name] })));
+  assert.deepEqual(state.detailFields.map(field => field.name), ["授权年份"]);
+  assert.equal(state.isFieldLocked("申请号"), true);
+  assert.deepEqual(state.original.publications.map(publication =>
+    [state.publicationStage(publication.stage), publication.full_number, publication.pub_date]), [
+    ["授权公告", "CN122799983B", "2026-10-30"], ["申请公布", "CN122799983A", "2026-09-30"],
+  ]);
+  assert.equal(row.publications, undefined);
+});
+
+test("a stale patent-detail response cannot replace the next drawer's publications", async () => {
+  globalThis.document = { activeElement: null };
+  const state = makeWorkbench("patents");
+  state.schema.patents = { label: "专利", title: "专利名称", sections: [] };
+  let started, finish;
+  const pending = new Promise(resolve => { started = resolve; });
+  const detailRequests = [];
+  globalThis.fetch = async url => {
+    if (/^\/api\/records\/patents\/\d+$/.test(url)) {
+      detailRequests.push(url);
+      started();
+      return new Promise(resolve => { finish = resolve; });
+    }
+    if (url === "/api/units" || url.endsWith("/attachments")) return json([]);
+    return json({ total: 0, items: [] });
+  };
+  const first = state.openRecord({ id: 80, values: { 专利名称: "专利甲" } });
+  await pending;
+  const publications = [{ stage: "publication", full_number: "WO2026100001A1", pub_date: "" }];
+  await state.openRecord({ id: 81, values: { 专利名称: "专利乙" }, publications });
+  finish(json({ publications: [{ stage: "grant_announcement", full_number: "CN122799983B" }] }));
+  await first;
+  assert.deepEqual(detailRequests, ["/api/records/patents/80"]);
+  assert.equal(state.editingId, 81);
+  assert.deepEqual(state.original.publications, publications);
+});
+
 test("cancelling unlink or switching records during confirmation sends no write", async () => {
   globalThis.document = { activeElement: null };
   const requests = [];
@@ -657,6 +740,38 @@ test("unit search reveals a matching descendant and clearing keeps the original 
   state.unitQuery = "";
   assert.deepEqual(state.filteredTree.map(unit => unit.id), [1, 2, 4]);
   assert.deepEqual(state.collapsed, { 2: true });
+});
+
+test("unit collection labels ignore stale hints for independently collectable units", () => {
+  const state = makeWorkbench();
+  state.units = [
+    { id: 1, parent_id: null, name: "经济与管理学部", enabled: true, faculty_url: "https://sem.ecnu.edu.cn/" },
+    { id: 2, parent_id: 1, name: "公共管理学院", enabled: true, faculty_url: "https://spm.ecnu.edu.cn/", directory_hint: 1 },
+    { id: 3, parent_id: 1, name: "统计学院", enabled: true, directory_hint: 1 },
+    { id: 4, parent_id: 3, name: "统计研究中心", enabled: true, faculty_url: "https://stat.ecnu.edu.cn/" },
+    { id: 5, parent_id: 1, name: "交叉研究平台", enabled: true, research_platform: true, directory_hint: 1 },
+  ];
+  const template = readFileSync(new URL("../app/static/index.html", import.meta.url), "utf8");
+  assert.match(template, /v-else-if="unit\.directory_hint && !unitEligibility\.get\(unit\.id\)"[^>]*>由其他院系采集/);
+  assert.doesNotMatch(template, /unitCollectionLabel[^\n]*可独立采集/);
+  for (const id of [2, 3]) {
+    state.selectedUnit = id;
+    assert.equal(state.unitEligibility.get(id), true);
+    assert.equal(state.directoryHint, undefined);
+    assert.equal(state.unitCollectionLabel, "可独立采集");
+  }
+  state.units.find(unit => unit.id === 4).enabled = false;
+  assert.equal(state.unitEligibility.get(3), false);
+  assert.equal(state.directoryHint.id, 1);
+  assert.equal(state.unitCollectionLabel, "师资由 经济与管理学部 采集");
+  const pausedUnit = state.activeUnit;
+  pausedUnit.enabled = false;
+  assert.equal(state.directoryHint.id, 1);
+  assert.equal(state.unitCollectionLabel, "已暂停采集");
+  pausedUnit.enabled = true;
+  assert.equal(state.unitCollectionLabel, "师资由 经济与管理学部 采集");
+  state.selectedUnit = 5;
+  assert.equal(state.unitCollectionLabel, "学者来自关联成果");
 });
 
 test("download prevents duplicate requests and strict mode applies only to Excel and ZIP", async t => {

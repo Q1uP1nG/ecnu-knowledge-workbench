@@ -16,7 +16,8 @@ from sqlalchemy import func, select
 
 from .attachments import clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
-from .schema import AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, POLICY, RESEARCH, SERVICE, SPECS
+from .schema import (AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, PATENT_NUMBER_FIELDS,
+                     POLICY, RESEARCH, SERVICE, SPECS)
 from .store import UNIT_RECORD_KINDS, record_filters, unit_record_filter
 
 GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",),
@@ -164,6 +165,9 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
                     for entry in horizontal_rows(kind, row["values"]):
                         if kind == "faculty":
                             entry = entry | {FACULTY_UNIT_COLUMN: row["linked_unit"]}
+                        if kind == "patents":
+                            entry = entry | {field: str(entry[field]) for field in PATENT_NUMBER_FIELDS
+                                             if entry.get(field) is not None}
                         values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
                         write_row(sheet, row_index, values, widths=widths)
                         url = row["source_url"] or ""

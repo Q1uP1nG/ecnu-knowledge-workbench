@@ -4,9 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>华东师大科技园｜知识库工作台</title>
-  <link rel="stylesheet" href="/static/style.css?v=audit-fixes">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23a62639'/%3E%3Cpath d='M7 12.5 18 6l11 6.5v12L18 31 7 24.5zM7 12.5 18 19l11-6.5M18 19v12M12.5 9.25l11 6.5' fill='none' stroke='%23fff5f6' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css?v=patent-columns">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=audit-fixes"></script>
+  <script type="module" src="/static/workbench.js?v=faculty-keyword-layout"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -194,7 +195,7 @@
                   <button class="tree-name" @click="selectUnit(unit.id)">{{ unit.name }}
                     <small v-if="!unit.enabled" class="tag-muted">停用</small>
                     <small v-else-if="unit.research_platform" class="tag-muted" title="跨院科研平台，师资按关联成果聚合展示">科研平台</small>
-                    <small v-else-if="unit.directory_hint" class="tag-muted">由其他院系采集</small>
+                    <small v-else-if="unit.directory_hint && !unitEligibility.get(unit.id)" class="tag-muted">由其他院系采集</small>
                     <small v-else-if="!unitEligibility.get(unit.id)" class="tag-muted">未配置独立教师目录</small>
                   </button>
                 </div>
@@ -212,7 +213,7 @@
               </template>
             </nav>
             <div class="panel-head"><div><h2>{{ activeUnit.name }}</h2>
-              <p>{{ activeUnit.type }} · <span>{{ unitCollectionLabel }}</span><span v-if="(activeUnit.research_platform || directoryHint) && unitEligibility.get(activeUnit.id)"> · 可独立采集</span></p>
+              <p>{{ activeUnit.type }} · <span>{{ unitCollectionLabel }}</span></p>
             </div>
               <div class="actions">
                 <button class="button" @click="openUnit(activeUnit)">{{ missingUnitDirectory ? '编辑补充目录' : '编辑' }}</button>
@@ -247,7 +248,7 @@
                 <span class="unit-record-main">
                   <span class="unit-record-title">{{ record.values[schema[unitKind].title] }}</span>
                   <span v-if="secondary.length" class="unit-record-secondary">
-                    <span v-for="(column, index) in secondary" :key="column.label">{{ index ? ' · ' : '' }}{{ column.value }}</span>
+                    <span v-for="(column, index) in secondary" :key="column.label">{{ index ? ' · ' : '' }}{{ unitKind === 'patents' ? column.label + ' ' : '' }}{{ column.value }}</span>
                   </span>
                 </span>
                 <span class="unit-record-meta">
@@ -503,13 +504,13 @@
                 <td class="check-col"><input type="checkbox" :aria-label="'选中 ' + item.values[schema[kind].title]" :checked="recordSelected(item.id)" :disabled="selectAllMatches || !selectionCurrent || reviewingBulk" @change="selectRecord(item.id, $event.target.checked)"></td>
                 <td>
                   <button class="row-link" @click="openRecord(item, kind, 'read', true)">{{ item.values[schema[kind].title] }}</button>
-                  <div class="record-secondary"><span v-for="column in rowColumns(item)" :key="column.label">{{ column.value }}</span></div>
+                  <div class="record-secondary"><span v-for="column in rowColumns(item)" :key="column.label">{{ kind === 'patents' && column.value ? column.label + ' ' + column.value : column.value }}</span></div>
                   <div class="row-sub" v-if="item.record_code || lockedFieldCount(item)">
                     <small v-if="item.record_code">{{ item.record_code }}</small>
                     <span v-if="lockedFieldCount(item)" class="lock-pill" :title="'已人工保护 ' + lockedFieldCount(item) + ' 个字段，爬虫不会覆盖'">已锁 {{ lockedFieldCount(item) }} 字段</span>
                   </div>
                 </td>
-                <td v-for="column in rowColumns(item)" :key="column.label" class="record-column">{{ column.value || '—' }}</td>
+                <td v-for="column in rowColumns(item)" :key="column.label" class="record-column" :class="{ 'record-code-col tabular-nums': kind === 'patents' }">{{ column.value || '—' }}</td>
                 <td><span class="badge" :class="item.review_status">{{ statusName(item.review_status) }}</span></td>
                 <td class="tabular-nums record-column">{{ formatTime(item.updated_at) }}</td>
                 <td class="row-actions"><div class="row-actions-inner">
@@ -676,6 +677,26 @@
               <span v-if="editKind === 'faculty'">{{ unitName(original.org_unit_id) || original.values['所属学院/系'] }}</span>
               <span v-else-if="editKind === 'papers' && original.org_unit_ids?.length">{{ original.org_unit_ids.map(unitName).filter(Boolean).join('、') }}</span>
             </div>
+            <dl v-if="patentIdentifiers.length" class="read-grid patent-identifiers">
+              <div v-for="field in patentIdentifiers" :key="field.name">
+                <dt>{{ field.name }} <em v-if="isFieldLocked(field.name)" class="field-lock" title="重新采集时保留此值">已人工保护</em></dt>
+                <dd>{{ String(field.text ?? '').trim() ? field.text : '暂无' }}</dd>
+              </div>
+            </dl>
+            <section v-if="editKind === 'patents' && (patentPublicationsError || !original.publications || original.publications.length)"
+                     class="subform" aria-labelledby="patent-publications-title">
+              <h3 id="patent-publications-title">公开/公告文献清单</h3>
+              <p v-if="patentPublicationsError" class="form-hint" role="alert">文献清单加载失败 · {{ patentPublicationsError }}</p>
+              <p v-else-if="!original.publications" class="form-hint" role="status">正在读取文献…</p>
+              <ul v-else class="patent-publication-list" role="list">
+                <li v-for="publication in original.publications" :key="publication.full_number">
+                  <span>{{ publicationStage(publication.stage) }}</span>
+                  <strong class="tabular-nums">{{ publication.full_number }}</strong>
+                  <time v-if="publication.pub_date" :datetime="publication.pub_date" class="tabular-nums">{{ publication.pub_date }}</time>
+                  <span v-else>日期未记录</span>
+                </li>
+              </ul>
+            </section>
             <dl class="read-grid">
               <div v-for="field in detailFields" :key="field.name"
                    :class="{ wide: field.wide, 'paper-core-problem': field.paperFocus && field.name === '解决的核心问题' }">

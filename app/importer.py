@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, records
 from .export import FACULTY_UNIT_COLUMN, GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
-from .schema import DATES, RESEARCH, SPECS, clean_values
+from .schema import DATES, PATENT_NUMBER_FIELDS, RESEARCH, SPECS, clean_values
 from .store import Conflict, doi_key, find_patent, unit_links, write_record
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -73,11 +73,14 @@ def identity(kind, values):
     if kind == "companies":
         return name_key(values.get("统一社会信用代码")) or None, title
     if kind == "patents":
-        number = values.get("专利号")
-        return patent_key("", number) if number else None, title
+        return next(iter(patent_import_keys(values)), None), title
     if kind == "papers":
         return doi_key(values.get("DOI/链接")), title
     return None, title
+
+
+def patent_import_keys(values):
+    return tuple(dict.fromkeys(patent_key("", values[field]) for field in PATENT_NUMBER_FIELDS if values.get(field)))
 
 
 def data_value(cell, field):
@@ -229,7 +232,7 @@ class RecordIndex:
         strong, name = identity(self.kind, row.values)
         matches = set(self.strong.get(strong, ()))
         if self.kind == "patents" and strong:
-            found = find_patent(self.conn, patent_lookup_keys((strong,)), row.values["专利名称"])
+            found = find_patent(self.conn, patent_lookup_keys(patent_import_keys(row.values)), row.values["专利名称"])
             if found:
                 matches.add(found["id"])
         if record_id := self.codes.get(code):

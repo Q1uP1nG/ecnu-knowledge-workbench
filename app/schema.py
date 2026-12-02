@@ -39,7 +39,8 @@ SPECS = {
         fields("师资编号|姓名|职称|所属学院/系|研究方向关键词|研究方向详述|代表性成果|可合作方向|联系邮箱|备注"),
         "姓名", code="师资编号"),
     "patents": Spec("专利", RESEARCH,
-        fields("成果编号|专利名称|专利号|专利类型|技术领域关键词|技术摘要|授权年份|发明人|联系人|技术成熟度|原始文件名|法律状态"),
+        fields("成果编号|专利名称|专利号|专利类型|技术领域关键词|技术摘要|授权年份|发明人|联系人|技术成熟度|原始文件名|法律状态"
+               "|申请号|申请日|公开/公告号|公开/公告日"),
         "专利名称", code="成果编号", prefix="P"),
     "papers": Spec("论文", RESEARCH,
         fields("成果编号|论文标题|发表期刊/会议|发表年份|技术领域关键词|技术摘要|解决的核心问题|作者|第一作者|通讯作者/联系人|DOI/链接|原始文件名|引用编号"),
@@ -59,7 +60,8 @@ CHOICES = {
     "项目类型": ("横向课题", "成果转化", "联合研发", "政府课题"),
     "是否可对外展示": ("是", "否"),
 }
-DATES = {"政策发布时间", "申报截止时间", "采集日期", "成立日期"}
+DATES = {"政策发布时间", "申报截止时间", "采集日期", "成立日期", "申请日", "公开/公告日"}
+PATENT_NUMBER_FIELDS = ("专利号", "申请号", "公开/公告号")
 INTEGERS = {"页数", "章节数", "年度", "社会保险参保人数", "参保年报年份", "研发人员数", "授权年份", "发表年份"}
 AMOUNTS = {"销售收入", "研发费用", "利润总额", "纳税总额"}
 TEXT_DATE = re.compile(r"([0-9]{4})([-/.])([0-9]{1,2})\2([0-9]{1,2})")
@@ -129,6 +131,8 @@ def clean_values(kind, values, *, validate=False):
             if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", str(value)):
                 raise ValueError(f"{field}请填写数字")
             return float(value)
+        if kind == "patents" and field in PATENT_NUMBER_FIELDS:
+            return str(int(value) if isinstance(value, float) and value.is_integer() else value)
         if field == "统一社会信用代码":
             value = str(value).upper()
             if not re.fullmatch(r"[0-9A-HJ-NPQRTUWXY]{18}", value):
