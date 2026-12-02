@@ -17,7 +17,7 @@ from sqlalchemy import insert, select, update
 
 from app.collectors import COLLECTORS
 from app.collectors.base import FetchError
-from app.collectors.faculty import FacultyCollector, research_keywords
+from app.collectors.faculty import FacultyCollector, is_generated_research_detail
 from app.db import (Database, attachments, now, paper_authorship_evidence, paper_faculty, paper_org, patent_faculty, records,
                     research_link_overrides, runs, snapshots, tombstones)
 from app.demo import seed
@@ -514,125 +514,14 @@ class SchoolCompletion(unittest.TestCase):
                     research, _ = collector.section_values(body)
                     self.assertEqual(research, "机器学习\n计算社会科学")
 
-    def test_faculty_research_keywords_preserve_terms_and_filter_prose(self):
-        self.assertEqual(research_keywords(
-            "1. 人工智能：大模型推理；方向一：量子计算\n（一）教育经济学\n研究方向1：机器学习（含深度学习、强化学习）"
-        ), "人工智能,大模型推理,量子计算,教育经济学,机器学习,深度学习,强化学习")
-        self.assertEqual(research_keywords(
-            "(1) AI，ai、Machine    Learning；machine learning。"
-            "围绕产业需求深入开展跨学科研究，结合实证资料分析社会发展机制；"
-            "致力于改进模型性能；旨在构建高效率工具；面向产业需求开展跨学科研究\n"
-            "人类活动和自然活动双重胁迫下的海岸带碳循环；Computational Methods for Social Choice"
-        ), "AI,Machine Learning,人类活动和自然活动双重胁迫下的海岸带碳循环,Computational Methods for Social Choice")
-        self.assertEqual(research_keywords("1. 物理学科教育 2. 应用物理（薄膜科学与技术）"),
-                         "物理学科教育,应用物理（薄膜科学与技术）")
-
-    def test_faculty_research_keywords_reject_generated_evidence_templates(self):
+    def test_identifies_generated_research_detail(self):
         for detail in (
             "本地关联专利涉及核磁共振等主题。",
             "本地关联论文和专利涉及抗肿瘤化合物、分子筛选等主题。",
             "本地关联论文包括《潮汐泥沙输运》《图像分割》。",
         ):
             with self.subTest(detail=detail):
-                self.assertIsNone(research_keywords(detail))
-
-    def test_faculty_research_keywords_expand_groups_in_order(self):
-        self.assertEqual(research_keywords("隐私计算与AI安全（聚焦联邦学习、AI攻防、大模型隐私安全）"),
-                         "隐私计算与AI安全,联邦学习,AI攻防,大模型隐私安全")
-        self.assertEqual(research_keywords(
-            "科技地理与科技战略（绿色技术创新、国际科技创新中心建设、科技地缘政治、企业科技创新、国别科技地理）"
-        ), "科技地理与科技战略,绿色技术创新,国际科技创新中心建设,科技地缘政治,企业科技创新,国别科技地理")
-        self.assertEqual(research_keywords(
-            "人工智能（机器学习（深度学习、强化学习）、自然语言处理）；机器学习；量子计算"
-        ), "人工智能,机器学习,深度学习,强化学习,自然语言处理,量子计算")
-        self.assertEqual(research_keywords("生态学；物理学；教育学；地理学；社会学；计算科学"),
-                         "生态学,物理学,教育学,地理学,社会学")
-        self.assertEqual(research_keywords("G蛋白偶联受体（GPCR）、合成孔径雷达（SAR）"),
-                         "G蛋白偶联受体（GPCR）,合成孔径雷达（SAR）")
-
-    def test_faculty_research_keywords_do_not_keep_narrative_fragments(self):
-        self.assertEqual(research_keywords(
-            "研究方向：材料化学、柔性电子；本课题组结合实际问题开展研究，持续完善实验平台和数据库。\n"
-            "半导体器件，环境毒理学"
-        ), "材料化学,柔性电子,半导体器件,环境毒理学")
-
-    def test_faculty_keywords_keep_numbered_topics_from_research_question_profile(self):
-        detail = (
-            "主要研究方向为 应用积极心理学 。主要包括以下三个子方向和研究问题：\n"
-            "（1）积极组织行为（positive organizational behavior）：\n"
-            "主要关注：如何促进和维持（工作）心流体验？如何在长期促进员工的可持续发展和绩效水平？\n"
-            "（2）幸福科学（well-being science）\n"
-            "主要关注：实现幸福感和享乐幸福感的关系是什么？如何提升人的实现幸福感？\n"
-            "（3）积极科技（positive technology）\n"
-            "主要关注：如何将积极心理学的相关理论落地，创造有影响力的产品（如APP）及服务。"
-        )
-        self.assertEqual(research_keywords(detail), (
-            "应用积极心理学,积极组织行为,positive organizational behavior,"
-            "幸福科学,well-being science,积极科技,positive technology"
-        ))
-
-    def test_faculty_keywords_skip_numbered_work_explanations_but_keep_short_focus_list(self):
-        self.assertEqual(research_keywords(
-            "（1）信息检索\n主要关注：如何优化实验室工作流程，设备管理、日程协调？\n"
-            "（2）统计学习\n（3）空间分析\n（4）数据可视化\n（5）计算社会科学"
-        ), "信息检索,统计学习,空间分析,数据可视化,计算社会科学")
-        self.assertEqual(research_keywords("主要关注：量子计算、光量子器件"), "量子计算,光量子器件")
-        self.assertEqual(research_keywords(
-            "（1）信息检索：主要关注：如何优化索引？\n（2）人工智能：大模型推理。"
-        ), "信息检索,人工智能,大模型推理")
-
-    def test_faculty_research_keywords_remove_chinese_introductory_phrases(self):
-        self.assertIsNone(research_keywords("主要集中于如下领域"))
-        self.assertEqual(research_keywords("主要集中于如下领域：\n种群遗传学；古生态学"),
-                         "种群遗传学,古生态学")
-        self.assertEqual(research_keywords("主要集中于：分子生态学；古遗传学"),
-                         "分子生态学,古遗传学")
-
-    def test_faculty_research_keywords_remove_list_introductions_without_losing_topics(self):
-        detail = ("数据管理与信息系统‚包括：Web数据管理、中文Web基础设施、Web搜索与挖掘；"
-                  "数据流与数据挖掘、复杂事件处理与实时商务智能、不确定数据管理及其应用；"
-                  "数据密集的计算、分布存储与计算、对等计算系统及其数据管理、Web服务计算")
-        expected = "数据管理与信息系统,Web数据管理,中文Web基础设施,Web搜索与挖掘,数据流与数据挖掘"
-        self.assertEqual(research_keywords(detail), expected)
-        self.assertEqual(research_keywords(detail.replace("包括：Web", "涵盖Web")), expected)
-        self.assertEqual(research_keywords("水污染控制，主要包括以下方向：雨水排水管网系统优化"),
-                         "水污染控制,雨水排水管网系统优化")
-        self.assertEqual(research_keywords("量子材料：拓扑绝缘体、二维半导体"), "量子材料,拓扑绝缘体,二维半导体")
-
-    def test_faculty_research_keywords_drop_incomplete_english_hyphenated_terms(self):
-        self.assertIsNone(research_keywords("LLM-based；reinforcement-"))
-        self.assertEqual(research_keywords(
-            "LLM-BASED；reinforcement-；LLM-based reasoning；high-dimensional statistics"
-        ), "LLM-based reasoning,high-dimensional statistics")
-        self.assertEqual(research_keywords(
-            "从重大疾病（心血管、肿瘤、罕见病）临床队列出发；面向极端环境；柔性电子器件的环境；"
-            "在单维度组学数据分析的基础上；针对单维度组学数据分析或多组学数据整合分析任务；"
-            "金融领域数据挖掘相关应用及技术研究；Current projects；System Optimization Lab of ECNU；"
-            "环境毒理学"
-        ), "环境毒理学")
-
-    def test_faculty_keywords_use_named_research_section_and_skip_citation_asides(self):
-        self.assertEqual(research_keywords(
-            "*** 实验室信息 ***\nExample Lab （human and AI lab）\n曾任多个项目职务。目前主要的研究方向为：\n"
-            "1. 森林群落多样性监测与保护：基于遥感方法，监测植物群落变化。\n"
-            "2. 海岸带水沙动力（泥沙输运、潮汐动力）\n*** 招生信息 ***\n专业要求：软件工程"
-        ), "森林群落多样性监测与保护,海岸带水沙动力,泥沙输运,潮汐动力")
-        self.assertEqual(research_keywords(
-            "Research Highlights: https://example.test/publications\nCurrent projects:\n"
-            "量子化学（DFT, and QM/MM） (2013 Nobel Prize in Chemistry was awarded to Author A, Author B)\n"
-            "Deep Machine Learning"
-        ), "量子化学,DFT,QM/MM,Deep Machine Learning")
-
-    def test_faculty_keywords_skip_evidence_and_enrollment_labels(self):
-        self.assertEqual(research_keywords(
-            "新闻业转型：\n论文，传播业的转型 [J]. 新闻记者（CSSCI），2018(4):43-62.\n"
-            "上海哲社项目，智能媒体发展（2024BXW005），主持，在研。\n比较传媒体制："
-        ), "新闻业转型,比较传媒体制")
-        self.assertEqual(research_keywords(
-            "感兴趣的研究方向包括以下几点：\n"
-            "1）：战略运营管理（学术研究生、MBA指导方向）\n"
-            "2）：服务运作管理（管理科学与工程、硕士生、博士后指导方向）"
-        ), "战略运营管理,服务运作管理,管理科学与工程")
+                self.assertTrue(is_generated_research_detail(detail))
 
     def test_faculty_profile_collects_distinct_publication_sections(self):
         context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})

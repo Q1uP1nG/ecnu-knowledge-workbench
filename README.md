@@ -186,6 +186,8 @@ $env:LENS_API_TOKEN = [PSCredential]::new('lens', $token).GetNetworkCredential()
 .\.venv\Scripts\python.exe cli.py --db data/workbench.sqlite3 backfill-faculty-keywords --model-results "<模型批次目录>"
 ```
 
+首次上线的模型选型、正式回填与核验记录见 [师资关键词 DeepSeek 上线验收报告](师资关键词DeepSeek上线验收报告.md)。
+
 外部模型服务须使用 HTTPS。连接本机模型时可为回环端点配置 HTTP。
 
 使用 DeepSeek 官方 API 和 `deepseek-flash` 整理论文时，推理强度默认 `low`。可在启动工作台或运行 CLI 前设置 `LLM_PAPER_REASONING_EFFORT=high`。在 PowerShell 中使用 `$env:LLM_PAPER_REASONING_EFFORT = 'high'`。

@@ -14,7 +14,7 @@ from openpyxl import load_workbook
 
 from app.collectors import COLLECTORS
 from app.collectors.base import clean
-from app.collectors.faculty import profile_key, research_keywords
+from app.collectors.faculty import profile_key
 from app.collectors.openalex import OpenAlexCollector
 from app.db import Database, ROOT
 from app.main import create_app
@@ -186,7 +186,6 @@ class PhaseTwo(unittest.TestCase):
 
     def test_cleaning(self):
         self.assertEqual(clean("项\u200d目"), "项目")
-        self.assertEqual(research_keywords("（1）农业保险；（2）健康风险管理；①AI & Society等"), "农业保险,健康风险管理,AI & Society")
         self.assertEqual(profile_key("https://faculty.ecnu.edu.cn/_s5/abc/list.psp?z=1"),
                          "https://faculty.ecnu.edu.cn/_s5/abc/main.psp")
 

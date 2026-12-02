@@ -23,7 +23,7 @@ import cli
 from app.attachments import LinkOnly, Original, clean_filename, fetch_original, register_original
 from app.collectors import COLLECTORS
 from app.collectors.base import FetchError
-from app.collectors.faculty import FacultyCollector, ProfileBatch, person_name, profile_key, research_keywords, same_profile
+from app.collectors.faculty import FacultyCollector, ProfileBatch, person_name, profile_key, same_profile
 from app.collectors.openalex import OpenAlexCollector
 from app.collectors.park import ScienceParkCollector
 from app.collectors.policies import PolicyCollector
@@ -832,10 +832,7 @@ class FullLibrary(unittest.TestCase):
         self.assertIn("量子化学计算方法研究项目。", works)
         self.assertNotIn("团队学生名单", works)
 
-    def test_keyword_and_company_intro_cleaning(self):
-        text = "依托华东师范大学集成电路学院团队，近年来的研究兴趣主要涉及大模型隐私安全）；" \
-               "具体方向涉及量子磁性态等)，目前主要研究这一整段包含二十多个中文字不该当关键词，AI & Society"
-        self.assertEqual(research_keywords(text), "大模型隐私安全,量子磁性态,AI & Society")
+    def test_company_intro_cleaning(self):
         c = self.collector(ScienceParkCollector, PARK)
         s = BeautifulSoup("<p>本次培训活动由园区企业测试仪器有限公司协办。</p><p>课程学习面向园区企业。</p>", "lxml")
         self.assertFalse(c.company_values(s, "培训活动")[0].get("技术特色"))
