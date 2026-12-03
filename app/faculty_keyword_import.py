@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import select, update
 
-from .collectors.faculty import balanced_brackets, is_generated_research_detail, keyword_key
+from .collectors.faculty import balanced_brackets, is_generated_research_detail, keyword_key, split_keyword_terms
 from .db import now, records
 from .enrich import FACULTY_DETAIL, FACULTY_KEYWORDS, enrichment_blocked
 from .faculty_keyword_model import serialize_keyword_terms
@@ -126,7 +126,13 @@ def plan_keyword_import(conn, prepared):
             reasons["unchanged"] += 1
             continue
         if row["updated_at"] != source["updated_at"] or current != source["old_keywords"]:
-            reasons["snapshot_conflict"] += 1
+            # Earlier imports wrapped terms containing separators. Recognize
+            # the old serialization on replay without rewriting stored data.
+            previous = [part[1:-1] if part.startswith("（") and part.endswith("）")
+                        and len(list(split_keyword_terms(part[1:-1]))) > 1 else part
+                        for part in split_keyword_terms(current or "")]
+            equivalent = ",".join(previous) == " ".join(candidate.split())
+            reasons["unchanged" if equivalent else "snapshot_conflict"] += 1
             continue
         if source["truncated"]:
             reasons["truncated"] += 1

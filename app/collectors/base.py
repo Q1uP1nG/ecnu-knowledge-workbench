@@ -64,6 +64,7 @@ class BaseCollector(ABC):
         self.options = context.options
         self.http = context.db.config["http"]
         self.host_times = {}
+        self.upgraded_redirect_url = None
 
     def __enter__(self):
         proxy = (os.environ.get("KB_HTTP_PROXY") or self.http.get("proxy") or "").strip() or None
@@ -84,7 +85,7 @@ class BaseCollector(ABC):
         self.client.close()
 
     @contextmanager
-    def response(self, request, *, follow_redirects):
+    def response(self, request, *, follow_redirects, https_redirect_host=None):
         hosts = self.http["source_hosts"].get(self.ctx.source_id, ())
         previous_scheme = request.url.scheme
         for _ in range(6):
@@ -100,14 +101,22 @@ class BaseCollector(ABC):
                     return
                 previous_scheme = url.scheme
                 request = response.next_request
+                target = request.url
+                if (previous_scheme == "https" and target.scheme == "http"
+                        and url.host == target.host == https_redirect_host
+                        and not target.userinfo and target.port is None):
+                    request.url = target.copy_with(scheme="https")
+                    self.upgraded_redirect_url = public_url(request.url)
         raise FetchError("采集请求重定向次数过多")
 
     def fetch(self, url, *, params=None, data=None, json_body=None, headers=None, follow_redirects=True,
-              cache_response=True):
+              cache_response=True, https_redirect_host=None, cache_if=None):
         method = "GET" if data is None and json_body is None else "POST"
         host = urlsplit(url).netloc
         retries = self.http["retries"]
         for attempt in range(retries + 1):
+            if https_redirect_host:
+                self.upgraded_redirect_url = None
             self.ctx.heartbeat()
             delay = self.http["interval_seconds"] - (time.monotonic() - self.host_times.get(host, 0))
             if delay > 0:
@@ -117,7 +126,8 @@ class BaseCollector(ABC):
             try:
                 request = self.client.build_request(method, url, params=params, data=data, json=json_body, headers=headers)
                 request_url = public_url(request.url)
-                with self.response(request, follow_redirects=follow_redirects) as response:
+                with self.response(request, follow_redirects=follow_redirects,
+                                   https_redirect_host=https_redirect_host) as response:
                     self.response_url = public_url(response.url)
                     self.response_location = response.headers.get("location")
                     chunks, size = [], 0
@@ -127,7 +137,7 @@ class BaseCollector(ABC):
                             raise FetchError("响应超出大小上限")
                         chunks.append(chunk)
                     body = b"".join(chunks)
-                    if cache_response:
+                    if cache_response and (cache_if is None or not response.is_success or cache_if(body)):
                         request = [method, request_url, data]
                         if json_body is not None:
                             request.append(json_body)

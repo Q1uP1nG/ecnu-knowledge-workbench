@@ -18,16 +18,15 @@ from .attachments import clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
 from .schema import (AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, PATENT_NUMBER_FIELDS,
                      POLICY, RESEARCH, SERVICE, SPECS)
-from .store import UNIT_RECORD_KINDS, record_filters, unit_record_filter
+from .store import UNIT_RECORD_KINDS, local_date, record_filters, unit_record_filter
 
 GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",),
           RESEARCH: UNIT_RECORD_KINDS}
-WORKBOOK_NAME = "华东师大科技园知识库.xlsx"
-SCHOOL_WORKBOOK_NAME = "华东师大学校侧知识库.xlsx"
 SCHOOL_KINDS = GROUPS[RESEARCH]
-EXCEL_NAMES = {"all": WORKBOOK_NAME, "research": SCHOOL_WORKBOOK_NAME,
-               "patents": "华东师大授权专利.xlsx"} | {
-                   kind: f"华东师大{SPECS[kind].label}.xlsx" for kind in SPECS if kind != "patents"}
+EXCEL_SHEETS = {"services": SERVICE, "policies": POLICY, "companies": COMPANY,
+                "faculty": "师资信息", "patents": "专利清单", "papers": "论文数据", "projects": "学院项目"}
+EXCEL_NAMES = EXCEL_SHEETS | {"policies": "扶持政策库", "research": RESEARCH, "all": "华东师大科技园知识库"}
+BUNDLE_WORKBOOKS = ("companies", "policies", "research", "services")
 TRUNCATION_NOTE = "\n…[超长内容已截断，完整记录可在 JSONL 中取得]"
 MAX_DATA_ROW_HEIGHT = 66
 FACULTY_UNIT_COLUMN = "关联院系"
@@ -81,17 +80,17 @@ def data_row_height(values, widths):
     return 18 + (max_lines - 1) * 16
 
 
-def write_row(sheet, target, values, *, header=False, section=False, widths=None):
-    sheet.row_dimensions[target].height = 26 if section else 24 if header else data_row_height(values, widths)
+def write_row(sheet, target, values, *, header=False, widths=None):
+    sheet.row_dimensions[target].height = 24 if header else data_row_height(values, widths)
     for i, value in enumerate(values, 1):
         if isinstance(value, str):
             value = ILLEGAL_CHARACTERS_RE.sub("", value)
         cell = sheet.cell(target, i, value)
         if isinstance(value, str):
             cell.data_type = "s"
-        if header or section:
+        if header:
             cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = PatternFill("solid", fgColor="243D63" if header else "4070A3")
+            cell.fill = PatternFill("solid", fgColor="243D63")
         else:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
 
@@ -109,75 +108,68 @@ def export_cell(value, strict, affected, key):
     return encoded[:65400].decode("utf-16-le", errors="ignore") + TRUNCATION_NOTE
 
 
-def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, compact=False, filters=()):
+def excel_filename(kind, stamp=None):
+    return f"{EXCEL_NAMES[kind]}_{stamp or local_date().replace('-', '')}.xlsx"
+
+
+def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, filters=()):
     workbook = Workbook()
     workbook.remove(workbook.active)
     affected = set()
-    for sheet_name, kinds in GROUPS.items():
-        if compact and kinds_filter is not None:
-            kinds = tuple(kind for kind in kinds if kind in kinds_filter)
-            if not kinds:
-                continue
+    for kind, sheet_name in EXCEL_SHEETS.items():
+        if kinds_filter is not None and kind not in kinds_filter:
+            continue
         sheet = workbook.create_sheet(sheet_name)
-        sheet.freeze_panes = "B3" if sheet_name == RESEARCH else "B2"
-        widths = {}
-        for kind in kinds:
-            for i, field in enumerate(column_names(kind), 1):
-                width = 46 if field in WIDE_FIELDS else max(16, len(field) * 2 + 3)
-                widths[i] = max(widths.get(i, 0), width)
+        sheet.freeze_panes = "B2"
+        fields = column_names(kind)
+        widths = {i: 46 if field in WIDE_FIELDS else max(16, len(field) * 2 + 3)
+                  for i, field in enumerate(fields, 1)}
         row_index = 1
-        for kind in kinds:
-            fields = column_names(kind)
-            if sheet_name == RESEARCH:
-                write_row(sheet, row_index, [SPECS[kind].label] + [""] * (len(fields) - 1), section=True)
-                row_index += 1
-            write_row(sheet, row_index, fields, header=True)
-            if template:
-                spec = SPECS[kind]
-                for index, field in enumerate(fields, 1):
-                    hints = [HINTS.get(field)]
-                    if field == spec.title:
-                        hints.append("每条记录必填。")
-                    if field == spec.code:
-                        hints.append(f"已有记录用编号匹配。新记录可留空自动分配，如 {spec.prefix}001，也可填外部编号。")
-                    if field in CHOICES:
-                        hints.append("可选值：" + "、".join(CHOICES[field]))
-                    if field in DATES and field not in HINTS:
-                        hints.append("填写日期，格式 YYYY-MM-DD。")
-                    if field in INTEGERS:
-                        hints.append("填写整数。")
-                    if field in AMOUNTS:
-                        hints.append("填写数字。")
-                    if field == spec.title and sheet_name == RESEARCH:
-                        hints.append("可在分区表头右侧增加「院系」辅助列。")
-                    if field == "备注" and kind == "faculty":
-                        hints.append("可记录内部联络手机号。")
-                    if field == FACULTY_UNIT_COLUMN:
-                        hints.append("填写工作台院系名称。留空保留已有的关联院系。")
-                    if hint := "\n".join(filter(None, hints)):
-                        sheet.cell(row_index, index).comment = Comment(hint, "知识库工作台")
-            row_index += 1
-            if template:
-                write_row(sheet, row_index, [None] * len(fields), widths=widths)
-                row_index += 1
-            elif kinds_filter is None or kind in kinds_filter:
-                for row in export_records(conn, kind, review, filters=filters):
-                    for entry in horizontal_rows(kind, row["values"]):
-                        if kind == "faculty":
-                            entry = entry | {FACULTY_UNIT_COLUMN: row["linked_unit"]}
-                        if kind == "patents":
-                            entry = entry | {field: str(entry[field]) for field in PATENT_NUMBER_FIELDS
-                                             if entry.get(field) is not None}
-                        values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
-                        write_row(sheet, row_index, values, widths=widths)
-                        url = row["source_url"] or ""
-                        if kind == "policies" and url.startswith(("https://", "http://")):
-                            cell = sheet.cell(row_index, fields.index("来源") + 1)
-                            if cell.value:
-                                cell.hyperlink = url
-                        row_index += 1
-        if sheet_name != RESEARCH:
-            sheet.auto_filter.ref = sheet.dimensions
+        write_row(sheet, row_index, fields, header=True)
+        if template:
+            spec = SPECS[kind]
+            for index, field in enumerate(fields, 1):
+                hints = [HINTS.get(field)]
+                if field == spec.title:
+                    hints.append("每条记录必填。")
+                if field == spec.code:
+                    hints.append(f"已有记录用编号匹配。新记录可留空自动分配，如 {spec.prefix}001，也可填外部编号。")
+                if field in CHOICES:
+                    hints.append("可选值：" + "、".join(CHOICES[field]))
+                if field in DATES and field not in HINTS:
+                    hints.append("填写日期，格式 YYYY-MM-DD。")
+                if field in INTEGERS:
+                    hints.append("填写整数。")
+                if field in AMOUNTS:
+                    hints.append("填写数字。")
+                if field == spec.title and kind in SCHOOL_KINDS:
+                    hints.append("可在表头右侧增加「院系」辅助列。")
+                if field == "备注" and kind == "faculty":
+                    hints.append("可记录内部联络手机号。")
+                if field == FACULTY_UNIT_COLUMN:
+                    hints.append("填写工作台院系名称。留空保留已有的关联院系。")
+                if hint := "\n".join(filter(None, hints)):
+                    sheet.cell(row_index, index).comment = Comment(hint, "知识库工作台")
+        row_index += 1
+        if template:
+            write_row(sheet, row_index, [None] * len(fields), widths=widths)
+        else:
+            for row in export_records(conn, kind, review, filters=filters):
+                for entry in horizontal_rows(kind, row["values"]):
+                    if kind == "faculty":
+                        entry = entry | {FACULTY_UNIT_COLUMN: row["linked_unit"]}
+                    if kind == "patents":
+                        entry = entry | {field: str(entry[field]) for field in PATENT_NUMBER_FIELDS
+                                         if entry.get(field) is not None}
+                    values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
+                    write_row(sheet, row_index, values, widths=widths)
+                    url = row["source_url"] or ""
+                    if kind == "policies" and url.startswith(("https://", "http://")):
+                        cell = sheet.cell(row_index, fields.index("来源") + 1)
+                        if cell.value:
+                            cell.hyperlink = url
+                    row_index += 1
+        sheet.auto_filter.ref = sheet.dimensions
         for i, width in widths.items():
             sheet.column_dimensions[get_column_letter(i)].width = width
     workbook.save(target)
@@ -205,7 +197,7 @@ def excel_file(db, review, *, strict=False, with_count=False, school=False, kind
         if unit_id is not None:
             match, _ = unit_record_filter(conn, kind, unit_id)
             filters.append(match)
-        count = save_excel(conn, review, target, strict, kinds_filter=kinds, compact=kind is not None, filters=filters)
+        count = save_excel(conn, review, target, strict, kinds_filter=kinds, filters=filters)
     content = target.getvalue()
     return (content, count) if with_count else content
 
@@ -229,7 +221,7 @@ def json_lines(db, kinds, review):
         yield from iter_json(conn, kinds, review)
 
 
-def bundle_file(db, review, strict=False, *, school=False):
+def bundle_file(db, review, strict=False, *, school=False, include_originals=True, stamp=None):
     with NamedTemporaryFile(suffix=".zip", delete=False) as temporary:
         output = Path(temporary.name)
     try:
@@ -237,37 +229,46 @@ def bundle_file(db, review, strict=False, *, school=False):
             conn.exec_driver_sql("BEGIN")
             workbook = Path(folder) / "knowledge.xlsx"
             kinds = SCHOOL_KINDS if school else tuple(SPECS)
-            truncated = save_excel(conn, review, workbook, strict, kinds_filter=kinds)
+            stamp = stamp or local_date().replace("-", "")
+            truncated = 0
             with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
-                archive.write(workbook, SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME)
-                manifest = archive_originals(db, conn, archive, review, kinds=kinds)
-                if school:
-                    archive.writestr("院系与采集覆盖.csv", school_coverage_csv(conn, review))
-                    archive.writestr("论文院系关联.csv", school_paper_links_csv(conn, review))
+                for kind in ("research",) if school else BUNDLE_WORKBOOKS:
+                    selected = SCHOOL_KINDS if kind == "research" else (kind,)
+                    truncated += save_excel(conn, review, workbook, strict, kinds_filter=selected)
+                    archive.write(workbook, excel_filename(kind, stamp))
+                if include_originals:
+                    if school:
+                        archive.writestr("院系与采集覆盖.csv", school_coverage_csv(conn, review))
+                        archive.writestr("论文院系关联.csv", school_paper_links_csv(conn, review))
+                    manifest = archive_originals(db, conn, archive, review, kinds=kinds)
+                    write_manifest(archive, manifest, review, truncated, school=school)
                 if truncated:
                     with archive.open("完整记录.jsonl", "w") as full_records:
                         for line in iter_json(conn, kinds, review):
                             full_records.write(line.encode("utf-8"))
-                headers = {"库": "知识库", "编号": "记录编号", "标题": "记录标题", "种类": "原件类型",
-                           "状态": "取得状态", "包内": "包内相对路径", "来源": "原始URL", "原因": "失败原因",
-                           "sha256": "SHA256", "类型": "MIME", "字节": "字节数"}
-                buffer = BytesIO()
-                with TextIOWrapper(buffer, encoding="utf-8-sig", newline="") as csv_stream:
-                    writer = csv.writer(csv_stream)
-                    writer.writerow(headers.values())
-                    for item in manifest:
-                        writer.writerow([csv_value(item[key]) for key in headers])
-                    csv_stream.flush()
-                    archive.writestr("manifest.csv", buffer.getvalue())
-                totals = dict(Counter(item["状态"] for item in manifest))
-                archive.writestr("manifest.json", json.dumps({
-                    "范围": "school" if school else "all", "审核条件": review or "all", "截断记录数": truncated,
-                    "取得状态汇总": totals, "原件": manifest,
-                }, ensure_ascii=False, indent=2))
         return output, truncated
     except BaseException:
         output.unlink(missing_ok=True)
         raise
+
+
+def write_manifest(archive, manifest, review, truncated, *, school):
+    headers = {"库": "知识库", "编号": "记录编号", "标题": "记录标题", "种类": "原件类型",
+               "状态": "取得状态", "包内": "包内相对路径", "来源": "原始URL", "原因": "失败原因",
+               "sha256": "SHA256", "类型": "MIME", "字节": "字节数"}
+    buffer = BytesIO()
+    with TextIOWrapper(buffer, encoding="utf-8-sig", newline="") as csv_stream:
+        writer = csv.writer(csv_stream)
+        writer.writerow(headers.values())
+        for item in manifest:
+            writer.writerow([csv_value(item[key]) for key in headers])
+        csv_stream.flush()
+        archive.writestr("manifest.csv", buffer.getvalue())
+    totals = dict(Counter(item["状态"] for item in manifest))
+    archive.writestr("manifest.json", json.dumps({
+        "范围": "school" if school else "all", "审核条件": review or "all", "截断记录数": truncated,
+        "取得状态汇总": totals, "原件": manifest,
+    }, ensure_ascii=False, indent=2))
 
 
 def csv_value(value):

@@ -849,6 +849,7 @@ textarea { resize: vertical; line-height: 1.55; }
 .export-body select { max-width: 100%; }
 .exchange-panel .export-body { gap: 14px; }
 .exchange-panel .export-filter-row { padding: 0; }
+.export-filter-row .export-originals { min-height: 32px; }
 .export-formats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .export-format { position: relative; display: flex; min-width: 0; cursor: pointer; }
 .export-format-content {

@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
+from urllib.parse import parse_qs
 
 import httpx
 from bs4 import BeautifulSoup
@@ -28,7 +29,7 @@ from app.collectors.openalex import OpenAlexCollector
 from app.collectors.park import ScienceParkCollector
 from app.collectors.policies import PolicyCollector
 from app.collectors.transfer import TransferCollector, patent_affiliation, person_names
-from app.db import (Database, ROOT, attachments, digest, faculty_profile_checks, now, org, paper_faculty,
+from app.db import (Database, ROOT, attachments, digest, faculty_profile_checks, logs, now, org, paper_faculty,
                     paper_keys, patent_faculty, records, runs, snapshots, sources, tombstones)
 from app.errors import Cancelled
 from app.export import json_lines, school_coverage_csv, school_paper_links_csv
@@ -375,6 +376,184 @@ class FullLibrary(unittest.TestCase):
         self.assertIsNone(source["last_synced_at"])
         self.assertIsNotNone(source["last_batch_at"])
         self.assertEqual(source["cursor_json"]["faculty_unit_retries"], {})
+
+    def run_faculty_directory_fixture(self, roster, respond, *, wait=None, mode="incremental"):
+        if wait is None:
+            wait = Mock()
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client, \
+             patch("app.collectors.base.httpx.Client", return_value=client), \
+             patch("app.runner.deepseek_keyword_key", return_value=""), \
+             patch.dict(self.db.config["http"], {"interval_seconds": 0}), \
+             patch.object(FacultyCollector, "discover", return_value=roster), \
+             patch.object(FacultyCollector, "collect_supplements"), patch.object(RunContext, "wait", wait):
+            result = RunManager(self.db).execute(FACULTY, mode, overrides={"skip_recent_days": 0})
+        with self.db.engine.connect() as conn:
+            events = conn.execute(select(logs.c.level, logs.c.message).where(
+                logs.c.run_id == result["id"], logs.c.level.in_(("warning", "error"))).order_by(logs.c.id)).all()
+        return result, events, wait
+
+    def test_faculty_shell_directory_page_recovers_and_only_caches_healthy_page(self):
+        home = "https://faculty.ecnu.edu.cn"
+        roster = [Unit("education", "教育学部", "学部", faculty_url=f"{home}/?wp_tw_orgId=2921")]
+        teachers = [{"title": "王老师", "cnUrl": f"{home}/wang/main.psp", "career": "教授"}]
+        requests = []
+
+        def respond(request):
+            requests.append((request.method, request.content))
+            if request.method == "POST":
+                items = [{"columnId": 2921, "siteId": 8}] * 3 if len(requests) == 1 else teachers
+                return httpx.Response(200, json={"data": items, "total": len(items)})
+            self.assertEqual(str(request.url), teachers[0]["cnUrl"])
+            return httpx.Response(200, text='<meta charset="utf-8"><h1 class="arti_title">王老师</h1>')
+
+        result, events, wait = self.run_faculty_directory_fixture(roster, respond)
+        self.assertEqual((result["status"], result["failed"], result["inserted"]), ("succeeded", 0, 1))
+        self.assertEqual([method for method, _ in requests], ["POST", "POST", "GET"])
+        self.assertEqual(requests[0], requests[1])
+        wait.assert_called_once_with(1)
+        self.assertEqual([level for level, _ in events], ["warning"])
+        self.assertIn("教育学部 师资目录第 1 页", events[0].message)
+        collector = self.collector(FacultyCollector, FACULTY)
+        api_url = collector.config["faculty_query"]
+        params = {key: values[0] for key, values in parse_qs(requests[0][1].decode(), keep_blank_values=True).items()}
+        params.update(pageIndex=int(params["pageIndex"]), rows=int(params["rows"]),
+                      articleType=int(params["articleType"]), level=int(params["level"]))
+        with self.db.engine.connect() as conn:
+            saved = conn.execute(select(records["faculty"].c["values"])).scalar_one()
+            cached = conn.execute(select(snapshots.c.request_key, snapshots.c.content_gzip).where(
+                snapshots.c.url == api_url)).one()
+        self.assertEqual(saved["姓名"], "王老师")
+        self.assertEqual(cached.request_key, digest(["POST", api_url, params]))
+        self.assertEqual(json.loads(gzip.decompress(cached.content_gzip))["data"], teachers)
+        self.assertEqual([json.loads(raw)["data"] for _, raw in collector.cached("application/json")], [teachers])
+
+    def test_faculty_shell_directory_page_failure_skips_page_and_continues(self):
+        home = "https://faculty.ecnu.edu.cn"
+        roster = [Unit("school", "测试大学", "学校"),
+                  Unit("education", "教育学部", "学部", "school", faculty_url=f"{home}/?wp_tw_orgId=2921"),
+                  Unit("other", "其他学院", "学院", "school", faculty_url=f"{home}/?wp_tw_orgId=2922")]
+        requests = []
+
+        def respond(request):
+            if request.method == "GET":
+                return httpx.Response(200, text="<main>Profile</main>")
+            params = parse_qs(request.content.decode())
+            key = (params["siteId"][0], params["pageIndex"][0])
+            requests.append(key)
+            if key == ("2921", "1"):
+                return httpx.Response(200, json={"data": [{"columnId": 2921, "siteId": 8}] * 52, "total": 53})
+            name = "赵老师" if key == ("2921", "2") else "钱老师"
+            row = {"title": name, "cnUrl": f"{home}/{key[0]}/main.psp"}
+            return httpx.Response(200, json={"data": [row], "total": 53 if key[0] == "2921" else 1})
+
+        result, events, wait = self.run_faculty_directory_fixture(roster, respond)
+        self.assertEqual((result["status"], result["failed"], result["inserted"]), ("partial", 1, 2))
+        self.assertEqual(requests, [("2921", "1")] * 3 + [("2921", "2"), ("2922", "1")])
+        self.assertEqual(wait.call_args_list, [call(1), call(2)])
+        self.assertEqual([level for level, _ in events], ["warning", "error"])
+        self.assertIn("教育学部 师资目录第 1 页", events[1].message)
+        self.assertIn("共 52 条", events[1].message)
+        self.assertIn("已跳过该页", events[1].message)
+        collector = self.collector(FacultyCollector, FACULTY)
+        self.assertEqual({json.loads(raw)["data"][0]["title"] for _, raw in collector.cached("application/json")},
+                         {"赵老师", "钱老师"})
+        education_id = next(str(unit["id"]) for unit in units(self.db) if unit["name"] == "教育学部")
+        retries = self.db.source(FACULTY)["cursor_json"]["faculty_unit_retries"]
+        self.assertEqual(retries[education_id]["failures"], 1)
+
+    def test_faculty_shell_directory_page_checks_cancellation_before_retry(self):
+        home = "https://faculty.ecnu.edu.cn"
+        roster = [Unit("education", "教育学部", "学部", faculty_url=f"{home}/?wp_tw_orgId=2921")]
+        serve = Mock(return_value=httpx.Response(200, json={"data": [{"columnId": 2921, "siteId": 8}]}))
+
+        def cancel_during_wait(_):
+            with self.db.engine.connect() as conn:
+                run_id = conn.execute(select(runs.c.id).where(runs.c.status == "running")).scalar_one()
+            RunManager(self.db).cancel(run_id)
+
+        result, events, wait = self.run_faculty_directory_fixture(roster, serve, wait=Mock(side_effect=cancel_during_wait))
+        self.assertEqual((result["status"], result["failed"], result["inserted"]), ("cancelled", 0, 0))
+        wait.assert_called_once_with(1)
+        serve.assert_called_once()
+        self.assertEqual([level for level, _ in events], ["warning"])
+
+    def test_computer_science_uses_public_roster_before_campus_directory(self):
+        name = "计算机科学与技术学院"
+        config = self.db.config["sources"][FACULTY]
+        site = config["department_sources"][name]
+        campus = config["faculty_unit"] + "?wp_tw_orgId=16"
+        direct = "https://faculty.ecnu.edu.cn/_s16/example/main.psp"
+        other = "https://faculty.ecnu.edu.cn/_s37/example/main.psp"
+        school_only = "https://faculty.ecnu.edu.cn/_s16/extra/main.psp"
+        units_to_sync = [Unit("cs", name, "学院", faculty_url=campus), Unit("other", "其他学院", "学院")]
+        sync_units(self.db, units_to_sync)
+        org_ids = {unit["name"]: unit["id"] for unit in units(self.db)}
+        with self.db.write() as conn:
+            upsert_entry(conn, FACULTY, Entry("faculty", other, {"姓名": "交叉任职"}, other, org_id=org_ids["其他学院"]))
+            upsert_entry(conn, FACULTY, Entry("faculty", direct, {"姓名": "需要登录"}, direct, org_id=org_ids[name]))
+            conn.execute(update(records["faculty"]).where(records["faculty"].c.unique_key == direct).values(
+                locked_fields=["职称"]))
+        calls = []
+
+        def card(teacher, url, email):
+            return (f'<li><div class="li-text"><p><span>姓名：</span><a href="{url}">{teacher}</a></p>'
+                    f'<p>职称：专任副研究员$ 邮箱：{email}@cs.ecnu.edu.cn$</p></div></li>')
+
+        html = ('<meta charset="utf-8"><div class="team"><ul>'
+                + card("需要登录", direct, "login") + card("名录新教师", "javascript:void(0);", "new")
+                + card("交叉任职", other, "other") + '</ul></div>')
+
+        def respond(request):
+            url = str(request.url)
+            calls.append(url)
+            if url == site["url"]:
+                return httpx.Response(200, text=html)
+            if url == direct:
+                return httpx.Response(302, headers={"Location": "https://sso.ecnu.edu.cn/login"})
+            if url == "https://sso.ecnu.edu.cn/login":
+                return httpx.Response(200, text="<main>Sign in</main>")
+            if url == config["faculty_query"]:
+                items = [{"title": "需要登录", "cnUrl": direct}, {"title": "学校名单教师", "cnUrl": school_only}]
+                return httpx.Response(200, json={"data": items, "total": 2})
+            if url == school_only:
+                return httpx.Response(200, text="<main>Profile</main>")
+            self.fail(f"意外的请求地址 {url}")
+
+        result, _, _ = self.run_faculty_directory_fixture(units_to_sync, respond)
+        self.assertEqual(calls, [site["url"], direct])
+        self.assertEqual((result["status"], result["inserted"], result["updated"]), ("succeeded", 1, 1))
+        table = records["faculty"]
+        with self.db.engine.connect() as conn:
+            saved = {row["values"]["姓名"]: row for row in conn.execute(select(table)).mappings()}
+        self.assertEqual(saved["需要登录"]["values"]["联系邮箱"], "login@cs.ecnu.edu.cn")
+        self.assertIsNone(saved["需要登录"]["values"].get("职称"))
+        self.assertEqual(saved["需要登录"]["source_url"], direct)
+        self.assertEqual(saved["名录新教师"]["source_url"], site["url"])
+        self.assertEqual(saved["名录新教师"]["values"]["职称"], "专任副研究员")
+        self.assertEqual(saved["交叉任职"]["org_unit_id"], org_ids["其他学院"])
+
+        with patch.object(FacultyCollector, "emit_profile") as reparse:
+            replay = RunManager(self.db).execute(FACULTY, overrides={"replay_cache": True})
+        self.assertEqual(replay["status"], "succeeded")
+        reparse.assert_not_called()
+
+        calls.clear()
+        result, _, _ = self.run_faculty_directory_fixture(units_to_sync, respond, mode="full")
+        self.assertEqual(calls, [site["url"], direct, config["faculty_query"], school_only])
+        self.assertEqual((result["status"], result["inserted"], result["updated"]), ("succeeded", 1, 0))
+
+        calls.clear()
+
+        def unavailable(request):
+            if str(request.url) == site["url"]:
+                calls.append(site["url"])
+                return httpx.Response(404)
+            return respond(request)
+
+        result, events, _ = self.run_faculty_directory_fixture(units_to_sync, unavailable)
+        self.assertEqual(calls[:2], [site["url"], config["faculty_query"]])
+        self.assertEqual(result["status"], "succeeded")
+        self.assertIn("改查学校目录", events[0].message)
 
     def test_faculty_detail_limit_reports_partial_only_with_remaining_work(self):
         home = "https://faculty.ecnu.edu.cn"
@@ -854,6 +1033,92 @@ class FullLibrary(unittest.TestCase):
         self.assertEqual(api_rows[0]["title"], "王一")
         self.assertEqual(html_rows[0]["title"], "陈一")
         self.assertEqual([call.args[0] for call in fetch.call_args_list], [site["url"], site["api"]["url"], site["urls"][0]])
+
+    def test_chemistry_supplement_reads_redirected_page_and_keeps_paginating(self):
+        collector = self.collector(FacultyCollector, FACULTY)
+        collector.ctx.heartbeat = Mock()
+        collector.ctx.dry_run = True
+        collector.http["interval_seconds"] = 0
+        site = collector.config["supplement_sources"]["化学与分子工程学院"]
+        root = site["urls"][1].rsplit("/", 1)[0]
+        calls = []
+
+        def roster(number, following=""):
+            return httpx.Response(200, text=(
+                '<meta charset="utf-8">'
+                f'<div class="news_text"><a href="/teacher{number}/page.htm">教师{number}</a></div>'
+                f'<div class="wp_paging"><a class="next" href="{following}"></a></div>'
+            ))
+
+        def respond(request):
+            url = str(request.url)
+            calls.append(url)
+            self.assertEqual(request.url.scheme, "https")
+            if url == f"{root}/list10.htm":
+                return roster(10, "list11.htm")
+            if url == f"{root}/list11.htm":
+                location = f"http://{root.removeprefix('https://')}/list11.psp?ref=a%2Fb"
+                return httpx.Response(301, headers={"Location": location})
+            if url == f"{root}/list11.psp?ref=a%2Fb":
+                return roster(11, "list12.htm")
+            if url == f"{root}/list12.htm":
+                return roster(12)
+            self.fail(f"意外的请求地址 {url}")
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as collector.client:
+            pages = list(collector.department_pages(f"{root}/list10.htm", site, set()))
+
+        self.assertEqual([rows[0]["title"] for _, rows in pages], ["教师10", "教师11", "教师12"])
+        self.assertEqual(calls, [f"{root}/list10.htm", f"{root}/list11.htm",
+                                 f"{root}/list11.psp?ref=a%2Fb", f"{root}/list12.htm"])
+
+        def unavailable(request):
+            if request.url.path.endswith("list11.psp"):
+                return httpx.Response(404)
+            return respond(request)
+
+        with httpx.Client(transport=httpx.MockTransport(unavailable)) as collector.client:
+            with self.assertRaises(FetchError) as error:
+                list(collector.department_pages(f"{root}/list10.htm", site, set()))
+        self.assertEqual(error.exception.status, 404)
+        self.assertIn(f"{root}/list11.htm → {root}/list11.psp", str(error.exception))
+
+    def test_chemistry_pagination_preserves_redirect_boundaries(self):
+        collector = self.collector(FacultyCollector, FACULTY)
+        collector.ctx.heartbeat = Mock()
+        collector.ctx.dry_run = True
+        collector.http["interval_seconds"] = 0
+        site = collector.config["supplement_sources"]["化学与分子工程学院"]
+        root = site["urls"][1].rsplit("/", 1)[0]
+        page10, page11 = f"{root}/list10.htm", f"{root}/list11.htm"
+        same_host = "http://chem.ecnu.edu.cn/27524/list11.psp"
+        unconfigured = site.copy()
+        del unconfigured["pagination_https_redirect_host"]
+        for config, start, target in (
+            (site, page10, "http://faculty.ecnu.edu.cn/27524/list11.psp"),
+            (site, page10, "https://example.org/27524/list11.psp"),
+            (site, page10, "http://chem.ecnu.edu.cn:8080/27524/list11.psp"),
+            (site, page10, "http://user@chem.ecnu.edu.cn/27524/list11.psp"),
+            (unconfigured, page10, same_host),
+            (site, page11, same_host),
+        ):
+            with self.subTest(start=start, target=target, opted_in=config is site):
+                calls = []
+
+                def respond(request):
+                    url = str(request.url)
+                    calls.append(url)
+                    if url == page10:
+                        return httpx.Response(200, text=(
+                            '<div class="wp_paging"><a class="next" href="list11.htm"></a></div>'
+                        ))
+                    self.assertEqual(url, page11)
+                    return httpx.Response(301, headers={"Location": target})
+
+                with httpx.Client(transport=httpx.MockTransport(respond)) as collector.client:
+                    with self.assertRaisesRegex(FetchError, "采集请求地址超出来源允许范围"):
+                        list(collector.department_pages(start, config, set()))
+                self.assertEqual(calls, [page10, page11] if start == page10 else [page11])
 
     def test_attachment_retry_and_extension_only_name(self):
         calls = []

@@ -21,7 +21,7 @@ from app.collectors.lens_patents import SOURCE_ID, LensPatentCollector, token as
 from app.collectors.lens_scholar import SOURCE_ID as SCHOLAR, LensScholarCollector, URL as SCHOLAR_URL
 from app.collectors.transfer import TransferCollector
 from app.db import ROOT, Database, digest, faculty_profile_checks, logs, now, paper_org, records, snapshots, sources
-from app.export import FACULTY_UNIT_COLUMN, GROUPS, column_names, excel_file
+from app.export import EXCEL_SHEETS, FACULTY_UNIT_COLUMN, column_names, excel_file
 from app.importer import MAX_ROWS, import_xlsx
 from app.main import create_app
 from app.paper_faculty import cached_authorships
@@ -430,10 +430,9 @@ class LensAndImport(unittest.TestCase):
             response = client.get("/api/import/template")
             self.assertEqual(response.status_code, 200)
             workbook = load_workbook(BytesIO(response.content))
-            self.assertEqual(workbook.sheetnames, list(GROUPS))
-            for sheet, kinds in GROUPS.items():
-                data = [[value for value in row if value is not None] for row in workbook[sheet].values]
-                self.assertEqual([tuple(row) for row in data if len(row) > 1], [column_names(kind) for kind in kinds])
+            self.assertEqual(workbook.sheetnames, list(EXCEL_SHEETS.values()))
+            for kind, sheet in EXCEL_SHEETS.items():
+                self.assertEqual(tuple(cell.value for cell in workbook[sheet][1]), column_names(kind))
                 self.assertTrue(any(cell.comment for row in workbook[sheet] for cell in row))
             result = self.file_test(bytes_of(workbook))
             self.assertFalse(result["errors"])
@@ -513,15 +512,16 @@ class LensAndImport(unittest.TestCase):
                 upsert_entry(conn, None, entry)
         workbook = load_workbook(BytesIO(excel_file(self.db, None)))
         self.assertEqual(workbook[SERVICE].max_row, 3)
-        workbook[RESEARCH].cell(3, column_names("faculty").index(FACULTY_UNIT_COLUMN) + 1, "测试学院")
+        workbook[EXCEL_SHEETS["faculty"]].cell(2, column_names("faculty").index(FACULTY_UNIT_COLUMN) + 1, "测试学院")
         service_headers = column_names("services")
         workbook[SERVICE].cell(3, service_headers.index("说明") + 1, "运营编辑")
         company_headers = column_names("companies")
         workbook[COMPANY].cell(2, company_headers.index("核心技术痛点") + 1, "设备停机监测")
-        for row in workbook[RESEARCH]:
-            if row[0].value == "成果编号":
-                workbook[RESEARCH].cell(row[0].row, 15, "院系")
-                workbook[RESEARCH].cell(row[0].row + 1, 15, "测试学院")
+        for kind in ("patents", "papers", "projects"):
+            sheet = workbook[EXCEL_SHEETS[kind]]
+            unit_column = sheet.max_column + 1
+            sheet.cell(1, unit_column, "院系")
+            sheet.cell(2, unit_column, "测试学院")
         data = bytes_of(workbook)
         preview = self.file_test(data)
         self.assertEqual(preview["errors"], [])
@@ -545,6 +545,35 @@ class LensAndImport(unittest.TestCase):
         self.assertEqual(self.all("companies")[0]["values"]["核心技术痛点"], "设备停机监测")
         again = self.file_test(data, dry_run=False)
         self.assertEqual(sum(t["will_skip"] for t in again["tables"].values()), 6, again)
+
+    def test_legacy_four_sections_and_new_research_and_policy_workbooks_commit(self):
+        legacy = one_sheet(RESEARCH, [
+            ("师资团队",), ("姓名", "院系"), ("教师甲", "测试学院"),
+            ("专利",), ("专利名称", "专利号"), ("专利甲", "202410000001.2"),
+            ("论文",), ("论文标题", "院系"), ("论文甲", "测试学院"),
+            ("学院项目",), ("项目名称", "院系"), ("项目甲", "测试学院"),
+        ])
+        self.assertEqual(sum(row["will_insert"] for row in self.file_test(legacy)["tables"].values()), 4)
+        result = self.file_test(legacy, dry_run=False)
+        self.assertTrue(result["committed"], result)
+        research = load_workbook(BytesIO(excel_file(self.db, None, kind="research")))
+        research["师资信息"]["J2"] = "新版回导备注"
+        payload = bytes_of(research)
+        preview = self.file_test(payload)
+        self.assertEqual(preview["errors"], [])
+        self.assertEqual(preview["tables"]["faculty"]["will_update"], 1)
+        self.assertTrue(self.file_test(payload, dry_run=False)["committed"])
+        self.assertEqual(self.all("faculty")[0]["values"]["备注"], "新版回导备注")
+        self.assertEqual(self.all("faculty")[0]["org_unit_id"], self.unit)
+
+        alias = one_sheet("扶持政策库", [("政策名称",), ("测试政策",)])
+        self.assertTrue(self.file_test(alias, dry_run=False)["committed"])
+        policy = load_workbook(BytesIO(excel_file(self.db, None, kind="policies")))
+        policy.active["E2"] = "回导摘要"
+        payload = bytes_of(policy)
+        self.assertEqual(self.file_test(payload)["tables"]["policies"]["will_update"], 1)
+        self.assertTrue(self.file_test(payload, dry_run=False)["committed"])
+        self.assertEqual(self.all("policies")[0]["values"]["政策摘要"], "回导摘要")
 
     def test_paper_round_trip_preserves_review_and_links_and_locks_only_changes(self):
         sync_units(self.db, [Unit("other", "另一学院", "学院"), Unit("new", "新增学院", "学院")])

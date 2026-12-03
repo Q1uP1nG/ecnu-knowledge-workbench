@@ -25,7 +25,7 @@ from .db import ROOT, Database, attachments, logs, org, records, request_refresh
 from .demo import seed
 from .enrich import enrich_records
 from .errors import NotFound
-from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
+from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, bundle_file, excel_file, excel_filename, json_lines
 from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enabled, import_xlsx, template_xlsx
 from .paper_faculty import (change_relation, clear_relation_override, mark_related_candidates, related_records,
                             relation_evidence)
@@ -652,14 +652,16 @@ def create_app(db_path=None):
                                     school=school, kind=kind, query=q.strip(), unit_scope=unit_scope,
                                     profile_state=profile_state, core_problem_state=core_problem_state, unit_id=unit_id,
                                     year_from=year_from, year_to=year_to, link_review=link_review)
-        filename = EXCEL_NAMES[kind] if kind else SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME
+        filename = excel_filename(kind or ("research" if school else "all"))
         return Response(payload, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers=attachment(filename) | {"X-Truncated-Records": str(count)})
 
     @app.get("/api/export/bundle")
-    def export_bundle(review: str | None = None, strict: bool = False, scope: str = "all"):
+    def export_bundle(review: str | None = None, strict: bool = False, scope: str = "all", include_originals: bool = True):
         school = school_scope(scope)
-        path, count = bundle_file(app.state.db, filter_review(review), strict, school=school)
+        stamp = local_date().replace("-", "")
+        path, count = bundle_file(app.state.db, filter_review(review), strict, school=school,
+                                  include_originals=include_originals, stamp=stamp)
 
         def read_zip():
             try:
@@ -669,7 +671,7 @@ def create_app(db_path=None):
                 path.unlink(missing_ok=True)
 
         label = "华东师大学校侧" if school else "华东师大科技园"
-        filename = f"{label}知识库交付包_{local_date().replace('-', '')}.zip"
+        filename = f"{label}知识库交付包_{stamp}.zip"
         return StreamingResponse(read_zip(), media_type="application/zip",
             headers=attachment(filename) | {"Content-Length": str(path.stat().st_size), "X-Truncated-Records": str(count)},
             background=BackgroundTask(path.unlink, missing_ok=True))

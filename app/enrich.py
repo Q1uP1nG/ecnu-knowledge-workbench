@@ -10,11 +10,11 @@ from urllib.parse import urlsplit
 import httpx
 from sqlalchemy import select, update
 
-from .collectors.faculty import keyword_key, split_keyword_terms
+from .collectors.faculty import is_generated_research_detail, keyword_key, split_keyword_terms
 from .db import now, paper_faculty, patent_faculty, records, request_refresh, tombstones
 from .errors import NotFound
 from .faculty_identity import faculty_groups
-from .faculty_keyword_model import KeywordModel, deepseek_keyword_key, public_research_source
+from .faculty_keyword_model import KeywordModel, deepseek_keyword_key, public_research_source, serialize_keyword_terms
 from .paper_authors import UNIQUE_SCHOOL_NAME
 from .store import blank_field, faculty_filters, norm
 
@@ -43,6 +43,7 @@ PAPER_QUESTION_PROMPT = """根据论文摘要提炼「解决的核心问题」�
 LOCAL_NOTE = "部分画像由本地关联论文/专利提炼"
 MODEL_NOTE = "研究方向详述由模型根据本地关联成果整理"
 MODEL_KEYWORDS_NOTE = "研究方向关键词由 DeepSeek 根据公开研究方向详述提取"
+MODEL_WORK_KEYWORDS_NOTE = "研究方向关键词由 DeepSeek 根据可信关联论文/专利提炼"
 GENERIC_TAGS = frozenset(term.replace("_", " ") for term in """
     study research analysis method system article patent science mathematics chemistry biology physics medicine
     gene achievement
@@ -230,7 +231,8 @@ class OfflineEnricher(BaseEnricher):
             results.append(f'{prefix}{label}｜{work["title"]}{venue}')
             if len(results) == 8:
                 break
-        return {FACULTY_DETAIL: detail, "代表性成果": "\n".join(results)}
+        return {FACULTY_DETAIL: detail, FACULTY_KEYWORDS: serialize_keyword_terms(tags),
+                "代表性成果": "\n".join(results)}
 
 
 class LLMEnricher(BaseEnricher):
@@ -338,8 +340,6 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
         raise ValueError("模型模式每批最多处理 50 条记录")
     table = records[kind]
     fields = FACULTY_FIELDS if kind == "faculty" else (PAPER_FIELD,)
-    if mode == "offline":
-        fields = (FACULTY_DETAIL, "代表性成果")
     keyword_key_value = deepseek_keyword_key() if kind == "faculty" and mode == "llm" else ""
     with httpx.Client(timeout=30, trust_env=False) if mode == "llm" else nullcontext() as client:
         generic_configured = all(os.environ.get(key, "").strip() for key in ("LLM_API_BASE", "LLM_API_KEY", "LLM_MODEL"))
@@ -368,6 +368,7 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
             id, values = row["id"], row["values"]
             evidence = {}
             model_result = {}
+            keyword_note = None
             faculty_works = works.get(id, ())
             if kind == "faculty":
                 source = None
@@ -381,8 +382,19 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
                     value = model.enrich(kind, {"works": faculty_works[:18]}).get(FACULTY_DETAIL)
                     if value:
                         model_result[FACULTY_DETAIL] = value
-                if source and (keywords := keyword_model.extract(source)):
-                    model_result[FACULTY_KEYWORDS] = keywords
+                if mode == "llm":
+                    result.pop(FACULTY_KEYWORDS, None)
+                if keyword_model and FACULTY_KEYWORDS in missing:
+                    detail = str(values.get(FACULTY_DETAIL) or "").strip()
+                    keywords = None
+                    if source:
+                        keywords = keyword_model.extract(source)
+                        keyword_note = MODEL_KEYWORDS_NOTE
+                    elif faculty_works and (not detail or is_generated_research_detail(detail)):
+                        keywords = keyword_model.extract_works(faculty_works)
+                        keyword_note = MODEL_WORK_KEYWORDS_NOTE
+                    if keywords:
+                        model_result[FACULTY_KEYWORDS] = keywords
             elif kind == "papers" and (evidence := paper_evidence(values)):
                 result = {}
                 model_result = model.enrich(kind, evidence)
@@ -394,14 +406,17 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
             proposed.update(model_result)
             if proposed:
                 if kind == "faculty" and "备注" not in row["locked_fields"]:
-                    note = None
-                    if model_result:
-                        note = MODEL_NOTE if FACULTY_DETAIL in model_result else MODEL_KEYWORDS_NOTE
-                    elif faculty_works:
-                        note = LOCAL_NOTE
+                    notes = []
+                    if FACULTY_DETAIL in model_result:
+                        notes.append(MODEL_NOTE)
+                    if FACULTY_KEYWORDS in model_result:
+                        notes.append(keyword_note)
+                    if faculty_works and proposed.keys() - model_result.keys():
+                        notes.append(LOCAL_NOTE)
                     old_note = values.get("备注") or ""
-                    if note and note not in old_note.splitlines():
-                        proposed["备注"] = "\n".join(filter(None, (old_note, note)))
+                    new_notes = [note for note in notes if note not in old_note.splitlines()]
+                    if new_notes:
+                        proposed["备注"] = "\n".join(filter(None, [old_note, *new_notes]))
                 changes.append((row, proposed))
             if batch_limit and (attempts if mode == "llm" else len(changes)) >= batch_limit:
                 break

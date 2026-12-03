@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, records
-from .export import FACULTY_UNIT_COLUMN, GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
+from .export import EXCEL_SHEETS, FACULTY_UNIT_COLUMN, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import DATES, PATENT_NUMBER_FIELDS, RESEARCH, SPECS, clean_values
 from .store import Conflict, doi_key, find_patent, unit_links, write_record
@@ -25,6 +25,7 @@ MAX_EXPANDED_BYTES = 150 * 1024 * 1024
 MAX_ROWS = 250000
 TEMPLATE_NAME = "华东师大知识库导入模板.xlsx"
 AUX_COLUMNS = {"院系", "所属学院/系"}
+IMPORT_SHEETS = {sheet: kind for kind, sheet in EXCEL_SHEETS.items()} | {"扶持政策库": "policies"}
 STATS = ("will_insert", "will_update", "will_skip")
 
 
@@ -107,12 +108,12 @@ def parse_workbook(payload, errors, ignored_columns=None):
     total_rows = 0
     try:
         for sheet in workbook:
-            if sheet.title not in GROUPS:
+            legacy_research = sheet.title == RESEARCH
+            kind = IMPORT_SHEETS.get(sheet.title)
+            if kind is None and not legacy_research:
                 errors.append({"sheet": sheet.title, "row": 1, "field": None, "message": "无法识别工作表，请使用模板名称"})
                 continue
-            kinds = GROUPS[sheet.title]
-            sections = {SPECS[kind].label: kind for kind in kinds} if sheet.title == RESEARCH else {}
-            kind = None if sections else kinds[0]
+            sections = {SPECS[key].label: key for key in SCHOOL_KINDS} if legacy_research else {}
             headers = None
             waiting_header = False
             # A corrupt or stale dimension must not silently hide rows.
@@ -129,7 +130,7 @@ def parse_workbook(payload, errors, ignored_columns=None):
                     kind, headers, waiting_header = sections[first], None, True
                     continue
                 if sections and kind is None:
-                    inferred = [key for key in kinds if SPECS[key].title in nonblank]
+                    inferred = [key for key in SCHOOL_KINDS if SPECS[key].title in nonblank]
                     if len(inferred) == 1:
                         kind = inferred[0]
                 row = InputRow(sheet.title, number, kind, {}, {}, None)
@@ -137,7 +138,7 @@ def parse_workbook(payload, errors, ignored_columns=None):
                     errors.append(row.issue("请先填写科研分区名及字段表头"))
                     continue
                 if headers is None:
-                    allowed = set(column_names(kind)) | (AUX_COLUMNS if sections else set())
+                    allowed = set(column_names(kind)) | (AUX_COLUMNS if kind in SCHOOL_KINDS else set())
                     labels = [str(value).strip() if value is not None else "" for value in flat]
                     headers = [label if label in allowed or not label else None for label in labels]
                     waiting_header = False
@@ -176,11 +177,11 @@ def parse_workbook(payload, errors, ignored_columns=None):
                                 row.details.setdefault(section, {})[field] = cleaned[section][0][field]
                         elif field in spec.fields:
                             row.values.update(clean_values(kind, {field: value}, validate=True))
-                        elif field in AUX_COLUMNS | {FACULTY_UNIT_COLUMN} and sections:
+                        elif field in AUX_COLUMNS | {FACULTY_UNIT_COLUMN} and kind in SCHOOL_KINDS:
                             if not isinstance(value, str):
                                 raise ValueError("院系需要填写名称")
                         use_as_unit = field == faculty_unit_field if row.explicit_unit else field in AUX_COLUMNS
-                        if use_as_unit and sections and value:
+                        if use_as_unit and kind in SCHOOL_KINDS and value:
                             unit_values.append(str(value))
                     except ValueError as exc:
                         errors.append(row.issue(str(exc), field))

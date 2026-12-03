@@ -16,7 +16,7 @@ from ..attachments import Original
 from ..db import digest, faculty_profile_checks, logs, now, org, records, runs, snapshots, tombstones
 from ..errors import Cancelled
 from ..store import FACULTY_DETAIL_FIELDS, Entry, Unit, append_notes, descendants, norm, sync_units, units
-from .base import BaseCollector, FetchError, clean, link, preferred, text_of
+from .base import BaseCollector, FetchError, clean, link, preferred, public_url, text_of
 
 SCHOOL = "华东师范大学"
 ROOT_KEY = "ecnu"
@@ -105,6 +105,7 @@ class ProfileBatch:
     attempted: int = 0
     failed: int = 0
     truncated: bool = False
+    directory_page_failed: bool = False
 
 
 def balanced_brackets(text):
@@ -369,13 +370,37 @@ class FacultyCollector(BaseCollector):
         return self.config["selectors"]
 
     def directory_api(self, data, referer):
+        cache_options = ({"cache_if": self.cacheable_teacher_directory}
+                         if data.get("pageEvent") == "dataSearchByPageIndex" else {})
         response = self.fetch(self.config["faculty_query"], data=data, headers={
             "Referer": referer, "Origin": "https://faculty.ecnu.edu.cn", "X-Requested-With": "XMLHttpRequest",
-        })
+        }, **cache_options)
         payload = json.loads(response)
         if not isinstance(payload.get("data"), list):
             raise ValueError("教师主页系统响应缺少 data 列表")
         return payload
+
+    def teacher_directory_has_shells_only(self, items):
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            if isinstance(row.get("title"), str) and clean(row["title"]):
+                return False
+            value = row.get("cnUrl")
+            if isinstance(value, str) and clean(value):
+                try:
+                    if link(self.config["faculty_unit"], value, "faculty.ecnu.edu.cn"):
+                        return False
+                except ValueError:
+                    continue
+        return bool(items)
+
+    def cacheable_teacher_directory(self, body):
+        try:
+            items = json.loads(body).get("data")
+        except (ValueError, AttributeError):
+            return False
+        return isinstance(items, list) and not self.teacher_directory_has_shells_only(items)
 
     def official_units(self, soup):
         found = {}
@@ -516,8 +541,9 @@ class FacultyCollector(BaseCollector):
                 retry = True
             else:
                 self.ctx.partial |= details.truncated
-                retry = details.attempted > 0 and details.attempted == details.failed
-                if retry:
+                all_details_failed = details.attempted > 0 and details.attempted == details.failed
+                retry = details.directory_page_failed or all_details_failed
+                if all_details_failed:
                     self.ctx.log("warning", f'{unit["name"]}：本批 {details.attempted} 个教师详情均失败，将退避重试',
                                  unit["faculty_url"])
             if retry:
@@ -546,6 +572,105 @@ class FacultyCollector(BaseCollector):
                 target = link(self.config["faculty_unit"], row.get("cnUrl"), "faculty.ecnu.edu.cn")
                 if target in failed_urls and (unit := names.get(norm(row.get("department")))):
                     self.failed_campus_profile(unit, row, target)
+
+    def collect_college_roster(self, unit, site, batch):
+        listing = site["url"]
+        host = urlsplit(listing).hostname
+
+        def allowed(url):
+            return is_campus_url(url) and urlsplit(url).hostname in {host, "faculty.ecnu.edu.cn"}
+
+        self.ctx.log("info", f'读取 {unit["name"]} 学院官网名录', listing)
+        raw, final = self.fetch_campus_page(listing, allowed=allowed)
+        cards = BeautifulSoup(raw, "lxml").select(site["roster_cards"])
+        entries = {}
+        for card in cards:
+            anchor = card.select_one("p a[href]")
+            if not anchor or not re.match(r"^姓名\s*[：:]", text_of(card.select_one("p"))):
+                continue
+            name = re.sub(r"\s*[（(]兼(?:职)?[）)]\s*$", "", text_of(anchor))
+            name = self.supplement_name(site.get("roster_names", {}).get(name, name))
+            if not name:
+                continue
+            text = text_of(card)
+            email = EMAIL.search(text)
+            role = re.search(r"职称\s*[：:]\s*([^$]+)", text)
+            rank = clean(role[1]) if role else None
+            profile = link(final, anchor["href"])
+            if profile == final or not allowed(profile):
+                profile = ""
+            entries.setdefault(norm(name), []).append((name, email[0].lower() if email else "", rank, profile))
+        if not entries:
+            raise ValueError("学院官网未识别到教师名录")
+
+        table = records["faculty"]
+        stored_names, stored_emails = defaultdict(list), defaultdict(set)
+        with self.ctx.db.engine.connect() as conn:
+            for row in conn.execute(select(table.c.id, table.c.org_unit_id, table.c.unique_key,
+                                           table.c.source_url, table.c["values"], table.c.locked_fields)).mappings():
+                stored_names[norm(row["values"].get("姓名"))].append(row)
+                email = clean(row["values"].get("联系邮箱")).casefold()
+                if email:
+                    stored_emails[email].add(row["id"])
+        original = Original("page_html", listing, "学院教师名录.html", raw)
+        recent = self.recent_profiles(profile for candidates in entries.values() for _, _, _, profile in candidates if profile)
+        covered, unavailable = set(), 0
+        reviewed = 0
+        for key, candidates in entries.items():
+            self.ctx.heartbeat()
+            matches = stored_names.get(key, ())
+            if len(candidates) != 1 or len(matches) > 1 or matches and matches[0]["org_unit_id"] != unit["id"]:
+                covered.add(key)
+                continue
+            name, email, rank, profile = candidates[0]
+            existing = matches[0] if matches else None
+            if stored_emails.get(email, set()) - ({existing["id"]} if existing else set()):
+                covered.add(key)
+                continue
+            if not existing and not (email or profile):
+                continue
+            values = {"姓名": name, "所属学院/系": unit["name"], "联系邮箱": email or None, "职称": rank}
+            previous = existing["values"] if existing else {}
+            locks = existing["locked_fields"] if existing else ()
+            need_detail = profile and profile_key(profile) not in recent and any(
+                not previous.get(field) and field not in locks for field in ("研究方向详述", "代表性成果"))
+            if existing and not need_detail and not any(
+                    values[field] and not previous.get(field) and field not in locks for field in ("联系邮箱", "职称")):
+                covered.add(key)
+                self.ctx.count("skipped")
+                continue
+            if batch.limit is not None and batch.attempted >= batch.limit:
+                batch.truncated = True
+                break
+            batch.attempted += 1
+            originals, checked, detail_source = (original,), (), None
+            verified_url = ""
+            if need_detail:
+                try:
+                    detail, target = self.fetch_campus_page(profile, allowed=allowed)
+                    parsed = self.supplement_values(unit, {"title": name}, detail, site)
+                    if parsed and target != final:
+                        verified_url = target
+                        values = {**parsed, **{field: value for field, value in values.items() if value}}
+                        originals += (Original("page_html", target, f"{name}.html", detail),)
+                        checked = tuple(dict.fromkeys(map(profile_key, (profile, target))))
+                        if values.get("研究方向详述"):
+                            detail_source = (target, values["研究方向详述"])
+                except (FetchError, ValueError):
+                    unavailable += 1
+            if not existing and not (email or verified_url):
+                continue
+            source = (existing["source_url"] if existing else "") or verified_url or listing
+            identity = existing["unique_key"] if existing else (
+                profile_key(verified_url) if verified_url else f"{listing}#teacher-{digest(email)}")
+            self.ctx.emit(Entry("faculty", identity, values, source, org_id=unit["id"], attachments=originals,
+                                faculty_supplement=True, faculty_roster=True, allow_new_faculty=True,
+                                checked_profile_keys=checked, faculty_research_source=detail_source))
+            covered.add(key)
+            reviewed += 1
+        self.ctx.log("info", f'{unit["name"]} 学院官网名录 {len(entries)} 人，本轮核对 {reviewed} 人'
+                     f'，主页不可用 {unavailable} 人', listing)
+        return covered | {norm(alias) for alias, name in site.get("roster_names", {}).items() if norm(name) in covered}
 
     def collect_supplements(self, rows, *, replay=False):
         configured = self.config.get("supplement_sources", {})
@@ -778,10 +903,14 @@ class FacultyCollector(BaseCollector):
 
     def replay(self):
         table = records["faculty"]
+        college_rosters = {site["url"] for site in self.config.get("department_sources", {}).values()
+                           if site.get("roster_cards")}
         profiles = {}
         with self.ctx.db.engine.connect() as conn:
             for row in conn.execute(select(table).where(table.c.source_id == self.ctx.source_id)).mappings():
                 url = row["source_url"] or row["unique_key"]
+                if url in college_rosters:
+                    continue
                 profiles[url] = row
                 profiles.setdefault(profile_key(url), row)
         api_ranks = {self.config["faculty_query"]: ("career", ())}
@@ -791,6 +920,8 @@ class FacultyCollector(BaseCollector):
                 api_ranks[api["url"]] = (api["rank_field"], site.get("https_hosts", ()))
         careers, pages = {}, {}
         for url, request_url, raw in self.cached("", with_request_url=True):
+            if url in college_rosters or request_url in college_rosters:
+                continue
             directory = api_ranks.get(url) or api_ranks.get(request_url)
             if directory:
                 rank_field, https_hosts = directory
@@ -836,8 +967,23 @@ class FacultyCollector(BaseCollector):
         directory_id = (parse_qs(target.query).get("wp_tw_orgId", [""])[0]
                         if target.hostname == "faculty.ecnu.edu.cn" else "")
         cap = self.options.get("max_teachers_per_unit") or None
-        self.ctx.log("info", f'读取 {unit["name"]} 师资目录', directory_url)
         department = self.config.get("department_sources", {}).get(unit["name"])
+        if department and department.get("roster_cards") and (
+                directory_url == department["url"] or directory_id == department["campus_org_id"]):
+            batch = ProfileBatch(cap)
+            campus_id = department["campus_org_id"]
+            campus_url = directory_url if directory_id else f'{self.config["faculty_unit"]}?{urlencode({"wp_tw_orgId": campus_id})}'
+            try:
+                covered = self.collect_college_roster(unit, department, batch)
+            except (FetchError, ValueError) as exc:
+                self.ctx.log("warning", f'{unit["name"]} 学院官网名录不可用，改查学校目录：{exc}', department["url"])
+                covered = set()
+            else:
+                if batch.truncated or self.ctx.mode != "full":
+                    return batch
+                self.ctx.log("info", f'{unit["name"]} 补查学校师资目录', campus_url)
+            return self.collect_faculty_directory(unit, campus_url, campus_id, batch, covered=covered)
+        self.ctx.log("info", f'读取 {unit["name"]} 师资目录', directory_url)
         if department and directory_url == department["url"]:
             return self.collect_department(unit, department, cap)
         batch = ProfileBatch(cap)
@@ -848,19 +994,37 @@ class FacultyCollector(BaseCollector):
             urls = dict.fromkeys(link(directory_url, a.get("href"), "faculty.ecnu.edu.cn")
                                  for a in soup.select(self.selectors["teacher_link"]))
             return self.profiles(unit, [{"cnUrl": url} for url in filter(None, urls)], batch=batch)
+        return self.collect_faculty_directory(unit, directory_url, directory_id, batch)
+
+    def collect_faculty_directory(self, unit, directory_url, directory_id, batch, *, covered=()):
         size = 52
         for page in range(1, 501):
             conditions = [{"field": field, "value": value, "judge": judge} for field, value, judge in
                           (("language", 1, "="), ("ownDepartment", directory_id, "="),
                            ("title", "", "like"), ("published", 1, "="))]
-            payload = self.directory_api({
+            params = {
                 "siteId": directory_id, "pageIndex": page, "rows": size, "conditions": json.dumps(conditions),
                 "orders": "", "articleType": 1, "level": 1, "deptTecOrder": "1_1",
                 "pageEvent": "dataSearchByPageIndex",
                 "returnInfos": return_fields("title career visitCount headerPic cnUrl department publishStatus"),
-            }, directory_url)
-            items = payload["data"]
-            self.profiles(unit, items, batch=batch)
+            }
+            page_label = f'{unit["name"]} 师资目录第 {page} 页'
+            for attempt in range(3):
+                payload = self.directory_api(params, directory_url)
+                items = payload["data"]
+                if not self.teacher_directory_has_shells_only(items):
+                    candidates = [row for row in items if norm(row.get("title")) not in covered] if covered else items
+                    self.profiles(unit, candidates, batch=batch)
+                    break
+                if attempt == 0:
+                    self.ctx.log("warning", f"{page_label}返回空壳条目（共 {len(items)} 条），将重试当前页", directory_url)
+                if attempt < 2:
+                    self.ctx.wait(attempt + 1)
+                    self.ctx.heartbeat()
+            else:
+                self.ctx.failure(f"{page_label}多次返回缺少主页地址和姓名的空壳条目（共 {len(items)} 条），已跳过该页",
+                                 directory_url)
+                batch.directory_page_failed = True
             total = payload.get("total")
             last_page = page * size >= int(total) if total not in (None, "") else len(items) < size
             if batch.truncated or not items or last_page:
@@ -936,13 +1100,25 @@ class FacultyCollector(BaseCollector):
                 return
         url = initial
         host = urlsplit(initial).hostname
+        https_redirect_host = config.get("pagination_https_redirect_host")
         chain = set()
         while url and url not in chain and len(chain) < 50:
             if url in seen_pages:
                 return
             chain.add(url)
             seen_pages.add(url)
-            page = first_page if url == initial and first_page is not None else self.html(url)
+            if url == initial:
+                page = first_page if first_page is not None else self.html(url)
+            elif https_redirect_host and host == https_redirect_host:
+                try:
+                    page = BeautifulSoup(self.fetch(url, https_redirect_host=host), "lxml")
+                except FetchError as exc:
+                    page_label = public_url(url)
+                    if self.upgraded_redirect_url:
+                        page_label += f" → {self.upgraded_redirect_url}"
+                    raise FetchError(f"分页 {page_label}：{exc}", exc.status) from exc
+            else:
+                page = self.html(url)
             rows = []
             for anchor in page.select(config["links"]):
                 name = anchor.select_one(config["link_name"]) if config.get("link_name") else anchor

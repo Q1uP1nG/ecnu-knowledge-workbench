@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from app.collectors.lens_patents import SOURCE_ID, LensPatentCollector
 from app.db import Database, patent_keys, patent_revoked_keys
-from app.export import excel_file
+from app.export import EXCEL_SHEETS, excel_file
 from app.importer import import_xlsx
 from app.main import create_app
 from app.schema import RESEARCH
@@ -150,7 +150,7 @@ class PatentNumberWorkflows(TestCase):
         _, record_id = self.ingest(lens_work("060-664-680-582-305", "122799983", "B",
                                            application="CN202611232307.3"))
         payload = excel_file(self.db, None, kind="patents", query="CN122799983B")
-        sheet = load_workbook(BytesIO(payload))[RESEARCH]
+        sheet = load_workbook(BytesIO(payload))[EXCEL_SHEETS["patents"]]
         header = next(row for row in sheet.iter_rows() if "专利名称" in [cell.value for cell in row])
         cells = {cell.value: sheet.cell(cell.row + 1, cell.column) for cell in header if cell.value}
         for column, expected in {"专利号": "202611232307.3", "申请号": "CN202611232307.3",

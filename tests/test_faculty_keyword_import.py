@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 from sqlalchemy import select, update
 
-from app.collectors.faculty import split_keyword_terms
 from app.db import Database, records, tombstones
 from app.enrich import FACULTY_KEYWORDS
 from app.faculty_keyword_import import MODEL, SETTINGS, apply_faculty_keyword_results
@@ -76,10 +75,8 @@ class FacultyKeywordImportTest(TestCase):
         self.assertEqual(applied["updated"], 1)
         id_ = source["id"]
         old, new = original[id_], self.faculty()[id_]
-        expected = f"{topics[0]},（{topics[1]}）,{topics[2]}"
+        expected = ",".join(topics)
         self.assertEqual(new["values"][FACULTY_KEYWORDS], expected)
-        self.assertEqual(list(split_keyword_terms(new["values"][FACULTY_KEYWORDS])),
-                         [topics[0], f"（{topics[1]}）", topics[2]])
         self.assertNotEqual(new["updated_at"], old["updated_at"])
         self.assertEqual(new, old | {"updated_at": new["updated_at"],
                                      "values": old["values"] | {FACULTY_KEYWORDS: expected}})
@@ -93,6 +90,14 @@ class FacultyKeywordImportTest(TestCase):
         self.assertEqual((repeated["updated"], repeated["unchanged"]), (0, 1))
         self.assertIsNone(repeated["backup"])
         self.assertEqual(self.faculty()[id_], new)
+        legacy = f"{topics[0]},（{topics[1]}）,{topics[2]}"
+        table = records["faculty"]
+        with self.db.write() as conn:
+            conn.execute(update(table).where(table.c.id == id_).values(
+                values=new["values"] | {FACULTY_KEYWORDS: legacy}))
+        replay = apply_faculty_keyword_results(self.db, self.directory, dry_run=True)
+        self.assertEqual((replay["updated"], replay["unchanged"], replay["conflicts"]), (0, 1, 0))
+        self.assertEqual(self.faculty()[id_]["values"][FACULTY_KEYWORDS], legacy)
 
     def test_safe_skips_and_both_snapshot_guards(self):
         source = {name: self.profile(name, "凝聚态物理") for name in

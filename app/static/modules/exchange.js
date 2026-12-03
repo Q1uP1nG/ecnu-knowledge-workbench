@@ -3,7 +3,7 @@ import { api, downloadFile, jsonResponse } from "../api.js";
 export default {
   data() {
     return {
-      excelKind: "all", exportKind: "services", exportReview: "", exportScope: "all",
+      excelKind: "research", exportKind: "services", exportReview: "", exportScope: "all", includeOriginals: true,
       exchangeTab: "import", exportFormat: "xlsx", downloading: {}, strictExport: false,
       importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
       importPolicy: { can_preview: false, can_write: false }, dragImport: false,
@@ -50,7 +50,10 @@ export default {
       try {
         const filters = currentList ? { ...this.appliedFilter, kind: this.kind } : { review: this.exportReview };
         if (path === "xlsx" && !currentList) filters.kind = this.excelKind;
-        if (path === "bundle") filters.scope = this.exportScope;
+        if (path === "bundle") {
+          filters.scope = this.exportScope;
+          filters.include_originals = String(this.includeOriginals);
+        }
         if (path === "xlsx" || path === "bundle") {
           if (!currentList && this.strictExport) filters.strict = "true";
         }

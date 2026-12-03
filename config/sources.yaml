@@ -54,6 +54,11 @@ sources:
       教师教育学院: https://cte.ecnu.edu.cn/
       教育部中学校长培训中心: https://www.ntcssp.ecnu.edu.cn/
     department_sources:
+      计算机科学与技术学院:
+        url: https://cs.ecnu.edu.cn/jzgml/list.htm
+        roster_cards: '.team .li-text'
+        campus_org_id: '16'
+        roster_names: {Edwin Sha: 沙行勉}
       中国语言文学系:
         url: https://zhwx.ecnu.edu.cn/szdwn/list.htm
         links: '.pic-list1 li p a[href]'
@@ -171,6 +176,7 @@ sources:
           - https://chem.ecnu.edu.cn/27532/list.htm
         links: 'a.sub-link[href*="/ybc/"], .news_text a[href*="/page.htm"]'
         next_page: '.wp_paging a.next'
+        pagination_https_redirect_host: chem.ecnu.edu.cn
       密码学院:
         url: https://sc.ecnu.edu.cn/50350/list.htm
         links: '.text a[href*="/page.htm"]'

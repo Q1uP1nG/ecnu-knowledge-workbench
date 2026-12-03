@@ -21,8 +21,8 @@ from app.collectors.faculty import FacultyCollector, is_generated_research_detai
 from app.db import (Database, attachments, now, paper_authorship_evidence, paper_faculty, paper_org, patent_faculty, records,
                     research_link_overrides, runs, snapshots, tombstones)
 from app.demo import seed
-from app.enrich import LOCAL_NOTE, PAPER_FIELD, enrich_records, useful_tags
-from app.export import MAX_DATA_ROW_HEIGHT, excel_file
+from app.enrich import LOCAL_NOTE, MODEL_WORK_KEYWORDS_NOTE, PAPER_FIELD, enrich_records, useful_tags
+from app.export import EXCEL_SHEETS, MAX_DATA_ROW_HEIGHT, SCHOOL_KINDS, column_names, excel_file
 from app.faculty_identity import confirm_identity
 from app.faculty_merge import merge_faculty
 from app.faculty_keyword_model import KeywordProviderError
@@ -32,7 +32,7 @@ from app.paper_faculty import OPENALEX, link_faculty_papers
 from app.patent_faculty import link_faculty_patents
 from app.research_refresh import refresh_links, refresh_status
 from app.runner import RunManager
-from app.schema import POLICY, RESEARCH, SPECS
+from app.schema import POLICY, SPECS
 from app.store import Entry, Unit, sync_units, units, upsert_entry
 
 
@@ -277,8 +277,8 @@ class SchoolCompletion(unittest.TestCase):
                 book = load_workbook(BytesIO(response.content), read_only=True)
                 try:
                     rows = list(book.active.values)
-                    col = rows[1].index(SPECS[kind].title)
-                    self.assertEqual([row[col] for row in rows[2:]], ["待核对"])
+                    col = rows[0].index(SPECS[kind].title)
+                    self.assertEqual([row[col] for row in rows[1:]], ["待核对"])
                 finally:
                     book.close()
                 response = client.post(url + "/batch-review",
@@ -739,20 +739,30 @@ class SchoolCompletion(unittest.TestCase):
 
             with self.db.write() as conn:
                 conn.execute(update(table).where(table.c.unique_key == "首位教师").values(locked_fields=[]))
-            extract.side_effect = KeywordProviderError("服务临时不可用")
-            pending[:] = [entry("首位教师", "实验量子光学"), entry("后续教师", "量子密钥分配")]
-            self.assertEqual(run_manager.execute("ecnu_faculty")["status"], "succeeded")
+            failure = KeywordProviderError("服务临时不可用")
+            extract.side_effect = [failure, failure, "量子密钥分配", failure, failure, failure]
+            pending[:] = [entry("首位教师", "实验量子光学"), entry("第二教师", "量子成像"),
+                          entry("后续教师", "量子密钥分配"), entry("第四教师", "量子光源"),
+                          entry("第五教师", "量子存储"), entry("第六教师", "量子测量"), entry("第七教师", "量子通信")]
+            run = run_manager.execute("ecnu_faculty")
+            self.assertEqual(run["status"], "succeeded")
             self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
-            self.assertEqual(values("后续教师")["研究方向详述"], "量子密钥分配")
-            self.assertEqual(extract.call_count, 3)
+            self.assertEqual(values("后续教师")["研究方向关键词"], "量子密钥分配")
+            self.assertEqual(values("第七教师")["研究方向详述"], "量子通信")
+            self.assertNotIn("研究方向关键词", values("第七教师"))
+            self.assertEqual(extract.call_count, 8)
+            with self.db.engine.connect() as conn:
+                self.assertEqual(conn.exec_driver_sql(
+                    "SELECT count(*) FROM crawl_logs WHERE level='warning' AND message LIKE '%连续失败 3 次%'"
+                ).scalar_one(), 1)
 
             pending[:] = [entry("首位教师", "半导体光子学")]
             self.assertEqual(run_manager.execute("ecnu_faculty", dry_run=True)["status"], "succeeded")
             self.assertEqual(run_manager.execute("ecnu_faculty", overrides={"replay_cache": True})["status"], "succeeded")
-            self.assertEqual(extract.call_count, 3)
+            self.assertEqual(extract.call_count, 8)
             self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
 
-    def test_faculty_offline_enrichment_preserves_public_detail_and_omits_keywords(self):
+    def test_faculty_offline_enrichment_preserves_public_detail_and_fills_keywords(self):
         linked, _, _, _, _ = self.academic_fixture()
         faculty = records["faculty"]
         with self.db.write() as conn:
@@ -763,7 +773,65 @@ class SchoolCompletion(unittest.TestCase):
         values = result["items"][0]["values"]
         self.assertTrue(values["代表性成果"])
         self.assertNotIn("研究方向详述", values)
-        self.assertNotIn("研究方向关键词", values)
+        self.assertEqual(set(values["研究方向关键词"].split(",")), {"泥沙输运", "图像分割"})
+
+    def test_faculty_works_keywords_fill_blanks_without_overwriting_or_using_weak_links(self):
+        linked, empty, locked, existing, paper = self.academic_fixture()
+        faculty = records["faculty"]
+        keywords = "研究方向关键词"
+        template = "本地关联论文涉及图像分割等主题。"
+        with self.db.write() as conn:
+            for teacher_id, fields, locks in (
+                (empty, {"研究方向详述": template}, ["备注"]),
+                (locked, {}, [keywords]),
+                (existing, {keywords: "人工原词"}, []),
+            ):
+                old = conn.scalar(select(faculty.c["values"]).where(faculty.c.id == teacher_id))
+                conn.execute(update(faculty).where(faculty.c.id == teacher_id).values(values=old | fields, locked_fields=locks))
+                conn.execute(paper_faculty.insert().values(paper_id=paper, faculty_id=teacher_id, author_name="",
+                    source_id="", author_ref="", evidence="author_id"))
+            papers = records["papers"]
+            old = conn.scalar(select(papers.c["values"]).where(papers.c.id == paper))
+            conn.execute(update(papers).where(papers.c.id == paper).values(values=old | {
+                "技术领域关键词": "泥沙输运,遥感反演,图像分割,Machine Learning,machine learning"}))
+            weak = upsert_entry(conn, None, Entry("papers", "weak", {"论文标题": "弱关联专有术语"}, ""), return_id=True)[1]
+            conn.execute(paper_faculty.insert().values(paper_id=weak, faculty_id=linked, author_name="",
+                source_id="", author_ref="", evidence="unique_school_name"))
+
+        ids = [linked, empty, locked, existing]
+        preview = {item["id"]: item["values"] for item in enrich_records(self.db, ids=ids)["items"]}
+        self.assertTrue(all(preview[id_][keywords] for id_ in (linked, empty)))
+        for id_ in (linked, empty):
+            terms = preview[id_][keywords].casefold().split(",")
+            self.assertEqual(len(terms), len(set(terms)))
+            self.assertNotIn("弱关联专有术语", terms)
+        self.assertTrue(all(keywords not in preview.get(id_, {}) for id_ in (locked, existing)))
+
+        requests = []
+        def response(request):
+            payload = json.loads(request.content)
+            self.assertEqual((payload["model"], payload["thinking"]), ("deepseek-flash", {"type": "disabled"}))
+            body = json.loads(payload["messages"][1]["content"])
+            self.assertEqual(set(body), {"关联成果"})
+            self.assertTrue(all(set(item) == {"标题", "技术领域关键词"} for item in body["关联成果"]))
+            self.assertNotIn("弱关联专有术语", str(body))
+            requests.append(body)
+            topics = [{"term": term, "evidence": term} for term in ("泥沙输运", "遥感反演", "图像分割", "未提及领域")]
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+                "message": {"content": json.dumps({"topics": topics})}}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(response))
+        config = {"DEEPSEEK_API_KEY": "fixture", "LLM_API_BASE": "", "LLM_API_KEY": "", "LLM_MODEL": ""}
+        with patch.dict("os.environ", config), patch("app.enrich.httpx.Client", return_value=client):
+            actual = enrich_records(self.db, mode="llm", ids=ids, dry_run=False)
+        self.assertEqual(len(requests), 2)
+        proposals = {item["id"]: item["values"] for item in actual["items"]}
+        for id_ in (linked, empty):
+            self.assertEqual(proposals[id_][keywords], "泥沙输运,遥感反演,图像分割")
+        self.assertIn(MODEL_WORK_KEYWORDS_NOTE, proposals[linked]["备注"])
+        self.assertNotIn("备注", proposals[empty])
+        self.assertNotIn("研究方向详述", proposals[empty])
+        self.assertTrue(all(keywords not in proposals.get(id_, {}) for id_ in (locked, existing)))
 
     def add_paper(self, title, *, abstract="可供模型核对的技术摘要", question=None, review="pending", locked=False):
         with self.db.write() as conn:
@@ -920,8 +988,8 @@ class SchoolCompletion(unittest.TestCase):
             workbook = load_workbook(BytesIO(response.content), read_only=True)
             try:
                 rows = list(workbook.active.values)
-                title_column = rows[1].index("论文标题")
-                self.assertCountEqual([row[title_column] for row in rows[2:]], [
+                title_column = rows[0].index("论文标题")
+                self.assertCountEqual([row[title_column] for row in rows[1:]], [
                     f"检验范围 待提取{i}" for i in range(5)])
             finally:
                 workbook.close()
@@ -987,8 +1055,8 @@ class SchoolCompletion(unittest.TestCase):
                         workbook = load_workbook(BytesIO(response.content), read_only=True)
                         try:
                             rows = list(workbook.active.values)
-                            title_index = rows[1].index(SPECS[kind].title)
-                            self.assertCountEqual([row[title_index] for row in rows[2:]],
+                            title_index = rows[0].index(SPECS[kind].title)
+                            self.assertCountEqual([row[title_index] for row in rows[1:]],
                                 [row["values"][SPECS[kind].title] for row in result["items"]])
                         finally:
                             workbook.close()
@@ -1072,8 +1140,8 @@ class SchoolCompletion(unittest.TestCase):
                 book = load_workbook(BytesIO(response.content), read_only=True)
                 try:
                     rows = list(book.active.values)
-                    index = rows[1].index(SPECS[kind].title)
-                    self.assertCountEqual([row[index] for row in rows[2:]], ["年份样本 2020", "年份样本 2022"])
+                    index = rows[0].index(SPECS[kind].title)
+                    self.assertCountEqual([row[index] for row in rows[1:]], ["年份样本 2020", "年份样本 2022"])
                 finally:
                     book.close()
                 approved = client.post(f"{url}/batch-review", json=filters | {"filtered": True, "target": "approved"})
@@ -1234,12 +1302,12 @@ class SchoolCompletion(unittest.TestCase):
                 self.assertEqual(truncations, 0)
                 workbook = load_workbook(BytesIO(data))
                 try:
-                    research = workbook[RESEARCH]
-                    self.assertEqual(research["G3"].value, outcomes)
-                    self.assertTrue(research["G3"].alignment.wrap_text)
-                    self.assertEqual(research["G3"].alignment.vertical, "top")
-                    self.assertEqual(research.row_dimensions[3].height, MAX_DATA_ROW_HEIGHT)
-                    self.assertEqual([research.row_dimensions[i].height for i in (1, 2)], [26, 24])
+                    research = workbook[EXCEL_SHEETS["faculty"]]
+                    self.assertEqual(research["G2"].value, outcomes)
+                    self.assertTrue(research["G2"].alignment.wrap_text)
+                    self.assertEqual(research["G2"].alignment.vertical, "top")
+                    self.assertEqual(research.row_dimensions[2].height, MAX_DATA_ROW_HEIGHT)
+                    self.assertEqual(research.row_dimensions[1].height, 24)
                     for col in "EFG":
                         self.assertGreaterEqual(research.column_dimensions[col].width, 40)
                     if kind == "all":
@@ -1286,8 +1354,8 @@ class SchoolCompletion(unittest.TestCase):
             response = client.get("/api/export/xlsx", params=args | {"kind": "faculty", "q": "刘老师"})
             workbook = load_workbook(BytesIO(response.content), read_only=True)
             try:
-                rows = list(workbook[RESEARCH].values)
-                self.assertEqual([row[rows[1].index("姓名")] for row in rows[2:]], ["刘老师"])
+                rows = list(workbook[EXCEL_SHEETS["faculty"]].values)
+                self.assertEqual([row[rows[0].index("姓名")] for row in rows[1:]], ["刘老师"])
             finally:
                 workbook.close()
             self.assertEqual(client.get("/api/records/faculty", params={"profile_state": "bare_no_outputs"})
@@ -1338,9 +1406,8 @@ class SchoolCompletion(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     book = load_workbook(BytesIO(response.content), read_only=True)
                     self.addCleanup(book.close)
-                    self.assertEqual(book.sheetnames, [spec.sheet])
-                    if spec.sheet == RESEARCH:
-                        self.assertEqual(book.active["A1"].value, spec.label)
+                    self.assertEqual(book.sheetnames, [EXCEL_SHEETS[kind]])
+                    self.assertEqual(tuple(cell.value for cell in book.active[1]), column_names(kind))
                     preview = client.post("/api/import/xlsx", files={"file": ("export.xlsx", response.content)}).json()
                     self.assertEqual(preview["errors"], [], preview)
                     self.assertEqual(preview["tables"][kind]["will_insert"], 0)
@@ -1348,7 +1415,7 @@ class SchoolCompletion(unittest.TestCase):
             response = client.get("/api/export/xlsx", params={"kind": "research"})
             with BytesIO(response.content) as stream:
                 book = load_workbook(stream)
-                self.assertEqual(book.sheetnames, [RESEARCH])
+                self.assertEqual(book.sheetnames, [EXCEL_SHEETS[kind] for kind in SCHOOL_KINDS])
                 for row in book.active:
                     for cell in row:
                         if "超长内容已截断" in str(cell.value):
@@ -1377,11 +1444,10 @@ class SchoolCompletion(unittest.TestCase):
                     self.assertEqual(response.status_code, 200, response.text[:100])
                     workbook = load_workbook(BytesIO(response.content), read_only=True)
                     try:
-                        self.assertEqual(workbook.sheetnames, [spec.sheet])
-                        rows = list(workbook[spec.sheet].values)
-                        header_index = 1 if spec.sheet == RESEARCH else 0
-                        name_column = rows[header_index].index(spec.title)
-                        self.assertCountEqual([row[name_column] for row in rows[header_index + 1:]],
+                        self.assertEqual(workbook.sheetnames, [EXCEL_SHEETS[kind]])
+                        rows = list(workbook.active.values)
+                        name_column = rows[0].index(spec.title)
+                        self.assertCountEqual([row[name_column] for row in rows[1:]],
                                               ["匹配结果甲", "匹配结果乙"])
                     finally:
                         workbook.close()

@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
+from urllib.parse import unquote
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
@@ -16,7 +17,8 @@ from app.collectors import COLLECTORS
 from app.collectors.base import clean
 from app.collectors.faculty import profile_key
 from app.collectors.openalex import OpenAlexCollector
-from app.db import Database, ROOT
+from app.db import Database
+from app.export import EXCEL_SHEETS, SCHOOL_KINDS, column_names
 from app.main import create_app
 from app.runner import RunManager
 from app.store import Entry, Unit, sync_units, units, upsert_entry
@@ -70,7 +72,10 @@ class PhaseTwo(unittest.TestCase):
                           for row in rows], ["服务", "项目"])
 
     def test_attachments_bundle_and_long_field(self):
-        source = self.api("POST", "records/policies", json={"values": {"政策名称": "测试政策", "政策摘要": "🀄文本" * 11000}})
+        url = "https://example.org/policy"
+        source = self.api("POST", "records/policies", json={
+            "values": {"政策名称": "测试政策", "政策摘要": "🀄文本" * 11000, "来源": "政策原文"}, "source_url": url,
+        })
         row = source.json()
         path = f"records/policies/{row['id']}"
         pdf = b"%PDF-1.4\n%%EOF\n"
@@ -87,23 +92,41 @@ class PhaseTwo(unittest.TestCase):
         xlsx = self.api("GET", "export/xlsx")
         self.assertEqual(xlsx.headers["X-Truncated-Records"], "1")
         workbook = load_workbook(BytesIO(xlsx.content))
-        reference = load_workbook(next(ROOT.glob("AI应用园区服务*.xlsx")), read_only=True)
-        self.assertEqual(workbook.sheetnames, reference.sheetnames)
-        self.assertIn("超长内容已截断", workbook["扶持政策知识库"]["E2"].value)
-        reference.close()
+        self.assertEqual(workbook.sheetnames, list(EXCEL_SHEETS.values()))
+        policy = workbook["扶持政策知识库"]
+        self.assertIn("超长内容已截断", policy["E2"].value)
+        self.assertEqual(policy["K2"].hyperlink.target, url)
+        workbook.close()
         rejected = self.api("GET", "export/bundle?review=approved")
         with ZipFile(BytesIO(rejected.content)) as archive:
             self.assertFalse(json.loads(archive.read("manifest.json"))["原件"])
         self.assertEqual(self.api("POST", "records/policies/batch-review",
                                  json={"target": "approved", "filtered": True, "q": "测试政策"}).json()["updated"], 1)
+        self.assertEqual(self.api("GET", "export/bundle?include_originals=false&strict=true").status_code, 422)
         bundle = self.api("GET", "export/bundle?review=approved")
         with ZipFile(BytesIO(bundle.content)) as archive:
             self.assertIsNone(archive.testzip())
+            stamp = unquote(bundle.headers["content-disposition"]).rsplit("_", 1)[1][:8]
+            expected = {f"{name}_{stamp}.xlsx": sheets for name, sheets in (
+                ("企业信息库", ["企业信息库"]), ("扶持政策库", ["扶持政策知识库"]),
+                ("科研成果库", ["师资信息", "专利清单", "论文数据", "学院项目"]),
+                ("园区服务知识库", ["园区服务知识库"]),
+            )}
+            self.assertEqual({name for name in archive.namelist() if name.endswith(".xlsx")}, expected.keys())
+            for name, sheets in expected.items():
+                book = load_workbook(BytesIO(archive.read(name)), read_only=True)
+                self.assertEqual(book.sheetnames, sheets)
+                book.close()
             manifest = json.loads(archive.read("manifest.json"))
             item, = manifest["原件"]
             self.assertTrue(archive.read("manifest.csv").startswith(b"\xef\xbb\xbf"))
             self.assertEqual(hashlib.sha256(archive.read(item["包内"])).hexdigest(), item["sha256"])
             self.assertEqual(archive.read(item["包内"]), pdf)
+            self.assertIn("🀄文本" * 11000, archive.read("完整记录.jsonl").decode())
+        light = self.api("GET", "export/bundle?review=approved&include_originals=false")
+        self.assertEqual(light.headers["X-Truncated-Records"], "1")
+        with ZipFile(BytesIO(light.content)) as archive:
+            self.assertEqual(set(archive.namelist()), set(expected) | {"完整记录.jsonl"})
             self.assertIn("🀄文本" * 11000, archive.read("完整记录.jsonl").decode())
         self.assertEqual(self.api("DELETE", path).status_code, 204)
         self.assertEqual(self.api("GET", f'attachments/{file["id"]}').status_code, 404)
@@ -213,8 +236,37 @@ class PhaseTwo(unittest.TestCase):
             self.assertNotIn("园区例", [item["标题"] for item in manifest["原件"]])
             excel = next(name for name in archive.namelist() if name.endswith(".xlsx"))
             workbook = load_workbook(BytesIO(archive.read(excel)))
-            self.assertEqual(workbook["企业信息库"].max_row, 1)
-            self.assertGreater(workbook["科研成果库"].max_row, 8)
+            self.assertRegex(excel, r"^科研成果库_\d{8}\.xlsx$")
+            self.assertEqual(workbook.sheetnames, [EXCEL_SHEETS[kind] for kind in SCHOOL_KINDS])
+            for kind in SCHOOL_KINDS:
+                sheet = workbook[EXCEL_SHEETS[kind]]
+                self.assertEqual(tuple(cell.value for cell in sheet[1]), column_names(kind))
+                self.assertEqual(sheet.freeze_panes, "B2")
+                self.assertEqual(sheet.auto_filter.ref, sheet.dimensions)
+            self.assertEqual(workbook["师资信息"]["B2"].value, "学校教师")
+            workbook.close()
+        light = self.api("GET", "export/bundle?scope=school&include_originals=false")
+        with ZipFile(BytesIO(light.content)) as archive:
+            name, = archive.namelist()
+            self.assertRegex(name, r"^科研成果库_\d{8}\.xlsx$")
+
+    def test_xlsx_delivery_filenames_and_legacy_all_kind(self):
+        for kind, name in (("research", "科研成果库"), ("companies", "企业信息库"),
+                           ("policies", "扶持政策库"), ("services", "园区服务知识库"),
+                           *((kind, EXCEL_SHEETS[kind]) for kind in SCHOOL_KINDS),
+                           ("all", "华东师大科技园知识库")):
+            with self.subTest(kind=kind):
+                response = self.api("GET", f"export/xlsx?kind={kind}")
+                self.assertEqual(response.status_code, 200)
+                self.assertRegex(unquote(response.headers["content-disposition"]), rf"{name}_\d{{8}}\.xlsx$")
+                book = load_workbook(BytesIO(response.content), read_only=True)
+                selected = SCHOOL_KINDS if kind == "research" else EXCEL_SHEETS if kind == "all" else (kind,)
+                self.assertEqual(book.sheetnames, [EXCEL_SHEETS[item] for item in selected])
+                book.close()
+        response = self.api("GET", "export/xlsx?scope=school")
+        book = load_workbook(BytesIO(response.content), read_only=True)
+        self.assertEqual(book.sheetnames, [EXCEL_SHEETS[kind] for kind in SCHOOL_KINDS])
+        book.close()
 
 
 if __name__ == "__main__":

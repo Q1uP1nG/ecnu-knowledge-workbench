@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>华东师大科技园｜知识库工作台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23a62639'/%3E%3Cpath d='M7 12.5 18 6l11 6.5v12L18 31 7 24.5zM7 12.5 18 19l11-6.5M18 19v12M12.5 9.25l11 6.5' fill='none' stroke='%23fff5f6' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=patent-columns">
+  <link rel="stylesheet" href="/static/style.css?v=delivery-structure">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=faculty-keyword-layout"></script>
+  <script type="module" src="/static/workbench.js?v=delivery-structure"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -564,7 +564,7 @@
               <svg class="drop-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span class="drop-copy">
                 <strong>{{ importFile ? importFile.name : '点击选择或将 .xlsx 工作簿拖放到此处' }}</strong>
-                <small>{{ importFile ? '点击可重新选择文件' : '支持完整 4 表工作簿或单张科研分区表（最大 25 MiB）' }}</small>
+                <small>{{ importFile ? '点击可重新选择文件' : '支持单表、多表和旧版科研分区工作簿（最大 25 MiB）' }}</small>
               </span>
             </label>
             <div class="import-controls">
@@ -619,14 +619,14 @@
                 <input class="sr-only" type="radio" name="export-format" v-model="exportFormat" value="xlsx" aria-labelledby="export-xlsx-title" aria-describedby="export-xlsx-summary">
                 <span class="export-format-content">
                   <strong id="export-xlsx-title">Excel 工作簿</strong><span class="format-extension">.xlsx</span>
-                  <span id="export-xlsx-summary" class="format-summary">适合查阅、编辑和二次汇总。</span>
+                  <span id="export-xlsx-summary" class="format-summary">按单个知识库导出标准工作簿，科研成果库自动拆为 4 个工作表。</span>
                 </span>
               </label>
               <label class="export-format">
                 <input class="sr-only" type="radio" name="export-format" v-model="exportFormat" value="bundle" aria-labelledby="export-zip-title" aria-describedby="export-zip-summary">
                 <span class="export-format-content">
                   <strong id="export-zip-title">ZIP 交付包</strong><span class="format-extension">.zip</span>
-                  <span id="export-zip-summary" class="format-summary">打包交付工作簿及采集原件。</span>
+                  <span id="export-zip-summary" class="format-summary">一键打包多份独立 Excel 工作簿，可选附带按分类整理的归档原件。</span>
                 </span>
               </label>
               <label class="export-format">
@@ -639,16 +639,31 @@
             </div>
             <div class="export-filter-row">
               <label v-if="exportFormat === 'bundle'" class="inline-field">导出范围
-                <select v-model="exportScope"><option value="all">全库（4 张表）</option><option value="school">仅学校侧（科研成果库）</option></select>
+                <select v-model="exportScope"><option value="all">全库（4 份独立 Excel）</option><option value="school">仅学校侧（科研成果库 4-Sheet）</option></select>
+              </label>
+              <label v-else-if="exportFormat === 'xlsx'" class="inline-field">导出范围
+                <select v-model="excelKind">
+                  <option value="research">师资与科研成果（4 个 Sheet）</option>
+                  <option value="companies">企业信息库</option>
+                  <option value="policies">扶持政策库</option>
+                  <option value="services">园区服务知识库</option>
+                  <optgroup label="科研成果分类">
+                    <option value="faculty">师资信息</option>
+                    <option value="patents">专利清单</option>
+                    <option value="papers">论文数据</option>
+                    <option value="projects">学院项目</option>
+                  </optgroup>
+                </select>
               </label>
               <label v-else class="inline-field">导出范围
-                <select :value="exportFormat === 'xlsx' ? excelKind : exportKind" @change="exportFormat === 'xlsx' ? excelKind = $event.target.value : exportKind = $event.target.value">
+                <select v-model="exportKind">
                   <option value="all">全库</option>
                   <optgroup label="知识库"><option v-for="group in libraries" :key="group.id" :value="group.id">{{ group.label }}</option></optgroup>
                   <optgroup label="科研成果分类"><option v-for="item in researchKinds" :key="item" :value="item">{{ schema[item]?.label }}</option></optgroup>
                 </select>
               </label>
               <label class="inline-field">审核状态<select v-model="exportReview"><option value="">全部</option><option v-for="item in reviews" :key="item" :value="item">{{ statusName(item) }}</option></select></label>
+              <label v-if="exportFormat === 'bundle'" class="checkbox export-originals"><input v-model="includeOriginals" type="checkbox">包含归档原件与附件</label>
               <label v-if="exportFormat !== 'jsonl'" class="checkbox"><input v-model="strictExport" type="checkbox">超长单元格时停止导出</label>
               <button class="button primary export-submit" :disabled="downloading.export" @click="download(exportFormat === 'jsonl' ? 'jsonl/' + exportKind : exportFormat)">
                 {{ downloading.export ? '生成中…' : '下载' + { xlsx: ' Excel', bundle: ' ZIP 交付包', jsonl: ' JSONL' }[exportFormat] }}

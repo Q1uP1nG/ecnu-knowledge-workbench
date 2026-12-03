@@ -87,6 +87,7 @@ class RunContext:
         self.stop = manager.stop
         self.enricher = manager.enricher
         self.keyword_model = None
+        self.keyword_failures = 0
         self.source_id = source["id"]
         self.config = self.db.config["sources"][self.source_id]
         self.prior = source["cursor_json"]
@@ -222,9 +223,14 @@ class RunContext:
         try:
             keywords = self.keyword_model.extract(source)
         except KeywordProviderError as exc:
-            self.keyword_model = None
-            self.log("warning", f"{exc}，本次采集继续，关键词保留原值")
+            self.keyword_failures += 1
+            if self.keyword_failures >= 3:
+                self.keyword_model = None
+                self.log("warning", f"{exc}，连续失败 3 次，本轮暂停关键词提取，采集继续")
+            else:
+                self.log("warning", f"{exc}，当前教师关键词保留原值，采集继续")
             return
+        self.keyword_failures = 0
         if not keywords or keywords == values.get(FACULTY_KEYWORDS):
             return
         with self.db.write() as conn:

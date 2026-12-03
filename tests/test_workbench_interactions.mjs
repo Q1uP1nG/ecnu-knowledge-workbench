@@ -776,7 +776,9 @@ test("unit collection labels ignore stale hints for independently collectable un
 
 test("download prevents duplicate requests and strict mode applies only to Excel and ZIP", async t => {
   const state = makeWorkbench();
-  Object.assign(state, { strictExport: true, exportReview: "approved", excelKind: "papers", exportScope: "school" });
+  assert.equal(state.excelKind, "research");
+  assert.equal(state.includeOriginals, true);
+  Object.assign(state, { strictExport: true, exportReview: "approved", exportScope: "school" });
   let clicks = 0;
   globalThis.document = { createElement: () => ({ click() { clicks++; } }) };
   t.mock.method(globalThis, "setTimeout", callback => { callback(); });
@@ -797,12 +799,18 @@ test("download prevents duplicate requests and strict mode applies only to Excel
     assert.equal(state.downloading.export, false);
   }
   assert.deepEqual(requests, [
-    "/api/export/xlsx?review=approved&kind=papers&strict=true",
-    "/api/export/bundle?review=approved&scope=school&strict=true",
+    "/api/export/xlsx?review=approved&kind=research&strict=true",
+    "/api/export/bundle?review=approved&scope=school&include_originals=true&strict=true",
     "/api/export/jsonl/papers?review=approved",
   ]);
   assert.equal(clicks, 3);
   assert.equal(state.error, "");
+  state.includeOriginals = false;
+  state.exportScope = "all";
+  const lightweight = state.download("bundle");
+  reply();
+  await lightweight;
+  assert.equal(requests.at(-1), "/api/export/bundle?review=approved&scope=all&include_originals=false&strict=true");
 });
 
 test("module assembly keeps fresh state and rejects conflicting data, methods and computed keys", () => {
