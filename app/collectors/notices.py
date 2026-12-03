@@ -10,6 +10,9 @@ from sqlalchemy import select
 from ..attachments import Original, clean_filename
 from ..db import records
 from .base import BaseCollector, FetchError, clean, link, preferred, text_of
+from .js_browser import JSBrowser
+
+SKIP_TITLES = {"分享到", "分享", "打印", "关闭", "字号", "字体"}
 
 
 def notice_date(text):
@@ -22,9 +25,43 @@ def notice_date(text):
     return ""
 
 
+def url_date(url):
+    match = re.search(r"/(20\d{2})[-_/]?(\d{2})[-_/]?(\d{2})(?:/|_|\.)", url)
+    if match:
+        try:
+            return date(*map(int, match.groups())).isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
+def first_nonempty(soup, selector):
+    for part in selector.split(","):
+        css = part.strip()
+        if not css:
+            continue
+        for node in soup.select(css):
+            text = text_of(node)
+            if text and not text.startswith(("本区域包含", "无障碍")) and text not in SKIP_TITLES:
+                return node
+    return None
+
+
 def article_lines(article):
-    lines = [text_of(node) for node in article.select("p,li,h2,h3,h4") if not node.find_parent(["table", "li"])]
-    return list(dict.fromkeys(filter(None, lines))) or [text_of(article)]
+    lines = []
+    for br in article.find_all("br"):
+        br.replace_with("\n")
+    for node in article.select("p,li,h2,h3,h4,div"):
+        if node.find_parent(["table", "li"]):
+            continue
+        if node.name == "div" and node.find(["p", "div", "table", "ul", "ol", "h2", "h3", "h4"]):
+            continue
+        raw_text = node.get_text("\n", strip=True)
+        for part in raw_text.splitlines():
+            cleaned = clean(part)
+            if cleaned:
+                lines.append(cleaned)
+    return list(dict.fromkeys(lines)) or [text_of(article)]
 
 
 def archived_originals(url, title, article, raw, selector):
@@ -49,6 +86,21 @@ class NoticeCollector(BaseCollector):
     cap_option = ""
     record_kinds = ()
 
+    def _js_browser(self):
+        browser = getattr(self, "_pw_browser", None)
+        if browser is None:
+            ua = self.ctx.db.config.get("http", {}).get("user_agent", "")
+            browser = JSBrowser(user_agent=ua)
+            self._pw_browser = browser
+        return browser
+
+    def close(self):
+        browser = getattr(self, "_pw_browser", None)
+        if browser is not None:
+            browser.close()
+            self._pw_browser = None
+        super().close()
+
     def matches(self, title, listing):
         raise NotImplementedError
 
@@ -65,40 +117,84 @@ class NoticeCollector(BaseCollector):
 
     def articles(self):
         selectors = self.config["selectors"]
-        page_limit = self.config.get("page_limit", 5) if self.options.get(self.cap_option) else 100
+        full_limit = int(self.config.get("full_page_limit", 15))
+        page_limit = self.config.get("page_limit", 5) if self.options.get(self.cap_option) else full_limit
         seen_articles = set()
+        js_urls = getattr(self, "_js_urls", None)
+        if js_urls is None:
+            js_urls = set()
+            self._js_urls = js_urls
+        keep_expired_urls = getattr(self, "_keep_expired_urls", None)
+        if keep_expired_urls is None:
+            keep_expired_urls = set()
+            self._keep_expired_urls = keep_expired_urls
+
         for listing in self.config["listings"]:
             url = listing["url"]
+            render_js = bool(listing.get("render_js"))
             host = urlsplit(url).hostname
             visited = set()
-            while url and url not in visited and len(visited) < page_limit:
-                page = self.html(url)
-                visited.add(url)
-                anchors = page.select(selectors["list_link"])
-                if not anchors:
-                    raise ValueError(f"公示列表没有命中配置的链接选择器：{url}")
-                for target, published in self.listing_links(url, page, listing):
-                    if target not in seen_articles:
-                        seen_articles.add(target)
-                        yield target, published
-                following = next((a for a in page.select(selectors["next_page"]) if "下一页" in text_of(a)), None)
-                url = link(url, following.get("href"), host) if following else ""
-            if url:
-                if url in visited:
-                    raise ValueError("公示列表分页出现循环")
-                self.ctx.partial = True
-                self.ctx.log("info", f"公示列表达到 {page_limit} 页上限，后续页面未采集", url)
+            try:
+                while url and url not in visited and len(visited) < page_limit:
+                    if render_js:
+                        page = BeautifulSoup(self._js_browser().fetch_html(url), "lxml")
+                    else:
+                        page = self.html(url)
+                    visited.add(url)
+                    anchors = page.select(selectors["list_link"])
+                    if not anchors:
+                        raise ValueError(f"公示列表没有命中配置的链接选择器：{url}")
+                    for target, published in self.listing_links(url, page, listing):
+                        if target not in seen_articles:
+                            seen_articles.add(target)
+                            if render_js:
+                                js_urls.add(target)
+                            yield target, published
+                    following = next(
+                        (a for a in page.select(selectors["next_page"])
+                         if any(k in (text_of(a) + " " + (a.get("title") or "")) for k in ("下一页", "下页", ">", "›", "»"))),
+                        None,
+                    )
+                    url = link(url, following.get("href"), host) if following else ""
+                if url:
+                    if url in visited:
+                        self.ctx.log("warning", "公示列表分页出现循环，已提前结束该栏目", url)
+                    else:
+                        self.ctx.partial = True
+                        self.ctx.log("info", f"公示列表达到 {page_limit} 页上限，后续页面未采集", url)
+            except Exception as exc:
+                self.ctx.failure(f"栏目抓取失败：{exc}", url)
+                continue
+
+        for item in self.config.get("direct_urls", ()):
+            target = item["url"]
+            if target in seen_articles:
+                continue
+            seen_articles.add(target)
+            if item.get("render_js"):
+                js_urls.add(target)
+            if item.get("keep_expired"):
+                keep_expired_urls.add(target)
+            yield target, ""
 
     def parts(self, url, raw, listing_date):
         soup = BeautifulSoup(raw, "lxml")
         selectors = self.config["selectors"]
-        title = text_of(preferred(soup, selectors["title"]))
-        article = preferred(soup, selectors["article"])
+        title = text_of(first_nonempty(soup, selectors["title"]))
+        if not title and soup.title:
+            title = re.split(r"[-_|]", text_of(soup.title))[0].strip()
+        article = first_nonempty(soup, selectors["article"])
+        if article is None or not text_of(article):
+            article = next((s for s in soup.select("section") if len(text_of(s)) > 150), None)
         if not title or article is None or not text_of(article):
             raise ValueError("未命中有标题和正文的详情页")
         for node in article.select("script, style, iframe, noscript"):
             node.decompose()
-        published = notice_date(text_of(preferred(soup, selectors["published"]))) or listing_date
+        published = (
+            notice_date(text_of(first_nonempty(soup, selectors["published"])))
+            or listing_date
+            or url_date(url)
+        )
         return title, article, published, archived_originals(url, title, article, raw, selectors["attachment"])
 
     def collect(self):
@@ -106,21 +202,31 @@ class NoticeCollector(BaseCollector):
             self.replay()
             return
         cap = self.options.get(self.cap_option)
-        for index, (url, published) in enumerate(self.articles(), 1):
-            if cap and index > cap:
-                self.ctx.partial = True
-                break
-            try:
-                for entry in self.entries(url, self.fetch(url, follow_redirects=False), published):
-                    self.ctx.emit(entry)
-            except FetchError as exc:
-                if exc.status and 300 <= exc.status < 400:
-                    self.ctx.log("info", "公示入口返回跳转，公开详情页跳过", url)
-                    self.ctx.count("skipped")
-                else:
-                    self.ctx.failure(f"公示页请求失败：{exc}", url)
-            except (ValueError, RuntimeError) as exc:
-                self.ctx.failure(f"公示页采集失败：{exc}", url)
+        try:
+            for index, (url, published) in enumerate(self.articles(), 1):
+                if cap and index > cap:
+                    self.ctx.partial = True
+                    break
+                try:
+                    if url in getattr(self, "_js_urls", ()):
+                        raw = self._js_browser().fetch_html(url).encode("utf-8")
+                    else:
+                        raw = self.fetch(url, follow_redirects=False)
+                    for entry in self.entries(url, raw, published):
+                        self.ctx.emit(entry)
+                except FetchError as exc:
+                    if exc.status and 300 <= exc.status < 400:
+                        self.ctx.log("info", "公示入口返回跳转，公开详情页跳过", url)
+                        self.ctx.count("skipped")
+                    else:
+                        self.ctx.failure(f"公示页请求失败：{exc}", url)
+                except (ValueError, RuntimeError) as exc:
+                    self.ctx.failure(f"公示页采集失败：{exc}", url)
+        finally:
+            browser = getattr(self, "_pw_browser", None)
+            if browser is not None:
+                browser.close()
+                self._pw_browser = None
 
     def replay(self):
         listings = {}
@@ -154,8 +260,8 @@ class NoticeCollector(BaseCollector):
                     if published:
                         listing_dates.setdefault(target, published)
             else:
-                title = text_of(preferred(page, selectors["title"]))
-                if preferred(page, selectors["article"]) is not None and (
+                title = text_of(first_nonempty(page, selectors["title"]))
+                if first_nonempty(page, selectors["article"]) is not None and (
                     url in record_dates or any(self.matches(title, item) for _, item in candidates)
                 ):
                     details[url] = raw
