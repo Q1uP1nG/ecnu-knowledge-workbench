@@ -1,21 +1,20 @@
 timezone: Asia/Shanghai
 attachments:
   max_bytes: 52428800
-  private_dns_hosts: [ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn]
-  private_host_networks: {}
+  private_dns_hosts: [ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, sheitc.sh.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, ssme.sh.gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, yeeol.com, dhu.edu.cn]
   source_hosts:
     ecnu_kjc_transfer: [ecnu.edu.cn]
-    shanghai_policies: [ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, gov.cn]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn]
   park_hosts: [kjy.ecnu.edu.cn, ecnu.edu.cn]
   paper_hosts: [arxiv.org, nih.gov, europepmc.org, hal.science, biorxiv.org, medrxiv.org, nature.com, springer.com, springernature.com, wiley.com, mdpi.com, frontiersin.org, plos.org, openreview.net, acm.org, ieee.org, science.org, sciencedirect.com, elsevier.com, taylorandfrancis.com, tandfonline.com, oup.com, cambridge.org, iop.org, ecnu.edu.cn, osf.io, zenodo.org, doi.org]
 http:
-  user_agent: "ECNU-KnowledgeWorkbench/1.0 (public academic metadata; local operator)"
+  user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   interval_seconds: 0.65
   timeout_seconds: 18
   retries: 2
   backoff_seconds: 1.0
   max_response_bytes: 12000000
-  private_dns_hosts: [ecnu.edu.cn]
+  private_dns_hosts: [ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, ssme.sh.gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, yeeol.com, dhu.edu.cn]
   private_host_networks: {}
   source_hosts:
     ecnu_faculty: [ecnu.edu.cn]
@@ -24,7 +23,7 @@ http:
     ecnu_lens_scholar: [api.lens.org]
     ecnu_science_park: [kjy.ecnu.edu.cn, ecnu.edu.cn]
     ecnu_kjc_transfer: [kjc.ecnu.edu.cn, ecnu.edu.cn]
-    shanghai_policies: [kjy.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn]
 sources:
   ecnu_lens_patents:
     label: 华东师大专利 · Lens
@@ -436,21 +435,77 @@ sources:
       published: .arti-update
       attachment: 'a[href]'
   shanghai_policies:
-    label: 扶持政策 · 科技园与上海市
+    label: 扶持政策 · 科技园、校科技处、上海市及创业大赛
     cron: "35 5 * * 2"
     options:
       max_policies: 0
       download_attachments: true
     page_limit: 5
+    full_page_limit: 10
+    ssme_cloud:
+      enabled: true
+      url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc
+      page_size: 20
+      max_pages: 5
+      areas: ["上海市", "普陀区"]
+      categories: ["申报通知", "政策法规"]
+    direct_urls:
+      # “创·在上海”国际创新创业大赛（2026 官方征集通知）
+      - url: https://stcsm.sh.gov.cn/zwgk/tzgs/zhtz/20260324/fd6101e7ad1f4f4099e8dc69866c6935.html
+        keep_expired: true
+      # 普陀区“创业星”选拔计划大赛（2026）
+      - url: https://www.shanghai.gov.cn/nw17239/20260409/11409f8b318b4ba9a942bca8c592cd80.html
+        keep_expired: true
+      # 普陀区女性创新创业大赛（2026 第十一届）
+      - url: https://www.shpt.gov.cn/yaowen/20260928/973330.html
+        keep_expired: true
+      # 上海市女大学生创新创业大赛
+      - url: https://jw.dhu.edu.cn/2024/0709/c9979a348443/page.htm
+        keep_expired: true
     listings:
+      # 1. 华东师大科技园 & 校科技处（全量主要栏目）
       - url: https://kjy.ecnu.edu.cn/47074/list.htm
         type: guidance
       - url: https://kjy.ecnu.edu.cn/47068/list.htm
         type: application
+      - url: https://kjy.ecnu.edu.cn/yqdt/list.htm
+        type: application
+      - url: https://kjc.ecnu.edu.cn/kjcgxgzc/list.htm
+        type: guidance
+      - url: https://kjc.ecnu.edu.cn/cgzyzh/list.htm
+        type: guidance
+      # 2. 上海市科委（修正分类 type，并加入“沪科指南文件”与“通知告示”总栏）
+      - url: https://stcsm.sh.gov.cn/zwgk/zcwj/hkwj/index.html
+        type: application
+      - url: https://stcsm.sh.gov.cn/zwgk/tzgg/
+        type: application
+      - url: https://stcsm.sh.gov.cn/zwgk/zcwj/aztfl/gfxwj/
+        type: guidance
+      - url: https://stcsm.sh.gov.cn/zwgk/zcwj/aztfl/kjjh/
+        type: application
+      - url: https://stcsm.sh.gov.cn/zwgk/zcwj/aztfl/kjrc/
+        type: talent
+      - url: https://stcsm.sh.gov.cn/zwgk/zcwj/aztfl/qykj/index.html
+        type: guidance
+      # 3. 上海市人社局
+      - url: https://rsj.sh.gov.cn/trsrc_17739/index.html
+        type: talent
+      # 4. 创业大赛官方通知栏目
+      - url: https://gaoxiao.tiaozhanbei.net/d18/tongzhi
+        type: application
+      - url: https://chuangt.sjtu.edu.cn/Index/CompetitionNoticePageList
+        type: application
+      # 5. JS 动态渲染补采渠道（需安装 playwright + chromium）
+      - url: https://www.dipa.cn/tzgg/index.htm
+        type: application
+        render_js: true
+      - url: https://www.shpt.gov.cn/zhengwu/zdgz-kw/index.html
+        type: application
+        render_js: true
     selectors:
-      list_link: '.news-title a[href*="/page.htm"]'
-      next_page: '.wp_paging .page_nav a'
-      title: .title-info
-      article: .wp_articlecontent
-      published: .titles
+      list_link: '.news-title a[href*="/page.htm"], .lby_bt a[href*="/page.htm"], a[href*="/202"][href$=".html"], a[href*="/201"][href$=".html"], a[href*="/ds/detail/"], a[href*="/ds/news.html"], a[href*="/article/"], a[href*="CompetitionNoticeDetail"], a[href$=".htm"]:not([href*="/"]):not([href="index.htm"])'
+      next_page: '.wp_paging .page_nav a, .page a, .pagination a, a.next'
+      title: '.title-info, h1.arti-title, .arti_title, .article-title, h1.title, .detail-title, .zwgk_title, .wz_title, .news_title, #ivs_title, .ds-title, .title, h1, h2'
+      article: '.wp_articlecontent, #ivs_content, #zoom, #Zoom, .zwgk_content, .article-content, .article_content, .detail-content, .detail_con, .news-content, .news_content, .newscontent, .news_con, .art_con, .main-content, .entries-con, .bgcolorfff.pb50, .content, .article, #content, main, article'
+      published: '.titles, .arti-update, .arti_update, .publish-time, .article-date, .time, .date'
       attachment: 'a[href]'
