@@ -89,6 +89,17 @@ CONTEST_KEYWORDS = (
     r"颠覆性技术创新|创业星|女性创新创业|女性创业|女大学生创新创业|奖评选"
 )
 
+EXCLUDE_TOPICS = re.compile(
+    r"农民收入|乡村振兴|农业农村|畜牧|渔业|粮食|耕地|养老机构|殡葬|义务教育|中小学|幼儿园|"
+    r"物业管理|食品安全|交通运输|住房保障|公积金|计划生育|文物保护|气象|消防安全|防汛"
+)
+
+RELEVANT_TOPICS = re.compile(
+    r"科技|创新|创业|企业|产业|研发|专利|知识产权|转化|融资|金融|人才|孵化|园区|"
+    r"数字化|人工智能|AI|生物医药|集成电路|软件|智能制造|绿色低碳|高新技术|专精特新|"
+    r"小巨人|服务券|创新券|大赛|竞赛|见习|补贴|贴息|税|实验室|技术中心"
+)
+
 GENERIC_TITLES = {"创客中国", "全国颠覆性技术创新", "上海普陀", "人事人才", "通知告示"}
 
 
@@ -253,21 +264,36 @@ def policy_outline(article, lines):
 
 
 def build_summary(raw_summary, support_text, fund_text, expiry, lines, title):
-    parts = []
+    core = raw_summary
+    if not core:
+        for line in lines:
+            if (len(line) >= 20
+                    and not line.startswith(("http", "附件", "各有关", "各区", "各高校", "各单位", "为深入", "近期，", "日前，"))
+                    and not line.endswith(("：", ":"))
+                    and not HEADING.fullmatch(line)):
+                core = line
+                break
+    if not core:
+        for line in lines:
+            if len(line) >= 20 and not line.startswith(("http", "附件")) and not line.endswith(("：", ":")):
+                core = line
+                break
+    core = (core or title).strip()
+    tags = []
     if support_text:
-        parts.append("支持对象：" + support_text)
+        tags.append("支持对象：" + support_text)
     if fund_text:
-        parts.append("资助力度：" + fund_text)
+        tags.append("资助力度：" + fund_text)
     if expiry:
-        parts.append("截止时间：" + expiry)
-    if parts:
-        return "；".join(parts)[:200]
-    if raw_summary:
-        return raw_summary[:200]
-    for line in lines:
-        if len(line) >= 25 and not line.startswith(("http", "附件")) and not line.endswith(("：", ":")):
-            return line[:200]
-    return title[:200]
+        tags.append("截止：" + expiry)
+    if not tags:
+        return core[:200]
+    suffix = "（" + "；".join(tags) + "）"
+    if len(suffix) >= 150:
+        return core[:80] + " " + suffix[:118]
+    head_len = max(60, 200 - len(suffix) - 1)
+    return (core[:head_len] + " " + suffix)[:200]
+
 
 
 class PolicyCollector(NoticeCollector):
@@ -337,7 +363,7 @@ class PolicyCollector(NoticeCollector):
                             self.ctx.partial = True
                             return
                         title = clean(item.get("name") or item.get("title") or "")
-                        if not title or not self.matches(title, {"type": listing_type}):
+                        if not title or not self.matches(title, {"type": listing_type, "require_relevance": True}):
                             continue
                         html_content = item.get("content") or ""
                         if not BeautifulSoup(html_content, "lxml").get_text(strip=True):
@@ -372,10 +398,14 @@ class PolicyCollector(NoticeCollector):
 
     def matches(self, title, listing):
         kind = listing.get("type", "guidance")
-        if re.search(r"系统维护|维护公告|政策月报|入选名单|遴选结果|拟认定|拟入库|拟支持|拟立项名单|名单公示|火炬统计|专家招募|公开招聘|白名单|创始人研修班|年检", title):
+        if re.search(r"政策月报|入选名单|遴选结果|拟认定|拟入库|拟支持|拟立项名单|名单公示|火炬统计|专家招募|公开招聘|白名单|创始人研修班|年检|系统维护|维护公告", title):
+            return False
+        if EXCLUDE_TOPICS.search(title):
             return False
         if re.search(CONTEST_KEYWORDS, title):
             return True
+        if listing.get("require_relevance") and not RELEVANT_TOPICS.search(title):
+            return False
         if kind == "guidance":
             return bool(re.search(
                 r"实施意见|实施办法|管理办法|若干措施|扶持政策|行动方案|工作指引|服务指引|政策指引|政策措施|项目指南|申报指南|政策",
@@ -391,11 +421,12 @@ class PolicyCollector(NoticeCollector):
             title,
         ))
 
+
     def entries(self, url, raw, listing_date):
         title, article, published, originals = self.parts(url, raw, listing_date)
         lines = article_lines(article)
         title = resolve_title(title, article, lines)
-        if title in GENERIC_TITLES or re.search(r"系统维护|维护公告", title):
+        if title in GENERIC_TITLES or re.search(r"系统维护|维护公告", title) or EXCLUDE_TOPICS.search(title):
             return
         published = original_date(lines, published)
         expiry = cutoff(lines, published, title)
