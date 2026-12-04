@@ -1,0 +1,294 @@
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from pypdf import PdfWriter
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject, TextStringObject
+from sqlalchemy import select, update
+
+from app.attachments import store_content
+from app.collectors.policies import PolicyCollector, cutoff, extract_fund_tags, extract_support_tags, policy_validity, publisher
+from app.db import Database, policy_keys, records, tombstones
+from app.policy_documents import document_lines, is_policy_document, reflow_pdf
+from app.runner import RunManager
+from app.store import Conflict, Entry, upsert_entry
+
+
+def policy_pdf(lines):
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+    mapping = DecodedStreamObject()
+    pairs = "\n".join(f"<{ord(char):04x}> <{ord(char):04x}>" for char in sorted(set("".join(lines))))
+    mapping.set_data(("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+                      "1 begincodespacerange <0000> <ffff> endcodespacerange\n"
+                      f"{len(set(''.join(lines)))} beginbfchar\n{pairs}\nendbfchar\n"
+                      "endcmap CMapName currentdict /CMap defineresource pop end end").encode())
+    descendant = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/CIDFontType0"), NameObject("/BaseFont"): NameObject("/STSong-Light"),
+        NameObject("/CIDSystemInfo"): DictionaryObject({NameObject("/Registry"): TextStringObject("Adobe"),
+            NameObject("/Ordering"): TextStringObject("Identity"), NameObject("/Supplement"): NumberObject(0)})})
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type0"),
+        NameObject("/BaseFont"): NameObject("/STSong-Light"), NameObject("/Encoding"): NameObject("/Identity-H"),
+        NameObject("/DescendantFonts"): ArrayObject([writer._add_object(descendant)]),
+        NameObject("/ToUnicode"): writer._add_object(mapping)})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})})
+    content = DecodedStreamObject()
+    content.set_data(("BT /F1 12 Tf 20 800 Td\n" + "\n".join(
+        f"<{line.encode('utf-16-be').hex()}> Tj 0 -16 Td" for line in lines) + "\nET").encode())
+    page[NameObject("/Contents")] = writer._add_object(content)
+    stream = BytesIO()
+    writer.write(stream)
+    return stream.getvalue()
+
+
+class PolicyDocuments(TestCase):
+    title = "上海市科技创新券管理办法"
+    lines = ["上海市科学技术委员会", "上海市财政局", "沪科规〔2025〕6号", "上海市科技创新券管理办法",
+             "领用创新券的企业，应当是注册在本市的科技型中小企业。",
+             "领用创新券的团队，应当是已入驻本市大学科技园的创新创业团队。",
+             "订单交易完成后，按不超过订单总额的50%，进行资金兑付。",
+             "每家企业每年使用额度不超过30万元，每个团队每年使用额度不超过10万元。",
+             "本办法自2025年9月1日起施行，有效期至2030年8月31日。",
+             "上海市科学技术委员会", "上海市财政局", "2025年8月11日"]
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.db = Database(self.directory / "documents.sqlite3")
+        self.addCleanup(self.db.engine.dispose)
+        self.db.initialize()
+        self.db.config["sources"]["shanghai_policies"]["ssme_cloud"]["enabled"] = False
+        self.pdf = policy_pdf(self.lines)
+
+    def page(self, filename=None):
+        name = filename or self.title + ".pdf"
+        return (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1>'
+                f'<div class="wp_articlecontent"><a href="https://kjy.ecnu.edu.cn/policy.pdf">{name}</a></div>').encode()
+
+    def run_policy(self, raw=None, data=None, dry_run=False, published="2025-08-11", **options):
+        raw = self.page() if raw is None else raw
+        data = self.pdf if data is None else data
+
+        def download(db, original, filename, context):
+            return store_content(db, [data], "application/pdf"), filename
+
+        with patch.object(PolicyCollector, "articles", return_value=[("https://kjy.ecnu.edu.cn/policy.htm", published)]), \
+             patch.object(PolicyCollector, "fetch", return_value=raw), patch("app.attachments.fetch_original", side_effect=download):
+            return RunManager(self.db).execute("shanghai_policies", dry_run=dry_run,
+                overrides={"download_attachments": True, **options})
+
+    def values(self):
+        with self.db.engine.connect() as conn:
+            return conn.scalar(select(records["policies"].c["values"]))
+
+    def test_primary_pdf_is_parsed_in_first_collection(self):
+        result = self.run_policy()
+        self.assertEqual((result["inserted"], result["updated"], result["failed"]), (1, 1, 0), result)
+        values = self.values()
+        self.assertEqual(values["状态"], "已采集")
+        self.assertEqual(values["发布部门"], "上海市科学技术委员会、上海市财政局")
+        self.assertIn("科技型中小企业", values["支持对象"])
+        self.assertIn("创新创业团队", values["支持对象"])
+        for amount in ("50%", "30万元", "10万元"):
+            self.assertIn(amount, values["资助金额/力度"])
+        self.assertEqual(values["政策有效性"], "有效")
+        self.assertIn("沪科规〔2025〕6号", values["来源"])
+
+    def test_application_form_is_never_promoted_to_policy_body(self):
+        self.run_policy(raw=self.page(self.title + "申报表.pdf"))
+        self.assertEqual(self.values()["状态"], "待补全文")
+        self.assertFalse(self.values()["资助金额/力度"])
+
+    def test_blank_pdf_remains_pending_without_failing_collection(self):
+        writer = PdfWriter()
+        writer.add_blank_page(width=595, height=842)
+        stream = BytesIO()
+        writer.write(stream)
+        result = self.run_policy(data=stream.getvalue())
+        self.assertEqual(result["failed"], 0, result)
+        self.assertEqual(self.values()["状态"], "待补全文")
+
+    def test_corrupt_pdf_remains_pending_without_failing_collection(self):
+        result = self.run_policy(data=b"%PDF-1.7\ninvalid")
+        self.assertEqual(result["failed"], 0, result)
+        self.assertEqual(self.values()["状态"], "待补全文")
+
+    def test_reparse_preserves_manually_locked_fields(self):
+        self.run_policy()
+        table = records["policies"]
+        with self.db.write() as conn:
+            values = conn.scalar(select(table.c["values"]))
+            conn.execute(update(table).values(values=values | {"资助金额/力度": "人工核定"}, locked_fields=["资助金额/力度"]))
+        self.run_policy()
+        self.assertEqual(self.values()["资助金额/力度"], "人工核定")
+
+    def test_replay_uses_archived_pdf_without_any_download(self):
+        self.run_policy()
+        with patch.object(PolicyCollector, "fetch", side_effect=AssertionError("不应请求网络")), \
+             patch.object(PolicyCollector, "cached", side_effect=lambda mime: [("https://kjy.ecnu.edu.cn/policy.htm", self.page())] if mime == "text/html" else []), \
+             patch("app.attachments.fetch_original", side_effect=AssertionError("不应下载原件")):
+            result = RunManager(self.db).execute("shanghai_policies", overrides={"replay_cache": True})
+        self.assertEqual(result["failed"], 0, result)
+        self.assertGreater(result["updated"], 0, result)
+        self.assertEqual(self.values()["状态"], "已采集")
+        self.assertIn("30万元", self.values()["资助金额/力度"])
+
+    def test_document_name_requires_specific_title_and_rejects_supporting_materials(self):
+        self.assertTrue(is_policy_document(self.title + ".pdf", self.title))
+        self.assertTrue(is_policy_document("附件1：" + self.title + ".docx", "关于印发《" + self.title + "》的通知"))
+        for filename in ("管理办法.pdf", "附件.pdf", self.title + "名单.pdf", self.title + "申报书.pdf", self.title + ".doc"):
+            self.assertFalse(is_policy_document(filename, self.title), filename)
+
+    def test_reflow_joins_amount_across_page_break_and_keeps_article_boundary(self):
+        lines = reflow_pdf("第七条（企业和团队）\n领用创新券的企业，应当是在本市注册的科\n技型中小企业。\n每家企业每年使用额度不超过 30\n— 4 —\n万元。\n第八条（服务机构）\n具体另行规定。")
+        self.assertIn("科技型中小企业", extract_support_tags(lines))
+        self.assertIn("30万元", extract_fund_tags(lines))
+        self.assertIn("第八条(服务机构)", lines)
+        self.assertFalse(any("— 4 —" in line for line in lines))
+
+    def test_docx_preserves_paragraphs_and_split_inline_runs(self):
+        path = self.directory / "policy.docx"
+        xml = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+               + "".join(f"<w:p><w:r><w:t>{line[:8]}</w:t></w:r><w:r><w:t>{line[8:]}</w:t></w:r></w:p>" for line in self.lines)
+               + "</w:body></w:document>")
+        with ZipFile(path, "w") as archive:
+            archive.writestr("word/document.xml", xml)
+        self.assertEqual(document_lines(path, "policy.docx"), self.lines)
+
+    def test_explicit_document_header_identifies_issuer_but_citation_does_not(self):
+        self.assertEqual(publisher(["上海市人民政府办公厅文件", "沪府办发〔2024〕17号"]), "上海市人民政府办公厅")
+        self.assertEqual(publisher(["上海市人民政府办公厅文件", "根据《有关通知》（沪府办发〔2024〕17号）"]), "")
+
+    def test_negative_voucher_payment_is_not_a_benefit(self):
+        self.assertEqual(extract_fund_tags(["对违规交易不予资金兑付，追回30万元。"]), "")
+
+    def test_previous_year_attachment_is_not_the_current_policy(self):
+        self.assertFalse(is_policy_document("2025年上海市科技创新券管理办法.pdf", "2026年上海市科技创新券管理办法"))
+        self.assertTrue(is_policy_document("上海市促进科技成果转移转化行动方案.pdf", "上海市促进科技成果转移转化行动方案（2024-2027年）"))
+
+    def test_encrypted_pdf_remains_pending(self):
+        writer = PdfWriter()
+        writer.add_blank_page(width=595, height=842)
+        writer.encrypt("test-password")
+        stream = BytesIO()
+        writer.write(stream)
+        result = self.run_policy(data=stream.getvalue())
+        self.assertEqual(result["failed"], 0, result)
+        self.assertEqual(self.values()["状态"], "待补全文")
+
+    def test_dry_run_keeps_business_records_empty(self):
+        result = self.run_policy(dry_run=True)
+        self.assertEqual(result["failed"], 0, result)
+        self.assertIsNone(self.values())
+
+    def test_cover_signature_date_precedes_the_repost_date(self):
+        lines = self.lines[:4] + self.lines[-3:] + self.lines[4:10] + ["第十条 后续条款。"] * 15
+        self.run_policy(data=policy_pdf(lines), published="2025-08-14")
+        self.assertEqual(self.values()["政策发布时间"], "2025-08-11")
+
+    def test_missing_archived_document_is_a_parse_error(self):
+        with self.assertRaises(ValueError):
+            document_lines(self.directory / "gone.pdf", "gone.pdf")
+
+    def seed_document_peer(self):
+        peer = Entry("policies", "https://stcsm.sh.gov.cn/existing.htm",
+                     {"政策名称": self.title, "资助金额/力度": "原记录人工确认"}, "https://stcsm.sh.gov.cn/existing.htm",
+                     aliases=("policy-doc:沪科规〔2025〕6号",))
+        with self.db.write() as conn:
+            _, record_id = upsert_entry(conn, "shanghai_policies", peer, return_id=True)
+            conn.execute(update(records["policies"]).where(records["policies"].c.id == record_id)
+                         .values(locked_fields=["资助金额/力度"]))
+        return record_id
+
+    def test_historical_doc_number_conflict_does_not_block_source_enrichment(self):
+        peer_id = self.seed_document_peer()
+        result = self.run_policy(published="2025-08-14")
+        self.assertEqual((result["inserted"], result["updated"], result["failed"]), (1, 1, 0), result)
+        table = records["policies"]
+        with self.db.engine.connect() as conn:
+            rows = conn.execute(select(table)).mappings().all()
+            self.assertEqual(len(rows), 2)
+            current = next(r for r in rows if r["id"] != peer_id)
+            peer = next(r for r in rows if r["id"] == peer_id)
+            self.assertEqual(current["values"]["状态"], "已采集")
+            self.assertIn("30万元", current["values"]["资助金额/力度"])
+            self.assertEqual(peer["values"]["资助金额/力度"], "原记录人工确认")
+            self.assertEqual(conn.scalar(select(policy_keys.c.record_id).where(
+                policy_keys.c.key == "policy-doc:沪科规〔2025〕6号")), peer_id)
+
+    def test_document_conflict_replay_keeps_locked_source_fields(self):
+        self.seed_document_peer()
+        self.run_policy()
+        table = records["policies"]
+        with self.db.write() as conn:
+            row = conn.execute(select(table).where(table.c.unique_key == "https://kjy.ecnu.edu.cn/policy.htm")).mappings().one()
+            conn.execute(update(table).where(table.c.id == row["id"]).values(
+                values=row["values"] | {"资助金额/力度": "本来源人工核定"}, locked_fields=["资助金额/力度"]))
+        with patch.object(PolicyCollector, "cached", side_effect=lambda mime: [("https://kjy.ecnu.edu.cn/policy.htm", self.page())] if mime == "text/html" else []), \
+             patch.object(PolicyCollector, "fetch", side_effect=AssertionError("不应请求网络")), \
+             patch("app.attachments.fetch_original", side_effect=AssertionError("不应下载原件")):
+            result = RunManager(self.db).execute("shanghai_policies", overrides={"replay_cache": True})
+        self.assertEqual(result["failed"], 0, result)
+        with self.db.engine.connect() as conn:
+            value = conn.scalar(select(table.c["values"]).where(table.c.id == row["id"]))
+            self.assertEqual(value["状态"], "已采集")
+            self.assertEqual(value["资助金额/力度"], "本来源人工核定")
+
+    def test_document_update_requires_an_exact_existing_source(self):
+        self.seed_document_peer()
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", Entry("policies", "other", {"政策名称": "另一条旧记录"}, "other"))
+        unsafe = Entry("policies", "unknown", {"政策名称": self.title}, "unknown",
+                       aliases=("other", "policy-doc:沪科规〔2025〕6号"), policy_document_update=True)
+        with self.assertRaises(Conflict), self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", unsafe)
+
+    def test_document_update_respects_doc_number_tombstone(self):
+        self.seed_document_peer()
+        with self.db.write() as conn:
+            conn.execute(tombstones.insert().values(kind="policies", key="policy-doc:沪科规〔2025〕6号"))
+        result = self.run_policy()
+        self.assertEqual(result["failed"], 0, result)
+        with self.db.engine.connect() as conn:
+            values = conn.scalar(select(records["policies"].c["values"]).where(
+                records["policies"].c.unique_key == "https://kjy.ecnu.edu.cn/policy.htm"))
+            self.assertEqual(values["状态"], "待补全文")
+
+    def test_html_signature_before_long_annex_is_the_publication_date(self):
+        raw = (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1><article class="wp_articlecontent">'
+               + "".join(f"<p>{line}</p>" for line in self.lines[:4] + self.lines[-3:] + self.lines[4:10])
+               + "<p>第十条 后续政策正文内容。</p>" * 15 + "</article>").encode()
+        self.run_policy(raw=raw, published="2025-08-14")
+        self.assertEqual(self.values()["政策发布时间"], "2025-08-11")
+
+    def test_title_excludes_embedded_dropdown_but_keeps_inline_text(self):
+        title = "关于印发《上海市科技创新券管理办法》的通知"
+        raw = (f'<meta charset="utf-8"><span id="ivs_title">关于印发<span>《上海市科技创新券管理办法》</span>的通知'
+               '<i class="dropdown"><em class="dropdown-menu"><a>上海市科技创新券领用</a></em></i></span>'
+               '<article class="wp_articlecontent"><p>本政策支持本市科技企业开展创新创业活动，具体以有关规定为准。</p></article>').encode()
+        self.run_policy(raw=raw)
+        self.assertEqual(self.values()["政策名称"], title)
+
+    def test_continuous_application_is_recognized_without_inventing_a_date(self):
+        self.assertEqual(cutoff(["申报时间：本项目实行全年常态化申报。"], "2026-01-01"), "长期")
+        self.assertEqual(cutoff(["全年常态化申报，第一批申报截止日期为2026年9月30日。"], "2026-01-01"), "2026-09-30")
+
+    def test_explicit_validity_range_is_independent_of_the_application_deadline(self):
+        line = "本通知有效期为2026年1月1日至2030年12月31日。"
+        self.assertEqual(cutoff([line], "2025-12-01"), "")
+        for today, expected in (("2025-12-31", None), ("2026-12-04", "有效"), ("2031-01-01", "结束")):
+            with self.subTest(today=today), patch("app.collectors.policies.local_date", return_value=today):
+                self.assertEqual(policy_validity([line], "2025-12-01", ""), expected)
+
+    def test_qualification_validity_range_is_not_policy_validity(self):
+        with patch("app.collectors.policies.local_date", return_value="2026-12-04"):
+            self.assertIsNone(policy_validity(["企业资质有效期为2024年1月1日至2025年12月31日。"], "2026-01-01", ""))
+
+    def test_chinese_duration_expires_without_using_a_qualification_duration(self):
+        with patch("app.collectors.policies.local_date", return_value="2028-01-01"):
+            self.assertEqual(policy_validity(["本办法自2025年1月1日起实施，有效期为三年。"], "2025-01-01", ""), "结束")
+        with patch("app.collectors.policies.local_date", return_value="2027-01-01"):
+            self.assertEqual(policy_validity(["本办法自2025年1月1日起实施，有效期两年。"], "2025-01-01", ""), "结束")
+            self.assertEqual(policy_validity(["本办法自2025年1月1日起实施，有效期五年。", "企业资质有效期2年。"], "2025-01-01", ""), "有效")

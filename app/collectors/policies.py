@@ -1,51 +1,56 @@
 import json
 import re
-from datetime import date
+import unicodedata
+from calendar import monthrange
+from dataclasses import replace
+from datetime import date, timedelta
 from html import escape
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import quote, urlparse, urlsplit
 
 from bs4 import BeautifulSoup
+from sqlalchemy import select
 
+from ..attachments import original_path
+from ..db import attachments, policy_keys, records
 from ..network import host_allowed
+from ..policy_documents import document_lines, is_policy_document
+from ..policy_identity import is_policy_navigation, own_document_number, policy_aliases
 from ..store import Entry, local_date
 from .base import clean, text_of
-from .notices import NoticeCollector, article_lines, notice_date
+from .notices import NoticeCollector, notice_date
 
-SUPPORT_PATTERNS = [
-    ("高新技术企业", re.compile(r"高新技术企业|高企")),
-    ("专精特新中小企业", re.compile(r"专精特新")),
-    ("科技型中小企业", re.compile(r"科技型中小企业|中小微科技企业|创新型中小企业")),
-    ("中小微企业", re.compile(r"中小微企业|中小企业|小微企业")),
-    ("初创企业", re.compile(r"初创企业|初创型企业|创业企业|初创期")),
-    ("重点/龙头企业", re.compile(r"龙头企业|重点企业|链主企业|科技小巨人")),
-    ("外资研发/企业", re.compile(r"外资企业|外商投资")),
-    ("高校及科研院所", re.compile(r"高等院校|高校|科研院所|科研机构|研发机构")),
-    ("创新联合体", re.compile(r"创新联合体")),
-    ("孵化器/众创空间", re.compile(r"孵化器|众创空间|科技园|孵化载体")),
-    ("研发平台/企业技术中心", re.compile(r"企业技术中心|研发平台|重点实验室|新型研发机构")),
-    ("创业团队/创客", re.compile(r"创业团队|创客团队|创新团队|参赛团队|项目团队")),
-    ("在校大学生/毕业生", re.compile(r"大学生|高校毕业生|在校生|女大学生|青年创业")),
-    ("高层次人才/专家", re.compile(r"高层次人才|领军人才|科技人才|专家|青年英才")),
-    ("博士后", re.compile(r"博士后")),
-    ("在沪注册主体", re.compile(r"在本市(?:登记)?注册|在沪注册|上海市注册")),
-    ("普陀区注册企业", re.compile(r"(?:注册|税务登记)在普陀区|普陀区.{0,6}企业")),
-]
-
-FUND_PHRASE = re.compile(
-    r"(?:(?:最高|不超过|给予|资助|扶持|补贴|奖励|奖金|经费|资金|拨款|贴息|免租|可达|不少于|不低于|按.{0,12}的)"
-    r"[^。；，,\n]{0,22}?"
-    r"\d[\d.,]*(?:\s*[-~—至]\s*\d[\d.,]*)?\s*(?:万元|亿元|元|[%％]|个月))"
+AMOUNT = re.compile(r"\d[\d,]*(?:\.\d+)?(?:\s*[-~—至]\s*\d+(?:\.\d+)?)?\s*(?:亿元|万元|元|万|[%％]|个月)")
+BENEFIT = re.compile(
+    r"给予|可获|享受|扶持|资助|补助|补贴|奖励|奖金|贴息|免租|减免|报销|申领|"
+    r"予以.{0,10}(?:支持|资助|补贴|奖励)|"
+    r"支持(?:额|经费|标准|强度|资金)|(?:资金|财政|经费)支持|资金兑付|"
+    r"(?:每家企业|每个团队)每年使用额度"
 )
-
+FUND_THRESHOLD = re.compile(
+    r"(?:营业收入|营收|注册资本|设备原值|仪器设备|研发费用|研发投入|占比).{0,15}(?:不低于|不少于|不超过)|"
+    r"申报条件|认定条件|指标要求|应具备|应当具备|须具备|经费总额|资助项目总|拨款总|共同资助|首批拨款|"
+    r"总奖金额|参赛作品总数|限期整改"
+)
 DEADLINE = re.compile(
-    r"(?:申报|申请|报名|填报|提交|报送|推荐|受理|申领|征集|评选|开展|网上申报|项目申报).{0,22}"
-    r"(?:截止|截至|时间|日期|期限|起止|开放|前完成|前提交|前报送|前受理|止)|"
-    r"(?:截止|截至)(?:时间|日期)?[：:为]?|有效期至|起至\s*20\d{2}|评价系统.{0,35}开放"
+    r"(?:申报|申请|报名|填报|申领|征集|参赛|受理).{0,35}(?:截止|截至|时间|日期|期限|起止|开放|前提交|前报送|止)|"
+    r"(?:于|在).{0,30}前.{0,10}(?:(?:提交|报送).{0,12}(?:申报|申请|报名)|完成.{0,8}(?:申报|申请|报名))|"
+    r"评价系统.{0,35}开放"
 )
-TIME_CUTOFF = re.compile(r"(?<!\d)(?:(20\d{2})\s*[-./年]\s*)?(\d{1,2})\s*[-./月]\s*(\d{1,2})(?=[日号]|\D|$)")
-BEFORE_DATE = re.compile(r"(?:于|在)?\s*(?:(20\d{2})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]\s*(?:前|之前|截止|止)")
-VALID_YEARS = re.compile(r"自\s*(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日起.{0,20}有效期\s*(\d+)\s*年")
-DOC_NUMBER = re.compile(r"[（(]([^（）()\n]{2,12}〔20\d{2}〕\d+号)[)）]")
+TIME_CUTOFF = re.compile(
+    r"(?<!\d)(?:(20\d{2})\s*[-./年]\s*)?(\d{1,2})\s*[-./月]\s*"
+    r"(?:(\d{1,2})(?:日|号)?|(底|末))(?!\d)"
+)
+NON_POLICY = re.compile(
+    r"政策月报|入选名单|遴选结果|拟认定|拟入库|拟支持|拟立项|名单公示|公布.{0,30}(?:名单|结果)|"
+    r"火炬统计|专家招募|公开招聘|白名单|创始人研修班|年检|系统维护|维护公告|"
+    r"征求意见稿|征求.{0,8}(?:公众|社会|意见)|关于废止|喜报|斩获佳绩|"
+    r"(?:成功|顺利|圆满)举办|获.{0,40}(?:优胜奖|立项支持)|开通.{0,12}专区|"
+    r"(?:举行|举办).{0,50}(?:决赛|颁奖仪式)$|(?:决赛|颁奖仪式).{0,20}(?:举行|举办|落幕|结束)$|"
+    r"(?:获奖|授奖|联合发起高校|推荐参赛).{0,8}名单|"
+    r"(?:口号|会徽|吉祥物|主题歌|宣传内容).{0,16}征集|"
+    r"召开.{0,30}(?:大会|会议)|项目立项的通知|下达.{0,30}(?:经费|资金).{0,8}通知|"
+    r"政策专题培训|政策.{0,8}(?:宣讲会|培训会)|^样例新闻[-—:：]|^测试新闻"
+)
 
 HEADING = re.compile(r"^(?:[一二三四五六七八九十]+[、.]|（[一二三四五六七八九十]+）|第[一二三四五六七八九十]+[条章节])")
 SECTION_LABEL = re.compile(
@@ -60,8 +65,18 @@ SUMMARY_SECTIONS = re.compile(
 PUBLISHER = re.compile(
     r"((?:上海市|普陀区|上海市普陀区)(?:科学技术委员会|科学技术和信息化委员会|经济和信息化委员会|"
     r"商务委员会|发展和改革委员会|文化和旅游局|人力资源和社会保障局|市场监督管理局|"
-    r"财政局|文物局|教育委员会|知识产权局|人民政府|文化创意产业推进领导小组办公室|海聚英才发展促进会)|"
-    r"华东师范大学(?:国家大学)?科技园|华东师范大学科学技术处|工业和信息化部|科学技术部|共青团中央)"
+    r"财政局|文物局|教育委员会|知识产权局|数据局|卫生健康委员会|税务局|金融工作办公室|地方金融管理局|"
+    r"住房保障和房屋管理局|投资促进办公室|人民政府(?:办公厅|办公室)?|"
+    r"文化创意产业推进领导小组办公室|海聚英才发展促进会|科技成果转化促进会|教育发展基金会|"
+    r"科学技术协会|促进科技成果转化基金会)|"
+    r"华东师范大学(?:国家大学)?科技园|华东师范大学科学技术处|国务院办公厅|国务院|"
+    r"工业和信息化部|科学技术部|科技部|教育部|共青团中央|中共上海市委宣传部|"
+    r"国家金融监督管理总局|上海金融监管局|上海海关|国家税务总局上海市税务局)"
+)
+SIGNED_PUBLISHER = re.compile(
+    r"(?:" + PUBLISHER.pattern + r"|(?:上海市?|普陀区)[\u4e00-\u9fff]{1,24}?"
+    r"(?:委员会|办公室|管理局|监管局|协会|基金会|促进会|政府|局))"
+    r"(?=[、，,;；和及\s]|上海|普陀区|中共|国家|国务院|工业|科学技术部|科技部|教育部|共青团|$)"
 )
 
 HOST_SOURCE_FALLBACK = {
@@ -86,7 +101,7 @@ HOST_SOURCE_FALLBACK = {
 
 CONTEST_KEYWORDS = (
     r"大赛|竞赛|挑战杯|创青春|创客中国|创[·•]在上海|海聚英才|中国创翼|"
-    r"颠覆性技术创新|创业星|女性创新创业|女性创业|女大学生创新创业|奖评选"
+    r"颠覆性技术创新|创业星|女性创新创业|女性创业|女大学生创新创业|擂台赛|奖评选"
 )
 
 EXCLUDE_TOPICS = re.compile(
@@ -132,105 +147,332 @@ def _safe_date(year, month, day):
         return ""
 
 
+def policy_lines(article):
+    body = BeautifulSoup(str(article), "lxml")
+    for anchor in body.select("a[href]"):
+        label = text_of(anchor)
+        if label in {"打印本页", "关闭窗口", "打印", "关闭"} or label.startswith(("图解：", "图解:")) or label.endswith("政策解读"):
+            anchor.decompose()
+    for br in body.find_all("br"):
+        br.replace_with("\n")
+    lines, headers = [], {}
+    for node in body.select("p,li,h2,h3,h4,div,tr"):
+        if node.find_parent(["table", "li"]) and node.name != "tr":
+            continue
+        if node.name == "div" and node.find(["p", "div", "table", "ul", "ol", "h2", "h3", "h4"]):
+            continue
+        if node.name == "tr":
+            cells = [clean(cell.get_text()) for cell in node.find_all(["td", "th"], recursive=False)]
+            table = node.find_parent("table")
+            if not cells or table is None:
+                continue
+            labels = [bool(re.fullmatch(
+                r"(?:20\d{2}年)?[\u4e00-\u9fff/（）()]{0,14}"
+                r"(?:对象|标准|时间|日期|期限|项目|名称|金额|序号|类别|要求|电话|联系人)", re.sub(r"\s+", "", cell))) for cell in cells]
+            if len(cells) == 2 and labels[0] and not labels[1]:
+                lines.append("：".join(cells))
+                continue
+            if node.find("th") or node.find_parent("thead") or id(table) not in headers and all(labels):
+                headers[id(table)] = cells
+                continue
+            labels = headers.get(id(table), [])
+            if len(cells) == len(labels):
+                lines.extend(f"{label}：{value}" for label, value in zip(labels, cells) if value)
+            else:
+                lines.append("：".join(cells))
+        else:
+            lines.extend(part for text in node.get_text().splitlines() if (part := clean(text)))
+    if lines:
+        return [line for line in lines if not is_policy_navigation(line)]
+    fallback = text_of(body)
+    return [] if is_policy_navigation(fallback) else [fallback]
+
+
+def dates_in(text, published):
+    found = []
+    year = published[:4] if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", published) else ""
+    for match in TIME_CUTOFF.finditer(text):
+        explicit_year, month, day, month_end = match.groups()
+        year = explicit_year or year
+        if not year:
+            continue
+        if not explicit_year and found and int(month) < int(found[-1][5:7]):
+            year = str(int(year) + 1)
+        try:
+            day = monthrange(int(year), int(month))[1] if month_end else day
+        except ValueError:
+            continue
+        if stamp := _safe_date(year, month, day):
+            found.append(stamp)
+    return found
+
+
 def cutoff(lines, published, title=""):
     dates = []
+    long_term = False
     for index, line in enumerate(lines):
-        for clause in re.split(r"[。；;]", line):
-            if re.search(r"长期(?:有效|受理|开放)|常年受理", clause) and DEADLINE.search(clause):
-                return "长期"
-            if m := VALID_YEARS.search(clause):
-                if stamp := _safe_date(int(m.group(1)) + int(m.group(4)), m.group(2), m.group(3)):
-                    dates.append(((str(int(m.group(1)) + int(m.group(4))), m.group(2), m.group(3)), clause))
-                    continue
-            if DEADLINE.search(clause):
-                if not re.search(r"审核|名单|报送.{0,6}总结|公示|复核", clause) or re.search(
-                    r"(?:申请人|企业|申报单位|参赛).{0,15}(?:提交|填报|报名)|截取.{0,6}受理", clause
+        for sentence in re.split(r"[。；;]", line):
+            if re.match(r"\s*(?:各区|各县|各投促中心)", sentence) or "转报" in sentence:
+                continue
+            match = re.search(r"(?:于|在)(.{0,35}?日)(?:前|之前)[，,]\s*.{0,35}?(?:提交|报送).{0,12}(?:申报|申请|报名).{0,8}(?:材料|表)", sentence)
+            if match and (stamps := dates_in(match[1], published)):
+                dates.append(stamps[-1])
+        for clause in re.split(r"[。；;，,]", line):
+            if re.search(r"(?:申报|申请|报名|受理|申领|征集).{0,12}(?:长期|常年|全年常态化)|"
+                         r"(?:长期|常年|全年常态化).{0,8}(?:受理|申报|申请|报名)", clause):
+                long_term = True
+            if re.search(r"验收|有效期|执行期限|项目建设|公示|复核|总结|转报|举报|拨付|参会|宣介会|宣讲会|培训|讲座", clause):
+                continue
+            if "审核" in clause and not re.search(r"(?:申报|申请)(?:单位|企业|人).{0,12}审核提交", clause):
+                continue
+            stamps = dates_in(clause, published)
+            timing_label = re.match(r"(?:(?:线上|网上|在线|线下)?(?:申报|报名|申请|受理)|纸质(?:申报)?材料(?:提交|报送))[：:]",
+                                    policy_heading(clause.strip())[1])
+            if not DEADLINE.search(clause) and not (timing_label and len(stamps) >= 2) and not (
+                re.search(r"申报|申请|报名|申领|征集", title)
+                and re.match(r"\s*(?:截止|截至)(?:时间|日期)?", clause)
+            ):
+                continue
+            if not stamps and len(clause) <= 60 and index + 1 < len(lines):
+                following = lines[index + 1]
+                if re.match(r"\s*(?:20\d{2}|\d{1,2}\s*月)", following):
+                    stamps = dates_in(following, published)
+            if stamps:
+                if len(stamps) == 1 and not re.search(r"截止|截至", clause) and (
+                    re.search(r"开始|起始|启动", clause) or re.search(r"截止|截至", line)
                 ):
-                    dates.extend((match.groups(), clause) for match in TIME_CUTOFF.finditer(clause))
-                    if not TIME_CUTOFF.search(clause) and len(clause) <= 36 and index + 1 < len(lines):
-                        dates.extend((match.groups(), lines[index + 1]) for match in TIME_CUTOFF.finditer(lines[index + 1]))
-            elif m := BEFORE_DATE.search(clause):
-                if not re.search(r"公示|总结|拨付", clause):
-                    dates.append((m.groups(), clause))
-    for (year, month, day), clause in reversed(dates):
-        year = year or (re.search(r"20\d{2}", clause) or [published[:4]])[0]
-        if year and (stamp := _safe_date(year, month, day)):
-            return stamp
-    if any(re.search(r"(?:本政策|本办法|本意见|本措施).{0,12}长期有效", line) for line in lines):
-        return "长期"
-    # 仅对申报/征集/竞赛类通知按标题单年份推测是否已过期，避免误杀跨年有效的实施意见/管理办法
-    is_notice = bool(re.search(r"申报|申领|征集|评选|大赛|竞赛|报名|通知|指南", title))
-    is_normative = bool(re.search(r"实施意见|实施办法|管理办法|若干措施|行动方案", title))
-    if is_notice and not is_normative:
-        years = [int(y) for y in re.findall(r"(20\d{2})", title)]
-        if years:
-            max_year = max(years)
-            if max_year < int(local_date()[:4]):
-                return f"{max_year}-12-31"
-    return ""
+                    continue
+                dates.append(stamps[-1])
+    return min(dates, default="长期" if long_term else "")
+
+
+def policy_heading(line):
+    patterns = (r"^第[一二三四五六七八九十百\d]+[章节]\s*", r"^(?:第[一二三四五六七八九十百\d]+条|[一二三四五六七八九十]+(?:[、.]|$))\s*",
+                r"^[（(][一二三四五六七八九十]+[）)]\s*", r"^\d+[、.．]\s*")
+    for level, pattern in enumerate(patterns):
+        if match := re.match(pattern, line):
+            heading = line[match.end():]
+            return level, re.sub(r"^[（(]([^（）()]{2,20})[）)]", r"\1：", heading)
+    return None, line
+
+
+def policy_validity(lines, published, expiry):
+    today = local_date()
+    start, end, long_term = "", "", False
+    period_context = None
+    for index, line in enumerate(lines):
+        if re.fullmatch(r"(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:政策)?(?:实施期限|执行期限|起止时间)[：:]?", line):
+            if index + 1 < len(lines) and (stamps := dates_in(lines[index + 1], published)):
+                if len(stamps) == 2:
+                    start, end = stamps
+        for clause in re.split(r"[。；;，,]", line):
+            clause = policy_heading(clause.strip())[1]
+            if not clause:
+                continue
+            if re.match(r"(?:原|旧|此前|根据|依据|参照)", clause):
+                period_context = False
+                continue
+            if re.search(r"(?:证书|资质|资格|许可证|执照|合同|项目).{0,12}(?:有效期|自|于)", clause):
+                period_context = False
+                continue
+            if re.search(r"本(?:通知|政策|办法|意见|措施|指引|细则|规定)", clause):
+                period_context = True
+            elif re.match(r"(?:有效期|(?:并)?(?:自|于))", clause) and period_context is not False:
+                period_context = True
+            else:
+                period_context = False
+                continue
+            if match := re.match(r"(?:本(?:通知|政策|办法|意见|措施|指引|细则|规定))?有效期(?:为)?\s*(20\d{2}.+)",
+                                 policy_heading(clause.strip())[1]):
+                if len(stamps := dates_in(match[1], published)) == 2:
+                    start, end = stamps
+            if match := re.search(r"(?:自|于)\s*(20\d{2}.+?日)(?:起)?(?:正式|开始)?(?:施行|实施|执行|生效)", clause):
+                stamps = dates_in(match[1], published)
+                if stamps:
+                    start = stamps[0]
+            duration = re.search(r"(?:^|[，,])\s*(?:本(?:通知|政策|办法|意见|措施|指引|细则|规定))?"
+                                 r"有效期(?:为)?\s*(\d{1,2}|[一二三四五六七八九十两])\s*年(?!\s*\d)", clause)
+            if start and duration:
+                first = date.fromisoformat(start)
+                years = int(duration[1]) if duration[1].isdigit() else "一二三四五六七八九十".find(duration[1]) + 1
+                if duration[1] == "两":
+                    years = 2
+                if anniversary := _safe_date(first.year + years, first.month, first.day):
+                    end = (date.fromisoformat(anniversary) - timedelta(days=1)).isoformat()
+            if match := re.search(r"有效期(?:延长)?(?:至|到|截止至)\s*(20\d{2}.+)", clause):
+                if stamps := dates_in(match[1], published):
+                    end = stamps[0]
+            if re.search(r"本(?:政策|办法|意见|措施|指引|细则|规定).{0,12}长期有效", clause):
+                long_term = True
+    if (end and end < today) or (expiry and expiry != "长期" and expiry < today):
+        return "结束"
+    if (start and start > today) or (published and published > today):
+        return None
+    if expiry or start or end or long_term:
+        return "有效"
+    return None
 
 
 def extract_support_tags(lines, title=""):
-    text = title + "\n" + "\n".join(lines)
-    tags = [label for label, pattern in SUPPORT_PATTERNS if pattern.search(text)]
-    return "、".join(tags[:5])
+    lines = [piece for line in lines for piece in re.split(r"(?<=[。；;])(?=[一二三四五六七八九十]+[、.])", line)]
+    labels = re.compile(
+        r"^(?:[\u4e00-\u9fff]{0,16})?(?:(?:支持|申报|申请|参赛|扶持|资助|申领)(?:对象|范围|条件|要求)|"
+        r"适用范围|企业参评要求|申报(?:企业|单位|主体)应具备的条件)[：:为]?"
+    )
+    stop = re.compile(r"(?:申报|申请|报名|提交)(?:时间|日期|流程|方式|程序|材料)|联系方式|管理部门|资助标准|扶持方式")
+    excluded = re.compile(r"不适用|不予支持|不支持|不属于.{0,8}(?:对象|范围)|排除对象")
+    candidates = []
+    for index, line in enumerate(lines):
+        level, heading = policy_heading(line)
+        match = labels.match(heading)
+        if not match or excluded.search(heading):
+            continue
+        priority = (0 if "对象" in match[0] else 1 if "适用" in match[0] else
+                    2 if "条件" in match[0] or "参评" in match[0] else 3 if "要求" in match[0] else 4)
+        candidates.append((priority, index, level, heading, match))
+    ranked = []
+    for priority, index, level, heading, match in candidates:
+        if level is not None and re.search(r"对象|条件|要求", match[0]):
+            end = next((i for i in range(index + 1, len(lines))
+                        if policy_heading(lines[i])[0] is not None and policy_heading(lines[i])[0] <= level), len(lines))
+            children = [child[0] for child in candidates if index < child[1] < end
+                        and child[2] is not None and child[2] > level and child[0] < priority]
+            if len(children) > 1:
+                priority = min(children)
+        ranked.append((priority, index, level, heading, match))
+    for priority, index, level, heading, match in sorted(ranked, key=lambda item: item[:2]):
+        remainder = heading[match.end():].strip(" ：:")
+        if remainder and not re.fullmatch(r"(?:[和及与、/]+(?:申报|申请|支持|扶持|资助|补贴|补助)(?:条件|对象|范围|要求|方式|材料|标准|金额|额度))+", remainder):
+            return heading
+        found = []
+        for following in lines[index + 1:]:
+            next_level, next_heading = policy_heading(following)
+            if next_level is not None and next_level <= (1 if level is None else level):
+                break
+            if stop.match(next_heading) or excluded.search(next_heading) or following in {"打印本页", "关闭窗口", "扫码关注我们"}:
+                break
+            found.append(following)
+        if found:
+            text = "\n".join(found)
+            if ("材料" in heading or "详见附件" in text) and not re.search(r"法人|注册|信用|应具备|应符合|须满足", text):
+                continue
+            if priority == 4:
+                return next((part for part in found if policy_heading(part)[0] is None), found[0])
+            return text
+    for line in lines:
+        _, text = policy_heading(line)
+        if excluded.search(text):
+            continue
+        if re.match(r"本(?:办法|政策|意见|措施|项目|指引).{0,8}(?:适用|面向)", text):
+            if re.search(r"企业|机构|团队|人才|人员|个人|高校|学校|毕业生|法人|大学生|社会组织", text) and "监督管理" not in text:
+                return text
+        if re.match(r"(?:项目)?(?:申报|申请)(?:单位|主体|企业|人).{0,8}(?:应(?:当)?是|须为|为)", text):
+            return text
+    voucher_objects = [line for line in lines if re.match(r"领用(?:创新券|服务券)的(?:企业|团队)[，,]", line)
+                       and re.search(r"应当是|须为|应为", line)]
+    return "；".join(voucher_objects)
 
 
 def extract_fund_tags(lines):
     found = []
     for line in lines:
-        for clause in re.split(r"[。；]", line):
-            for m in FUND_PHRASE.finditer(clause):
-                phrase = re.sub(r"\s+", "", m.group(0))
-                if phrase not in found:
-                    found.append(phrase)
-                if len(found) >= 3:
-                    return "、".join(found)
-    return "、".join(found)
+        for clause in re.split(r"[。；;]", line):
+            clause = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", clause)
+            parts = [part.strip() for part in re.split(r"[，,]", clause) if part.strip()]
+            eligible = [part for part in parts if not FUND_THRESHOLD.search(part)
+                        and not re.search(r"不予|不再|不得|不享受|取消|停止|追回|追缴", part)]
+            amounts = [match for part in eligible for match in AMOUNT.finditer(part)]
+            ratio = any(re.search(r"\d+(?:\.\d+)?\s*[:：]\s*\d+(?:\.\d+)?\s*(?:的)?配套", part) for part in eligible)
+            if not any(BENEFIT.search(part) for part in eligible) or not (amounts or ratio):
+                continue
+            if amounts and all(match[0].endswith("个月") for match in amounts) and not any(
+                re.search(r"免租|贴息|补贴期限|补助期限|租金减免", part) for part in eligible
+            ):
+                continue
+            phrase = "，".join(eligible)
+            if phrase and phrase not in found:
+                found.append(phrase)
+    return "；".join(found)
 
 
 def policy_type(title):
-    if re.search(r"实施意见|实施办法|管理办法|若干措施|行动方案", title):
-        return "扶持政策"
     if re.search(CONTEST_KEYWORDS, title):
         return "大赛政策"
     if re.search(r"人才|专家|博士后|创业培训|创业见习|继续教育|技能提升", title):
         return "人才政策"
-    if re.search(r"资质|认定|科技型中小企业评价|创新型、专精特新|高新技术企业|小巨人", title):
+    if re.search(r"资质|认定|科技型中小企业评价|创新型、专精特新|高新技术企业|小巨人|企业技术中心", title):
         return "资质认定"
     return "扶持政策"
 
 
 def source_doc_name(lines, title):
-    for line in lines[:8]:
-        if m := DOC_NUMBER.search(line):
-            return f"{m.group(1)} {title}"[:120]
+    if number := own_document_number(lines):
+        return f"{number} {title}"
     return title
 
 
-def publisher(lines, title=""):
-    signed = []
-    for line in reversed(lines):
-        if match := PUBLISHER.fullmatch(line):
-            signed.append(match[1])
-        elif signed:
-            return "、".join(reversed(signed))
-    if signed:
-        return "、".join(reversed(signed))
-    for line in lines:
-        if match := re.search(PUBLISHER.pattern + r".{0,12}(?:印发|发布|联合发文|牵头|主办)", line):
-            return match[1]
-    joined = "\n".join(lines[:5]) + "\n" + title
-    if re.search(r"普科合|普陀区", joined):
-        return "普陀区科学技术委员会"
-    if "沪科" in joined:
-        return "上海市科学技术委员会"
-    if "沪人社" in joined:
-        return "上海市人力资源和社会保障局"
+def title_publisher(title):
+    title = title.replace("上海市经济信息化委", "上海市经济和信息化委员会")
+    title = title.replace("上海市发展改革委", "上海市发展和改革委员会").replace("上海市科委", "上海市科学技术委员会")
+    abbreviations = {"市发展改革委": "上海市发展和改革委员会", "市科委": "上海市科学技术委员会",
+                     "市地方金融管理局": "上海市地方金融管理局", "市委宣传部": "中共上海市委宣传部",
+                     "市商务委": "上海市商务委员会", "市文化旅游局": "上海市文化和旅游局",
+                     "市市场监管局": "上海市市场监督管理局"}
+    title = re.sub(r"(?<!上海)(?:" + "|".join(abbreviations) + ")", lambda match: abbreviations[match[0]], title)
+    prefix = re.split(r"关于|印发|发布", title, maxsplit=1)[0]
+    names = [match[0] for match in SIGNED_PUBLISHER.finditer(prefix)]
+    if names and not SIGNED_PUBLISHER.sub("", prefix).strip(" 、，,和及"):
+        return "、".join(dict.fromkeys(names))
     return ""
 
 
-def original_date(lines, published):
+def publisher(lines, title=""):
+    named = title_publisher(title)
+    for index in range(len(lines) - 1, -1, -1):
+        if not re.fullmatch(r"20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", lines[index]):
+            continue
+        signed = []
+        for line in reversed(lines[max(0, index - 10):index]):
+            if signed and re.fullmatch(r"[（(].{2,30}(?:办公室|委员会)[）)]", line):
+                continue
+            names = [match[0] for match in SIGNED_PUBLISHER.finditer(line)]
+            residue = SIGNED_PUBLISHER.sub("", line).strip(" 、，,;；\t和及")
+            if names and not residue:
+                signed[0:0] = names
+            else:
+                break
+        if signed:
+            title_names = named.split("、") if named else []
+            if len(title_names) > 1 and set(signed).issubset(title_names):
+                return named
+            return "、".join(dict.fromkeys(signed))
+    if named:
+        return named
+    for index, line in enumerate(lines[:8]):
+        if line.endswith("文件") and SIGNED_PUBLISHER.fullmatch(line[:-2]) and own_document_number(lines[index + 1:index + 3]):
+            return line[:-2]
+    for line in lines[:8]:
+        if re.search(r"根据|依据|按照", line):
+            continue
+        if match := re.search(r"(" + PUBLISHER.pattern + r"(?:[、，和及 ]+" + PUBLISHER.pattern
+                              + r")*)\s*(?:联合开展|联合发布|联合印发|研究制定|研究制订)", line):
+            return "、".join(dict.fromkeys(PUBLISHER.findall(match[1])))
+    if any(line.startswith("国办发〔") for line in lines[:8]):
+        return "国务院办公厅"
+    return ""
+
+
+def original_date(lines, published, *, include_cover=False):
+    if include_cover or own_document_number(lines):
+        for index, line in enumerate(lines[:16]):
+            if not re.fullmatch(r"20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", line):
+                continue
+            previous = lines[index - 1] if index else ""
+            signed = bool(SIGNED_PUBLISHER.search(previous)) and not SIGNED_PUBLISHER.sub("", previous).strip(" 、，,和及")
+            disclosure = index + 1 < len(lines) and re.fullmatch(r"[（(]此件(?:主动)?公开(?:发布)?[）)]", lines[index + 1])
+            if signed or disclosure and own_document_number(lines):
+                if (stamp := notice_date(line)) and (not published or stamp <= published):
+                    return stamp
     for index in range(len(lines) - 1, max(0, len(lines) - 12), -1):
         line = lines[index]
         if re.fullmatch(r"20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", line):
@@ -263,7 +505,7 @@ def policy_outline(article, lines):
     return " / ".join(ordered[:12]) or None, summary
 
 
-def build_summary(raw_summary, support_text, fund_text, expiry, lines, title):
+def build_summary(raw_summary, lines, title):
     core = raw_summary
     if not core:
         for line in lines:
@@ -278,21 +520,16 @@ def build_summary(raw_summary, support_text, fund_text, expiry, lines, title):
             if len(line) >= 20 and not line.startswith(("http", "附件")) and not line.endswith(("：", ":")):
                 core = line
                 break
-    core = (core or title).strip()
-    tags = []
-    if support_text:
-        tags.append("支持对象：" + support_text)
-    if fund_text:
-        tags.append("资助力度：" + fund_text)
-    if expiry:
-        tags.append("截止：" + expiry)
-    if not tags:
-        return core[:200]
-    suffix = "（" + "；".join(tags) + "）"
-    if len(suffix) >= 150:
-        return core[:80] + " " + suffix[:118]
-    head_len = max(60, 200 - len(suffix) - 1)
-    return (core[:head_len] + " " + suffix)[:200]
+    return (core or title).strip()
+
+
+def cloud_response(raw):
+    payload = json.loads(raw)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    info = data.get("respData") if isinstance(data, dict) else None
+    if not isinstance(info, dict) or info.get("dataList") is not None and not isinstance(info["dataList"], list):
+        raise ValueError("企业服务云响应格式有误")
+    return info | {"dataList": info.get("dataList") or []}
 
 
 
@@ -301,23 +538,150 @@ class PolicyCollector(NoticeCollector):
     record_kinds = ("policies",)
 
     def collect(self):
+        self._document_pages = {}
         super().collect()
         cloud_cfg = self.config.get("ssme_cloud") or {}
         if not self.options.get("replay_cache") and cloud_cfg.get("enabled"):
             self.collect_ssme_cloud(cloud_cfg)
+        self.reparse_documents()
 
-    def _resolve_ssme_url(self, orig_url, fallback_url, allowed_hosts):
+    def reparse_documents(self):
+        for url, (raw, published, metadata, originals, title) in tuple(self._document_pages.items()):
+            self.ctx.heartbeat()
+            candidates = [item for item in originals[1:] if is_policy_document(item.filename, title)]
+            if len(candidates) != 1:
+                continue
+            original = candidates[0]
+            with self.ctx.db.engine.connect() as conn:
+                rows = conn.execute(select(attachments.c.relative_path, attachments.c.filename)
+                    .join(records["policies"], records["policies"].c.id == attachments.c.record_id)
+                    .where(attachments.c.kind == "policies", attachments.c.role == "policy_attachment",
+                           attachments.c.source_url == original.url, attachments.c.fetch_status == "downloaded",
+                           records["policies"].c.source_id == self.ctx.source_id)).all()
+            if not rows:
+                continue
+            path = original_path(self.ctx.db, rows[0].relative_path)
+            if path is None:
+                continue
+            try:
+                lines = document_lines(path, rows[0].filename)
+                for entry in self.entries(url, raw, published, metadata=metadata, document_text=lines):
+                    archived = tuple(replace(item, fetchable=False) for item in entry.attachments)
+                    table = records["policies"]
+                    with self.ctx.db.engine.connect() as conn:
+                        target = conn.scalar(select(table.c.id).where(table.c.unique_key == entry.key))
+                        conflicts = set(conn.scalars(select(policy_keys.c.record_id).where(
+                            policy_keys.c.key.in_(entry.aliases), policy_keys.c.record_id != target))) if target else set()
+                    if conflicts:
+                        self.ctx.log("warning", "附件文号或正文与旧记录重复，仅补全当前来源，保留全部条目和原件供核对", url)
+                    self.ctx.emit(replace(entry, attachments=archived, policy_document_update=True))
+            except ValueError as exc:
+                self.ctx.log("warning", str(exc), original.url)
+
+    def _resolve_ssme_page(self, orig_url, fallback_url, allowed_hosts):
         if not orig_url:
-            return fallback_url
+            return fallback_url, None
         host = (urlsplit(orig_url).hostname or "").lower()
         if not host_allowed(host, allowed_hosts):
-            return fallback_url
+            return fallback_url, None
         try:
-            raw = self.fetch(orig_url, cache_response=False)
+            raw = self.fetch(orig_url, cache_response=True)
             text = raw.decode("utf-8", errors="ignore")[:2000]
-            return fallback_url if "页面不存在" in text else orig_url
-        except Exception:
-            return fallback_url
+            return (fallback_url, None) if "页面不存在" in text else (orig_url, raw)
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            reason = f"HTTP {status}" if status else type(exc).__name__
+            self.ctx.log("warning", f"政策原文请求失败（{reason}），使用服务云转载内容", orig_url)
+            return fallback_url, None
+
+    def cloud_entries(self, item, listing_type, *, replay_urls=None, replay_pages=None):
+        title = clean(item.get("name") or item.get("title") or "")
+        if not title or not self.matches(title, {"type": listing_type, "require_relevance": True}):
+            return
+        content = item.get("content") or ""
+        original = clean(item.get("originalURL") or "")
+        has_content = bool(BeautifulSoup(content, "lxml").get_text(strip=True))
+        if not has_content and not original:
+            return
+        raw_code = item.get("code")
+        code = str(raw_code).strip() if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool) else ""
+        fallback = f"https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code={quote(code, safe='')}" if code else ""
+        allowed_hosts = self.http["source_hosts"].get(self.ctx.source_id, ())
+        allowed_original = bool(original) and host_allowed((urlsplit(original).hostname or "").lower(), allowed_hosts)
+        if not fallback and not allowed_original:
+            raise ValueError("企业服务云政策缺少可用来源标识")
+        if replay_urls is None:
+            url, original_raw = self._resolve_ssme_page(original, fallback, allowed_hosts)
+        elif allowed_original and (original in replay_urls or original in (replay_pages or {}) or not fallback):
+            url = original
+            original_raw = (replay_pages or {}).get(original)
+        else:
+            url = fallback
+            original_raw = None
+        if not url:
+            raise ValueError("企业服务云政策缺少可用来源标识")
+        published = str(item.get("publishTime") or "")[:10]
+        preferred = []
+        if original_raw:
+            try:
+                original_title, _, _, _ = self.parts(url, original_raw, published)
+                normalize = lambda value: re.sub(r"\s+", "", unicodedata.normalize("NFKC", value))
+                if normalize(original_title) == normalize(title):
+                    preferred = list(self.entries(url, original_raw, published, metadata=item))
+                else:
+                    self.ctx.log("warning", "原文标题与服务云记录不一致，保留服务云正文待核对", url)
+                    url = fallback
+            except ValueError:
+                self.ctx.log("warning", "原文页面无法提取政策正文，使用服务云转载内容", url)
+        if not url:
+            raise ValueError("企业服务云政策的原文不匹配，且缺少可用来源标识")
+        if not preferred and not has_content:
+            return
+        attachment_links = ""
+        for attachment in item.get("attachments") or []:
+            if isinstance(attachment, dict) and attachment.get("url"):
+                attachment_links += f'<a href="{escape(str(attachment["url"]))}">{escape(str(attachment.get("name") or "附件"))}</a>'
+        department_hint = item.get("department") if isinstance(item.get("department"), str) else ""
+        wrapped = (f'<html><head><meta charset="utf-8"><title>{escape(title)}</title>'
+                   f'<meta name="policy-department" content="{escape(department_hint)}"></head><body>'
+                   f'<h1 class="title-info">{escape(title)}</h1><div class="titles">{escape(published)}</div>'
+                   f'<div class="wp_articlecontent">{content}{attachment_links}</div></body></html>').encode()
+        for entry in preferred or self.entries(url, wrapped, published, metadata=item):
+            aliases = entry.aliases
+            if code:
+                aliases = (*aliases, "policy-cloud:" + code)
+            originals = entry.attachments
+            if replay_urls is not None:
+                originals = tuple(replace(original, fetchable=False) for original in originals)
+            yield replace(entry, aliases=aliases, attachments=originals, policy_document_update=True)
+
+    def replay(self):
+        super().replay()
+        pages = {}
+        for url, raw in self.cached("text/html"):
+            pages.setdefault(url, raw)
+        table = records["policies"]
+        with self.ctx.db.engine.connect() as conn:
+            known_urls = set(conn.scalars(select(table.c.source_url).where(table.c.source_id == self.ctx.source_id)))
+        seen = set()
+        for url, raw in self.cached("application/json"):
+            self.ctx.heartbeat()
+            try:
+                info = cloud_response(raw)
+            except ValueError as exc:
+                self.ctx.failure(f"企业服务云快照解析失败：{exc}", url)
+                continue
+            for item in info.get("dataList", []):
+                try:
+                    category = "guidance" if item.get("newsCategory") == "政策法规" else "application"
+                    for entry in self.cloud_entries(item, category, replay_urls=known_urls, replay_pages=pages):
+                        key = str(item.get("code") or entry.url)
+                        if key not in seen:
+                            self.ctx.emit(entry)
+                            seen.add(key)
+                except (ValueError, TypeError, AttributeError) as exc:
+                    self.ctx.failure(f"企业服务云政策快照解析失败：{exc}", url)
+        self.ctx.log("info", f"企业服务云快照重解析 · {len(seen)} 篇")
 
     def collect_ssme_cloud(self, cfg):
         api_url = cfg["url"]
@@ -326,7 +690,6 @@ class PolicyCollector(NoticeCollector):
         areas = cfg.get("areas") or ["上海市"]
         categories = cfg.get("categories") or ["申报通知", "政策法规"]
         cap = self.options.get(self.cap_option) or 0
-        allowed_hosts = self.http["source_hosts"].get(self.ctx.source_id, ())
         seen_urls = set()
         emitted = 0
 
@@ -351,56 +714,42 @@ class PolicyCollector(NoticeCollector):
                             },
                             cache_response=True,
                         )
-                        payload = json.loads(raw_resp)
+                        info = cloud_response(raw_resp)
                     except Exception as exc:
                         self.ctx.failure(f"企业服务云接口请求失败：{exc}", api_url)
                         break
-                    data_list = ((payload.get("data") or {}).get("respData") or {}).get("dataList") or []
+                    data_list = info.get("dataList") or []
                     if not data_list:
                         break
                     for item in data_list:
                         if cap and emitted >= cap:
                             self.ctx.partial = True
                             return
-                        title = clean(item.get("name") or item.get("title") or "")
-                        if not title or not self.matches(title, {"type": listing_type, "require_relevance": True}):
-                            continue
-                        html_content = item.get("content") or ""
-                        if not BeautifulSoup(html_content, "lxml").get_text(strip=True):
-                            continue
-                        orig_url = clean(item.get("originalURL") or "")
-                        fallback_url = f"https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code={item.get('code', '')}"
-                        url = self._resolve_ssme_url(orig_url, fallback_url, allowed_hosts)
-                        if url in seen_urls:
-                            continue
-                        seen_urls.add(url)
-                        published = str(item.get("publishTime") or "")[:10]
-                        att_links = ""
-                        if isinstance(item.get("attachments"), list):
-                            for att in item["attachments"]:
-                                if isinstance(att, dict) and att.get("url"):
-                                    att_links += f'<a href="{escape(str(att["url"]))}">{escape(str(att.get("name") or "附件"))}</a>'
-                        wrapped = (
-                            f"<html><head><title>{escape(title)}</title></head><body>"
-                            f"<h1 class='title-info'>{escape(title)}</h1>"
-                            f"<div class='titles'>{escape(published)}</div>"
-                            f"<div class='wp_articlecontent'>{html_content}{att_links}</div>"
-                            f"</body></html>"
-                        ).encode("utf-8")
                         try:
-                            for entry in self.entries(url, wrapped, published):
-                                self.ctx.emit(entry)
-                                emitted += 1
+                            for entry in self.cloud_entries(item, listing_type):
+                                if entry.url not in seen_urls:
+                                    self.ctx.emit(entry)
+                                    seen_urls.add(entry.url)
+                                    emitted += 1
                         except Exception as exc:
-                            self.ctx.failure(f"企业服务云政策解析失败：{exc}", url)
+                            self.ctx.failure(f"企业服务云政策解析失败：{exc}", api_url)
                     if len(data_list) < page_size:
                         break
+                    total = info.get("total")
+                    has_more = not str(total).isdigit() or int(total) <= 0 or page_num * page_size < int(total)
+                    if page_num == max_pages and has_more:
+                        self.ctx.partial = True
+                        self.ctx.log("info", f"企业服务云{area}·{cat}达到 {max_pages} 页上限，后续页面未采集", api_url)
 
     def matches(self, title, listing):
         kind = listing.get("type", "guidance")
-        if re.search(r"政策月报|入选名单|遴选结果|拟认定|拟入库|拟支持|拟立项名单|名单公示|火炬统计|专家招募|公开招聘|白名单|创始人研修班|年检|系统维护|维护公告", title):
+        if NON_POLICY.search(title):
             return False
         if EXCLUDE_TOPICS.search(title):
+            return False
+        if listing.get("title_keywords") and not any(word in title for word in listing["title_keywords"]):
+            return False
+        if listing.get("require_notice") and not re.search(r"通知|申报|申请|征集|报名|申领|招募|发布|启幕|开启|来啦|来战|揭榜", title):
             return False
         if re.search(CONTEST_KEYWORDS, title):
             return True
@@ -417,28 +766,41 @@ class PolicyCollector(NoticeCollector):
                 title,
             ))
         return bool(re.search(
-            r"申报|申领|资助|补贴|扶持|征集|立项|重点专项|科技型中小企业评价|发展扶持专项",
+            r"申报|申领|资助|补贴|扶持|征集|重点专项|科技型中小企业评价|高新技术企业认定|发展扶持专项",
             title,
         ))
 
 
-    def entries(self, url, raw, listing_date):
+    def entries(self, url, raw, listing_date, *, metadata=None, document_text=None):
         title, article, published, originals = self.parts(url, raw, listing_date)
-        lines = article_lines(article)
+        article = article.select_one(".news_text") or article
+        lines = document_text or policy_lines(article)
+        if not lines:
+            return
         title = resolve_title(title, article, lines)
-        if title in GENERIC_TITLES or re.search(r"系统维护|维护公告", title) or EXCLUDE_TOPICS.search(title):
+        if title in GENERIC_TITLES or NON_POLICY.search(title) or EXCLUDE_TOPICS.search(title):
             return
-        published = original_date(lines, published)
+        published = original_date(lines, published, include_cover=bool(document_text))
         expiry = cutoff(lines, published, title)
-        validity = "结束" if (expiry and expiry != "长期" and expiry < local_date()) else "有效"
-        if validity == "结束" and url not in getattr(self, "_keep_expired_urls", ()):
-            self.ctx.log("info", f"已截止政策跳过（截止 {expiry}）：{title}", url)
-            self.ctx.count("skipped")
-            return
+        validity = policy_validity(lines, published, expiry)
         fallback_dept, fallback_region = source_fallback(url)
-        department = publisher(lines, title) or fallback_dept
+        department = publisher(lines, title)
+        hint = metadata.get("department") if isinstance(metadata, dict) else None
+        document = article.find_parent("html")
+        archived_hint = document.select_one('head meta[name="policy-department"]') if document else None
+        if hint is None and archived_hint:
+            hint = archived_hint.get("content")
+        if not department and isinstance(hint, str):
+            candidate = clean(hint)
+            residue = SIGNED_PUBLISHER.sub("", candidate).strip(" 、，,;；\t和及")
+            if not residue:
+                department = "、".join(match[0] for match in SIGNED_PUBLISHER.finditer(candidate))
+        if not department and (urlparse(url).hostname or "") in {"stcsm.sh.gov.cn", "www.sheitc.sh.gov.cn", "sheitc.sh.gov.cn", "rsj.sh.gov.cn"}:
+            department = fallback_dept
         if "普陀" in title or "普陀区" in department:
             region = "普陀区"
+        elif re.search(r"国务院|全国|(?:组织)?申报国家", title) or department in {"国务院办公厅", "国务院", "工业和信息化部", "科学技术部", "科技部", "教育部", "共青团中央"}:
+            region = "国家部委"
         elif "上海" in title or department.startswith("上海市") or any("上海市" in line for line in lines[:4]):
             region = "上海市"
         elif re.search(r"国家|全国", title):
@@ -448,8 +810,23 @@ class PolicyCollector(NoticeCollector):
 
         support_text = extract_support_tags(lines, title)
         fund_text = extract_fund_tags(lines)
-        outline, raw_summary = policy_outline(article, lines)
-        summary = build_summary(raw_summary, support_text, fund_text, expiry, lines, title)
+        outline_article = article
+        if document_text:
+            outline_article = BeautifulSoup("<div>" + "".join(f"<p>{escape(line)}</p>" for line in lines) + "</div>", "lxml").div
+        outline, raw_summary = policy_outline(outline_article, lines)
+        summary = build_summary(raw_summary, lines, title)
+        attachment_only = not document_text and not any(len(line) >= 30 and not re.search(r"\.(?:pdf|docx?|xlsx?)$", line, re.I)
+                                  for line in lines) and (len(originals) > 1 or article.find("img"))
+        if attachment_only:
+            summary = "正文见原文图片或附件，待补充核对政策内容。"
+        pointer_pattern = re.compile(r"详情请点击官网|原文请见|详情请见")
+        pointer_only = any(pointer_pattern.search(line) for line in lines) and not any(
+            len(line) >= 30 and line != title and not pointer_pattern.search(line) for line in lines
+        )
+        if pointer_only:
+            summary = "此页仅提供原文链接，需核对链接中的政策正文。"
+        if attachment_only and hasattr(self, "_document_pages"):
+            self._document_pages[url] = (raw, listing_date, metadata, originals, title)
         kind = policy_type(title)
         names = [x.filename for x in originals[1:]]
         names += [a.get_text(" ", strip=True) + "（小程序）"
@@ -465,5 +842,5 @@ class PolicyCollector(NoticeCollector):
             "来源": source_doc_name(lines, title), "政策附件": "、".join(names) or "无",
             "原文目录": outline, "标题": title, "分类": kind, "标签": region,
             "文件信息": f"{originals[0].filename}（HTML，{len(raw)} 字节）",
-            "上传人": "公开来源采集", "状态": "已采集",
-        }, url, evidence_date=published, attachments=originals)
+            "上传人": "公开来源采集", "状态": "待补全文" if attachment_only or pointer_only else "已采集",
+        }, url, evidence_date=published, attachments=originals, aliases=policy_aliases(url, title, lines, published))

@@ -442,6 +442,7 @@ sources:
       download_attachments: true
     page_limit: 5
     full_page_limit: 10
+    stale_after_days: 730
     ssme_cloud:
       enabled: true
       url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc
@@ -449,19 +450,6 @@ sources:
       max_pages: 5
       areas: ["上海市", "普陀区"]
       categories: ["申报通知", "政策法规"]
-    direct_urls:
-      # “创·在上海”国际创新创业大赛（2026 官方征集通知）
-      - url: https://stcsm.sh.gov.cn/zwgk/tzgs/zhtz/20260324/fd6101e7ad1f4f4099e8dc69866c6935.html
-        keep_expired: true
-      # 普陀区“创业星”选拔计划大赛（2026）
-      - url: https://www.shanghai.gov.cn/nw17239/20260409/11409f8b318b4ba9a942bca8c592cd80.html
-        keep_expired: true
-      # 普陀区女性创新创业大赛（2026 第十一届）
-      - url: https://www.shpt.gov.cn/yaowen/20260928/973330.html
-        keep_expired: true
-      # 上海市女大学生创新创业大赛
-      - url: https://jw.dhu.edu.cn/2024/0709/c9979a348443/page.htm
-        keep_expired: true
     listings:
       # 1. 华东师大科技园 & 校科技处（全量主要栏目）
       - url: https://kjy.ecnu.edu.cn/47074/list.htm
@@ -479,6 +467,10 @@ sources:
         type: application
       - url: https://stcsm.sh.gov.cn/zwgk/tzgg/
         type: application
+      - url: https://stcsm.sh.gov.cn/zwgk/tzgs/gsgg/index.html
+        type: application
+      - url: https://stcsm.sh.gov.cn/zwgk/zcwj/hkznwj/index.html
+        type: application
       - url: https://stcsm.sh.gov.cn/zwgk/zcwj/aztfl/gfxwj/
         type: guidance
       - url: https://stcsm.sh.gov.cn/zwgk/zcwj/aztfl/kjjh/
@@ -491,10 +483,18 @@ sources:
       - url: https://rsj.sh.gov.cn/trsrc_17739/index.html
         type: talent
       # 4. 创业大赛官方通知栏目
-      - url: https://gaoxiao.tiaozhanbei.net/d18/tongzhi
+      - url: https://www.tiaozhanbei.net/tzb/notice
         type: application
-      - url: https://chuangt.sjtu.edu.cn/Index/CompetitionNoticePageList
+        require_notice: true
+        list_link: 'a[href^="/article/"]'
+      - url: https://jw.dhu.edu.cn/tzggwxszl/list.htm
         type: application
+        title_keywords: ["女大学生", "女性创新创业", "挑战杯", "创业计划", "创新创业大赛"]
+        require_notice: true
+      - url: https://www.shanghai.gov.cn/nw17239/index.html
+        type: application
+        title_keywords: ["创业星", "女性创新创业", "女大学生", "创·在上海", "创•在上海"]
+        require_notice: true
       # 5. JS 动态渲染补采渠道（需安装 playwright + chromium）
       - url: https://www.dipa.cn/tzgg/index.htm
         type: application
@@ -503,8 +503,8 @@ sources:
         type: application
         render_js: true
     selectors:
-      list_link: '.news-title a[href*="/page.htm"], .lby_bt a[href*="/page.htm"], a[href*="/202"][href$=".html"], a[href*="/201"][href$=".html"], a[href*="/ds/detail/"], a[href*="/ds/news.html"], a[href*="/article/"], a[href*="CompetitionNoticeDetail"], a[href$=".htm"]:not([href*="/"]):not([href="index.htm"])'
-      next_page: '.wp_paging .page_nav a, .page a, .pagination a, a.next'
+      list_link: 'a[href$="/page.htm"], a[href$="/page.psp"], a[href$=".html"]:not([href$="/index.html"]), a[href*="/ds/detail/"], a[href*="/ds/news.html"], a[href*="/article/"], a[href*="CompetitionNoticeDetail"], a[href$=".htm"]:not([href*="/"]):not([href="index.htm"])'
+      next_page: '.wp_paging .page_nav a, .page a, .pagination a, a.next, a[rel="next"]'
       title: '.title-info, h1.arti-title, .arti_title, .article-title, h1.title, .detail-title, .zwgk_title, .wz_title, .news_title, #ivs_title, .ds-title, .title, h1, h2'
       article: '.wp_articlecontent, #ivs_content, #zoom, #Zoom, .zwgk_content, .article-content, .article_content, .detail-content, .detail_con, .news-content, .news_content, .newscontent, .news_con, .art_con, .main-content, .entries-con, .bgcolorfff.pb50, .content, .article, #content, main, article'
       published: '.titles, .arti-update, .arti_update, .publish-time, .article-date, .time, .date'

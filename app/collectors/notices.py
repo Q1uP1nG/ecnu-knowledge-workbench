@@ -1,6 +1,6 @@
 import re
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from ..attachments import Original, clean_filename
 from ..db import records
+from ..store import local_date
 from .base import BaseCollector, FetchError, clean, link, preferred, text_of
 from .js_browser import JSBrowser
 
@@ -109,11 +110,19 @@ class NoticeCollector(BaseCollector):
 
     def listing_links(self, url, page, listing):
         host = urlsplit(url).hostname
-        for anchor in page.select(self.config["selectors"]["list_link"]):
+        for anchor in page.select(listing.get("list_link") or self.config["selectors"]["list_link"]):
             heading = clean(anchor.get("title")) or text_of(anchor)
             target = link(url, anchor.get("href"), host)
             if target and self.matches(heading, listing):
-                yield target, notice_date(text_of(anchor.find_parent("li")))
+                published = ""
+                for parent in list(anchor.parents)[:3]:
+                    if parent.name in {"body", "html", "main", "section"}:
+                        break
+                    if any(link(url, other.get("href"), host) != target for other in parent.select("a[href]")):
+                        break
+                    if published := notice_date(text_of(parent)):
+                        break
+                yield target, published
 
     def articles(self):
         selectors = self.config["selectors"]
@@ -134,6 +143,7 @@ class NoticeCollector(BaseCollector):
             render_js = bool(listing.get("render_js"))
             host = urlsplit(url).hostname
             visited = set()
+            latest_date = ""
             try:
                 while url and url not in visited and len(visited) < page_limit:
                     if render_js:
@@ -141,18 +151,20 @@ class NoticeCollector(BaseCollector):
                     else:
                         page = self.html(url)
                     visited.add(url)
-                    anchors = page.select(selectors["list_link"])
+                    anchors = page.select(listing.get("list_link") or selectors["list_link"])
                     if not anchors:
                         raise ValueError(f"公示列表没有命中配置的链接选择器：{url}")
                     for target, published in self.listing_links(url, page, listing):
+                        latest_date = max(latest_date, published)
                         if target not in seen_articles:
                             seen_articles.add(target)
                             if render_js:
                                 js_urls.add(target)
                             yield target, published
                     following = next(
-                        (a for a in page.select(selectors["next_page"])
-                         if any(k in (text_of(a) + " " + (a.get("title") or "")) for k in ("下一页", "下页", ">", "›", "»"))),
+                        (a for a in page.select(listing.get("next_page") or selectors["next_page"])
+                         if "next" in (a.get("rel") or []) or any(k in (text_of(a) + " " + (a.get("title") or "")
+                            + " " + (a.get("aria-label") or "")) for k in ("下一页", "下页", "Next", "next", ">", "›", "»"))),
                         None,
                     )
                     url = link(url, following.get("href"), host) if following else ""
@@ -162,6 +174,10 @@ class NoticeCollector(BaseCollector):
                     else:
                         self.ctx.partial = True
                         self.ctx.log("info", f"公示列表达到 {page_limit} 页上限，后续页面未采集", url)
+                stale_days = int(listing.get("stale_after_days", self.config.get("stale_after_days", 0)))
+                if stale_days and latest_date and date.fromisoformat(latest_date) < date.fromisoformat(local_date()) - timedelta(days=stale_days):
+                    self.ctx.partial = True
+                    self.ctx.log("warning", f"栏目最近可识别通知日期为 {latest_date}，超过 {stale_days} 天未更新，请核对入口是否停更", listing["url"])
             except Exception as exc:
                 self.ctx.failure(f"栏目抓取失败：{exc}", url)
                 continue
@@ -180,7 +196,12 @@ class NoticeCollector(BaseCollector):
     def parts(self, url, raw, listing_date):
         soup = BeautifulSoup(raw, "lxml")
         selectors = self.config["selectors"]
-        title = text_of(first_nonempty(soup, selectors["title"]))
+        title_node = first_nonempty(soup, selectors["title"])
+        if title_node is not None and title_node.select_one(".dropdown, .dropdown-menu"):
+            title_node = BeautifulSoup(str(title_node), "lxml")
+            for menu in title_node.select(".dropdown, .dropdown-menu"):
+                menu.decompose()
+        title = clean(title_node.get_text()) if title_node is not None else ""
         if not title and soup.title:
             title = re.split(r"[-_|]", text_of(soup.title))[0].strip()
         article = first_nonempty(soup, selectors["article"])
@@ -232,8 +253,9 @@ class NoticeCollector(BaseCollector):
         listings = {}
         for listing in self.config["listings"]:
             root = urlsplit(listing["url"])
-            stem, _, extension = root.path.rpartition(".")
-            pattern = re.compile(re.escape(stem) + r"\d*\." + re.escape(extension))
+            stem, separator, extension = root.path.rpartition(".")
+            pattern = (re.compile(re.escape(stem) + r"(?:[_-]?\d+)?\." + re.escape(extension)) if separator
+                       else re.compile(re.escape(root.path.rstrip("/")) + r"/?"))
             listings.setdefault(root.hostname, []).append((pattern, listing))
 
         record_dates = {}

@@ -10,7 +10,7 @@ from sqlalchemy import Integer, String, and_, case, cast, delete, func, or_, sel
 from sqlalchemy.dialects.sqlite import insert
 
 from .db import (attachments, digest, faculty_person_profiles, now, org, paper_doi_conflicts, paper_faculty, paper_keys, paper_org,
-                 patent_faculty, patent_keys, patent_revoked_keys, records, request_refresh, research_link_overrides,
+                 patent_faculty, patent_keys, patent_revoked_keys, policy_keys, records, request_refresh, research_link_overrides,
                  sequences, tombstones)
 from .errors import NotFound
 from .paper_authors import (AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates, linked_author_names,
@@ -39,6 +39,7 @@ class Entry:
     org_unit_basis: str = "source"
     checked_profile_keys: tuple[str, ...] = ()
     faculty_roster: bool = False
+    policy_document_update: bool = False
 
 
 FACULTY_DETAIL_FIELDS = ("职称", "研究方向详述", "研究方向关键词", "代表性成果", "联系邮箱")
@@ -221,12 +222,13 @@ def find_paper(conn, table, entry_key, lookup, found):
 def upsert_entry(conn, source_id, entry, *, return_id=False):
     spec, table = SPECS[entry.kind], records[entry.kind]
     values = clean_values(entry.kind, entry.values)
+    preserve_policy_original = False
     if not values.get(spec.title):
         raise ValueError(f"缺少{spec.title}")
     if spec.code:
         values.pop(spec.code, None)
     lookup = (entry.key, *entry.aliases)
-    aliases_table = paper_keys if entry.kind == "papers" else patent_keys if entry.kind == "patents" else None
+    aliases_table = {"papers": paper_keys, "patents": patent_keys, "policies": policy_keys}.get(entry.kind)
     stable_patent = None
     if entry.kind == "patents":
         lookup, stable_patent = patent_source_lookup(conn, patent_lookup_keys(lookup),
@@ -243,12 +245,24 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
     if entry.kind == "faculty" and entry.faculty_supplement:
         result, record_id = supplement_faculty(conn, source_id, entry, values)
         return (result, record_id) if return_id else result
+    if entry.kind == "policies":
+        conn.execute(delete(policy_keys).where(~policy_keys.c.record_id.in_(select(table.c.id))))
     fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids), entry.evidence_date])
     found = stable_patent or conn.execute(select(table).where(table.c.unique_key == entry.key)).mappings().one_or_none()
     if entry.kind == "patents":
         found = find_patent(conn, lookup, values[spec.title], found)
     elif entry.kind == "papers":
         found = find_paper(conn, table, entry.key, lookup, found)
+    elif entry.kind == "policies":
+        ids = set(conn.scalars(select(policy_keys.c.record_id).where(policy_keys.c.key.in_(lookup))))
+        ids.update(conn.scalars(select(table.c.id).where(table.c.unique_key.in_(lookup))))
+        if len(ids) > 1:
+            if entry.policy_document_update and found and found["id"] in ids:
+                ids = {found["id"]}
+            else:
+                raise Conflict("政策来源标识对应多条旧记录，请先核对重复条目")
+        if ids:
+            found = conn.execute(select(table).where(table.c.id == ids.pop())).mappings().one()
     elif entry.kind == "companies" and not found and entry.key.startswith("name:"):
         matches = [row for row in conn.execute(select(table)).mappings()
                    if company_name_key(row["values"].get(spec.title)) == entry.key]
@@ -296,8 +310,20 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         values["状态"] = previous.get("状态") or "有效"
     if entry.kind == "policies":
         previous = found["values"] if found else {}
+        preserve_policy_original = bool(found and urlsplit(entry.url).hostname == "shpolicy.ssme.sh.gov.cn"
+                                        and found["source_url"] and urlsplit(found["source_url"]).hostname != "shpolicy.ssme.sh.gov.cn")
+        if preserve_policy_original:
+            values = {key: value for key, value in values.items() if not previous.get(key)}
+            deadline = previous.get("申报截止时间") or ""
+            if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", deadline) and deadline < local_date():
+                values["政策有效性"] = "结束"
+        elif found and entry.url != found["source_url"]:
+            values = {key: value for key, value in values.items() if value or not previous.get(key)}
         values["上传时间"] = previous.get("上传时间") or (found["created_at"][:10] if found else local_date())
     source_url, org_id, evidence_date = entry.url, entry.org_id, entry.evidence_date
+    if preserve_policy_original:
+        source_url, evidence_date = found["source_url"], found["evidence_date"]
+        fingerprint = digest([found["values"] | values, source_url, entry.org_id, sorted(entry.org_ids), evidence_date])
     if found and entry.kind == "projects" and source_id == "ecnu_kjc_transfer" and org_id is None:
         org_id = found["org_unit_id"]
     patent_basis = entry.org_unit_basis if org_id is not None else None
@@ -373,6 +399,8 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         if entry.kind == "papers" and (doi := doi_key(values.get("DOI/链接"))):
             aliases = tuple(dict.fromkeys((*aliases, doi)))
         for alias in aliases:
+            if preserve_policy_original and alias.startswith(("policy-body:", "policy-doc:")):
+                continue
             if (entry.kind == "papers" and found and alias.startswith("doi:") and
                     "DOI/链接" in found["locked_fields"] and alias != doi_key(found["values"].get("DOI/链接"))):
                 continue
@@ -790,6 +818,8 @@ def delete_record(db, kind, record_id, expected, *, block_recrawl=True):
         if expected and expected != row["updated_at"]:
             raise Conflict("记录已有更新，请重新打开后删除")
         keys = [row["unique_key"]]
+        if block_recrawl and kind == "policies":
+            keys.extend(conn.scalars(select(policy_keys.c.key).where(policy_keys.c.record_id == record_id)))
         if block_recrawl and kind == "patents":
             keys.extend(conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == record_id)))
             keys.extend(patent_lookup_keys((row["number_key"],)))

@@ -16,7 +16,7 @@ from app.collectors import COLLECTORS
 from app.collectors.base import clean
 from app.collectors.faculty import profile_key, research_keywords
 from app.collectors.openalex import OpenAlexCollector
-from app.db import Database, ROOT
+from app.db import Database
 from app.main import create_app
 from app.runner import RunManager
 from app.store import Entry, Unit, sync_units, units, upsert_entry
@@ -87,10 +87,8 @@ class PhaseTwo(unittest.TestCase):
         xlsx = self.api("GET", "export/xlsx")
         self.assertEqual(xlsx.headers["X-Truncated-Records"], "1")
         workbook = load_workbook(BytesIO(xlsx.content))
-        reference = load_workbook(next(ROOT.glob("AI应用园区服务*.xlsx")), read_only=True)
-        self.assertEqual(workbook.sheetnames, reference.sheetnames)
+        self.assertEqual(workbook.sheetnames, ["园区服务知识库", "扶持政策知识库", "企业信息库", "科研成果库"])
         self.assertIn("超长内容已截断", workbook["扶持政策知识库"]["E2"].value)
-        reference.close()
         rejected = self.api("GET", "export/bundle?review=approved")
         with ZipFile(BytesIO(rejected.content)) as archive:
             self.assertFalse(json.loads(archive.read("manifest.json"))["原件"])

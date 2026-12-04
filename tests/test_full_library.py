@@ -638,7 +638,7 @@ class FullLibrary(unittest.TestCase):
 
     def test_unlimited_notices_pass_configured_page_limit_and_keep_guard(self):
         collector = self.collector(PolicyCollector, POLICY)
-        collector.config = collector.config | {"page_limit": 1, "listings": [
+        collector.config = collector.config | {"page_limit": 1, "full_page_limit": 100, "direct_urls": [], "listings": [
             {"url": "https://kjy.ecnu.edu.cn/list1.htm", "type": "application"},
         ]}
         collector.ctx.log = Mock()

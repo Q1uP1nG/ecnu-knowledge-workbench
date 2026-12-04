@@ -1,0 +1,266 @@
+import gzip
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from sqlalchemy import select
+
+from app.collectors.policies import PolicyCollector, cutoff, extract_fund_tags
+from app.db import Database, digest, now, records, snapshots
+from app.store import Entry, upsert_entry
+
+
+class PolicyExtraction(unittest.TestCase):
+    def setUp(self):
+        self.ctx = SimpleNamespace(
+            db=SimpleNamespace(config={"http": {}}), options={}, source_id="shanghai_policies",
+            config={"selectors": {"title": "h1", "article": "article, .wp_articlecontent", "published": ".date",
+                                  "attachment": "a[href]"}}, log=Mock(), count=Mock())
+        self.collector = PolicyCollector(self.ctx)
+
+    def entries(self, title, body, today="2026-12-04", published="2026-11-01"):
+        raw = (f'<meta charset="utf-8"><h1>{title}</h1><span class="date">{published}</span>'
+               f'<article>{body}</article>').encode()
+        with patch("app.collectors.policies.local_date", return_value=today):
+            return list(self.collector.entries("https://kjy.ecnu.edu.cn/test/page.htm", raw, ""))
+
+    def test_unknown_dates_do_not_mean_valid_or_invent_year_end(self):
+        for title in ("2025年度项目申报通知", "创业扶持政策"):
+            with self.subTest(title=title):
+                row, = self.entries(title, "<p>具体申报日期及支持措施另行通知。</p>")
+                self.assertFalse(row.values["申报截止时间"])
+                self.assertIsNone(row.values["政策有效性"])
+
+    def test_application_deadline_is_independent_of_project_completion_and_effective_end(self):
+        lines = ["项目申报时间：2025年8月11日-2025年9月11日（16:30系统关闭）。",
+                 "项目应于2026年12月31日前完成建设且提交验收申请。",
+                 "本办法有效期至2027年12月31日。"]
+        for ordered in (lines, list(reversed(lines))):
+            with self.subTest(lines=ordered):
+                self.assertEqual(cutoff(ordered, "2025-08-11"), "2025-09-11")
+
+    def test_application_deadline_excludes_review_and_reporting_dates(self):
+        lines = ["申请人须于2026年12月10日前提交申报材料。", "12月20日前完成名单公示。",
+                 "各投促中心请于2026年12月25日前将材料转报区科委。"]
+        self.assertEqual(cutoff(lines, "2026-11-01"), "2026-12-10")
+
+    def test_complete_by_and_unqualified_deadline_in_application_notice(self):
+        for text in ("请于2026年12月10日前完成网上申报。", "截止时间：2026年12月10日。"):
+            with self.subTest(text=text):
+                self.assertEqual(cutoff([text], "2026-11-01", "企业扶持申报通知"), "2026-12-10")
+
+    def test_required_online_and_paper_deadlines_use_the_first_cutoff(self):
+        self.assertEqual(cutoff(["网上申报截止时间：2026年12月10日。",
+                                 "纸质申报材料受理截止时间：2026年12月12日。"], "2026-11-01"),
+                         "2026-12-10")
+
+    def test_review_date_in_same_sentence_does_not_hide_application_deadline(self):
+        self.assertEqual(cutoff(["申报截止时间为2026年12月10日，项目审核截止时间为2026年12月20日。"],
+                                "2026-11-01"), "2026-12-10")
+
+    def test_explicit_batch_deadline_takes_precedence_over_long_term_acceptance(self):
+        self.assertEqual(cutoff(["项目常年受理。", "本批申报截止时间为2026年12月10日。"],
+                                "2026-11-01"), "2026-12-10")
+
+    def test_month_end_and_cross_year_dates(self):
+        for text, published, expected in (
+                ("项目征集时间为2024年12月-2025年3月底。", "2025-03-17", "2025-03-31"),
+                ("报名截止至2024年2月底。", "2024-01-01", "2024-02-29"),
+                ("申报时间：2026年12月20日至1月10日。", "2026-12-01", "2027-01-10")):
+            with self.subTest(text=text):
+                self.assertEqual(cutoff([text], published), expected)
+
+    def test_invalid_or_yearless_dates_without_publication_are_unknown(self):
+        for text in ("报名截止时间为2026年2月30日。", "申报截止时间为12月10日。"):
+            with self.subTest(text=text):
+                self.assertFalse(cutoff([text], ""))
+
+    def test_deadline_heading_and_split_inline_text_are_kept_together(self):
+        row, = self.entries("项目申报通知", "<p>网上申报时间：</p>"
+                            "<p><span>2026</span><b>年12月</b><span>1日</span>至"
+                            "<b>2026年12月</b><span>10</span>日</p>")
+        self.assertEqual(row.values["申报截止时间"], "2026-12-10")
+
+    def test_table_deadline_is_read_with_its_column_header(self):
+        row, = self.entries("项目申报通知", "<p>项目申报安排如下：</p><table>"
+                            "<tr><th>专项名称</th><th>网上申报时间</th><th>执行期限</th></tr>"
+                            "<tr><td>智慧水网</td><td>11月30日至12月29日</td>"
+                            "<td>2027年1月1日至2028年12月31日</td></tr></table>")
+        self.assertEqual(row.values["申报截止时间"], "2026-12-29")
+
+    def test_policy_effective_dates_do_not_fill_application_deadline(self):
+        body = "<p>本办法自2026年12月23日起施行，有效期至2031年12月22日。</p>"
+        for today, expected in (("2026-12-04", None), ("2026-12-23", "有效"),
+                                ("2031-12-22", "有效"), ("2031-12-23", "结束")):
+            with self.subTest(today=today):
+                row, = self.entries("关于印发平台建设管理办法的通知", body, today=today)
+                self.assertFalse(row.values["申报截止时间"])
+                self.assertEqual(row.values["政策有效性"], expected)
+
+    def test_effective_duration_uses_the_last_day_before_anniversary(self):
+        row, = self.entries("项目管理办法", "<p>本办法自2025年1月1日起施行，有效期2年。</p>",
+                            today="2027-01-01")
+        self.assertFalse(row.values["申报截止时间"])
+        self.assertEqual(row.values["政策有效性"], "结束")
+
+    def test_explicit_policy_period_does_not_become_application_deadline(self):
+        row, = self.entries("融资支持实施办法", "<p>1、起止时间</p>"
+                            "<p>2023年7月10日至2024年6月30日。期间符合条件的贷款计入额度。</p>")
+        self.assertFalse(row.values["申报截止时间"])
+        self.assertEqual(row.values["政策有效性"], "结束")
+
+    def test_expired_application_is_emitted_and_deadline_day_is_inclusive(self):
+        body = "<p>申报截止时间为2026年12月4日。</p>"
+        for today, expected in (("2026-12-04", "有效"), ("2026-12-05", "结束")):
+            with self.subTest(today=today):
+                row, = self.entries("项目申报通知", body, today=today)
+                self.assertEqual(row.values["政策有效性"], expected)
+
+    def test_long_term_acceptance_and_policy_effect_are_separate(self):
+        for body, deadline in (("申报长期受理。", "长期"), ("本办法长期有效。", "")):
+            with self.subTest(body=body):
+                row, = self.entries("创业扶持政策", f"<p>{body}</p>")
+                self.assertEqual(row.values["申报截止时间"], deadline)
+                self.assertEqual(row.values["政策有效性"], "有效")
+
+    def test_non_policy_titles_are_rejected_in_listing_and_direct_parsing(self):
+        titles = ["高新技术企业认定政策专题培训成功举办", "喜报｜企业在创业大赛中斩获佳绩",
+                  "第四届海聚英才创新创业大赛选拔赛顺利举办", "湖南大学开通挑战杯专区",
+                  "关于上海市2026年度关键技术研发计划项目立项的通知",
+                  "关于下达2026年度第一批科技金融保费补贴经费的通知",
+                  "关于公布2026年度专项资金拟支持项目名单的通知",
+                  "文化创意产业扶持实施意见（征求意见稿）征求公众意见的公告",
+                  "普陀区举行女性创新创业大赛决赛", "创青春创新创业大赛颁奖仪式举行",
+                  "关于废止企业创建管理办法的通知"]
+        for title in titles:
+            with self.subTest(title=title):
+                for kind in ("application", "guidance", "talent"):
+                    self.assertFalse(self.collector.matches(title, {"type": kind}))
+                self.assertEqual(self.entries(title, "<p>有关事项如下。</p>"), [])
+
+    def test_real_policy_and_application_titles_are_retained(self):
+        for title, kind in (("关于组织申报重点研发计划项目的通知", "application"),
+                            ("2026全国颠覆性技术创新大赛项目公开征集通知", "application"),
+                            ("关于印发科技金融扶持管理办法的通知", "guidance"),
+                            ("关于开展创业培训补贴申领工作的通知", "talent"),
+                            ("关于举办创新创业大赛决赛的通知", "application"),
+                            ("关于开展高新技术企业认定工作的通知", "application")):
+            with self.subTest(title=title):
+                self.assertTrue(self.collector.matches(title, {"type": kind}))
+                self.assertEqual(len(self.entries(title, "<p>有关申报事项如下。</p>")), 1)
+
+    def test_financial_eligibility_thresholds_are_not_grants(self):
+        for text in ("企业上年度营业收入不超过2亿元，研发费用不低于50万元，占比不低于5%。",
+                     "申请资助的企业应具备研发设备原值不低于300万元的条件。",
+                     "企业技术中心认定要求：研发费用不低于150万元，研发占比不低于3%。",
+                     "认定条件：拥有注册资本不少于100万元，研发投入不低于200万元。"):
+            with self.subTest(text=text):
+                self.assertEqual(extract_fund_tags([text]), "")
+
+    def test_grant_terms_keep_caps_rates_and_eligible_cost_basis(self):
+        for text in ("对符合条件的企业给予最高不超过50万元的补助",
+                     "按企业实际研发费用的30%给予补贴，最高不超过50万元",
+                     "项目资助标准为每项40万元",
+                     "补贴比例不超过企业实际研发费用的30%",
+                     "给予符合条件的创业团队最长12个月免租支持",
+                     "对入选企业给予一次性奖励20万元"):
+            with self.subTest(text=text):
+                self.assertEqual(extract_fund_tags([text + "。"]), text)
+
+    def test_negative_grants_and_budget_totals_are_not_benefits(self):
+        for text in ("本项目不予资助50万元以上的设备购置。", "不再给予企业30万元奖励。",
+                     "项目经费总额1065万元，首批拨款260万元。", "资助项目总金额6500万元。",
+                     "评价不合格的，给予不超过6个月的限期整改。",
+                     "支持承办赛事总奖金额超过100万元且达到25场以上的电竞场馆运营方。",
+                     "鼓励国际合作，要求访问期限不少于6个月。"):
+            with self.subTest(text=text):
+                self.assertEqual(extract_fund_tags([text]), "")
+
+    def test_amount_can_follow_a_benefit_across_a_comma(self):
+        text = "给予一等奖项目天使基金资助，金额30-50万"
+        self.assertEqual(extract_fund_tags([text + "。"]), text)
+
+    def test_eligibility_and_grant_in_same_sentence_do_not_mix(self):
+        result = extract_fund_tags(["申报企业营业收入不超过2亿元，研发费用不低于50万元，"
+                                    "给予入选企业最高30万元资助。"])
+        self.assertIn("30万元", result)
+        self.assertNotIn("2亿元", result)
+        self.assertNotIn("50万元", result)
+
+    def test_amounts_split_across_inline_elements_and_table_headers(self):
+        row, = self.entries("创业大赛报名通知", "<p>给予一等奖项目最高<span>30</span>万元资助。</p>"
+                            "<table><tr><th>对象</th><th>补贴标准</th><th>营收要求</th></tr>"
+                            "<tr><td>初创企业</td><td>20万元</td><td>不超过2亿元</td></tr></table>")
+        self.assertIn("30万元", row.values["资助金额/力度"])
+        self.assertIn("20万元", row.values["资助金额/力度"])
+        self.assertNotIn("2亿元", row.values["资助金额/力度"])
+
+    def test_all_supported_tiers_are_preserved(self):
+        clauses = [f"对第{i}类企业给予最高{i}万元资助" for i in range(1, 7)]
+        self.assertEqual(extract_fund_tags(["；".join(clauses)]), "；".join(clauses))
+
+    def test_cloud_feed_rejects_results_and_preserves_expired_policy(self):
+        self.ctx.heartbeat, self.ctx.emit = Mock(), Mock()
+        self.collector.http = {"source_hosts": {"shanghai_policies": []}}
+        items = [{"name": title, "code": str(index), "publishTime": "2026-11-01",
+                  "content": "<p>申报截止时间为2026年11月30日。</p>"}
+                 for index, title in enumerate(("创业大赛颁奖仪式举行", "项目立项的通知", "科技企业项目申报通知"))]
+        payload = json.dumps({"data": {"respData": {"dataList": items}}}).encode()
+        with patch.object(self.collector, "fetch", return_value=payload), \
+             patch("app.collectors.policies.local_date", return_value="2026-12-04"):
+            self.collector.collect_ssme_cloud({"url": "https://shpolicy.ssme.sh.gov.cn/test", "max_pages": 1,
+                                               "categories": ["申报通知"], "areas": ["上海市"]})
+        self.ctx.emit.assert_called_once()
+        self.assertEqual(self.ctx.emit.call_args.args[0].values["政策有效性"], "结束")
+
+
+class PolicyPersistence(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db = Database(Path(directory.name) / "policies.sqlite3")
+        self.db.initialize()
+        self.addCleanup(self.db.engine.dispose)
+
+    def test_recollection_updates_expired_status_and_keeps_manual_field_locks(self):
+        db = self.db
+        ctx = SimpleNamespace(db=db, config=db.config["sources"]["shanghai_policies"], options={})
+        collector = PolicyCollector(ctx)
+        raw = ('<meta charset="utf-8"><h1 class="title-info">企业扶持申报通知</h1>'
+               '<article class="wp_articlecontent"><p>申报截止日期为2026年12月4日。</p>'
+               '<p>给予入选企业最高30万元补贴。</p></article>').encode()
+        for today in ("2026-12-04", "2026-12-05"):
+            with patch("app.collectors.policies.local_date", return_value=today):
+                row, = collector.entries("https://kjy.ecnu.edu.cn/test/page.htm", raw, "2026-11-01")
+            with db.write() as conn:
+                upsert_entry(conn, "shanghai_policies", row)
+                table = records["policies"]
+                if today == "2026-12-04":
+                    stored = conn.execute(select(table)).mappings().one()
+                    conn.execute(table.update().values(values=stored["values"] | {"资助金额/力度": "人工核定20万元"},
+                                                       locked_fields=["资助金额/力度"]))
+        with db.engine.connect() as conn:
+            stored = conn.execute(select(records["policies"])).mappings().one()
+            self.assertEqual(stored["values"]["政策有效性"], "结束")
+            self.assertEqual(stored["values"]["资助金额/力度"], "人工核定20万元")
+
+    def test_cached_report_is_rejected_even_when_previously_stored(self):
+        url = "https://kjy.ecnu.edu.cn/report/page.htm"
+        title = "喜报｜企业在创新创业大赛斩获佳绩"
+        raw = (f'<meta charset="utf-8"><h1 class="title-info">{title}</h1>'
+               '<article class="wp_articlecontent"><p>获奖新闻内容。</p></article>').encode()
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", Entry("policies", url, {"政策名称": title}, url,
+                                                         evidence_date="2026-11-01"))
+            conn.execute(snapshots.insert().values(source_id="shanghai_policies", url=url,
+                         request_key=digest(url), content_hash=digest(raw.decode()), content_type="text/html",
+                         http_status=200, fetched_at=now(), last_seen_at=now(), content_gzip=gzip.compress(raw)))
+        ctx = SimpleNamespace(db=self.db, config=self.db.config["sources"]["shanghai_policies"],
+                              source_id="shanghai_policies", options={}, heartbeat=Mock(), emit=Mock(), log=Mock())
+        collector = PolicyCollector(ctx)
+        with patch.object(collector, "fetch", side_effect=AssertionError("不应请求网络")):
+            collector.replay()
+        ctx.emit.assert_not_called()
