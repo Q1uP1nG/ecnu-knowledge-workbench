@@ -10,20 +10,21 @@ from urllib.parse import quote, urlparse, urlsplit
 from bs4 import BeautifulSoup
 from sqlalchemy import select
 
-from ..attachments import original_path
+from ..attachments import Original, clean_filename, original_path
 from ..db import attachments, policy_keys, records
 from ..network import host_allowed
-from ..policy_documents import document_lines, is_policy_document
+from ..policy_documents import document_lines, is_policy_document, reflow_pdf
 from ..policy_identity import is_policy_navigation, own_document_number, policy_aliases
+from ..policy_ocr import recognize_image, recognize_pdf_page
 from ..store import Entry, local_date
-from .base import clean, text_of
+from .base import clean, link, text_of
 from .notices import NoticeCollector, notice_date
 
-AMOUNT = re.compile(r"\d[\d,]*(?:\.\d+)?(?:\s*[-~—至]\s*\d+(?:\.\d+)?)?\s*(?:亿元|万元|元|万|[%％]|个月)")
+AMOUNT = re.compile(r"\d[\d,]*(?:\.\d+)?(?:\s*[-~—至]\s*\d+(?:\.\d+)?)?\s*(?:亿元|万元|元|万(?![家名人个项户所次件])|[%％]|个月)")
 BENEFIT = re.compile(
     r"给予|可获|享受|扶持|资助|补助|补贴|奖励|奖金|贴息|免租|减免|报销|申领|"
     r"予以.{0,10}(?:支持|资助|补贴|奖励)|"
-    r"支持(?:额|经费|标准|强度|资金)|(?:资金|财政|经费)支持|资金兑付|"
+    r"支持(?:额|经费|标准|强度|资金)|(?:资金|财政|经费)支持|资金兑付|立项资金|"
     r"(?:每家企业|每个团队)每年使用额度"
 )
 FUND_THRESHOLD = re.compile(
@@ -33,12 +34,17 @@ FUND_THRESHOLD = re.compile(
 )
 DEADLINE = re.compile(
     r"(?:申报|申请|报名|填报|申领|征集|参赛|受理).{0,35}(?:截止|截至|时间|日期|期限|起止|开放|前提交|前报送|止)|"
+    r"(?:提交|报送)(?:申报|申请|报名)材料(?:的)?(?:时间|日期|期限)|"
     r"(?:于|在).{0,30}前.{0,10}(?:(?:提交|报送).{0,12}(?:申报|申请|报名)|完成.{0,8}(?:申报|申请|报名))|"
     r"评价系统.{0,35}开放"
 )
 TIME_CUTOFF = re.compile(
     r"(?<!\d)(?:(20\d{2})\s*[-./年]\s*)?(\d{1,2})\s*[-./月]\s*"
     r"(?:(\d{1,2})(?:日|号)?|(底|末))(?!\d)"
+)
+ANNUAL_APPLICATION = re.compile(
+    r"(20\d{2})\s*年?\s*(?:至|到|[-—–])\s*(20\d{2})\s*年\s*[，,]?\s*"
+    r"每年\s*((?:(?:提交|报送)(?:申报|申请|报名)材料|(?:申报|申请|报名|受理))[^。；;，,]*)"
 )
 NON_POLICY = re.compile(
     r"政策月报|入选名单|遴选结果|拟认定|拟入库|拟支持|拟立项|名单公示|公布.{0,30}(?:名单|结果)|"
@@ -209,8 +215,20 @@ def dates_in(text, published):
 
 def cutoff(lines, published, title=""):
     dates = []
+    annual_deadlines = []
+    today = local_date()
     long_term = False
     for index, line in enumerate(lines):
+        for annual in ANNUAL_APPLICATION.finditer(line):
+            first_year, last_year = map(int, annual.group(1, 2))
+            window = annual[3]
+            if first_year <= last_year and (stamps := dates_in(window, f"{first_year}-01-01")):
+                explicit_cutoff = len(stamps) == 1 and re.search(r"截止|截至|日\s*(?:前|为止)", window)
+                if (len(stamps) == 2 or explicit_cutoff) and stamps[-1][:4] == str(first_year):
+                    for year in range(first_year, last_year + 1):
+                        if stamp := _safe_date(year, stamps[-1][5:7], stamps[-1][8:10]):
+                            annual_deadlines.append(stamp)
+        line = ANNUAL_APPLICATION.sub("", line)
         for sentence in re.split(r"[。；;]", line):
             if re.match(r"\s*(?:各区|各县|各投促中心)", sentence) or "转报" in sentence:
                 continue
@@ -243,6 +261,9 @@ def cutoff(lines, published, title=""):
                 ):
                     continue
                 dates.append(stamps[-1])
+    if annual_deadlines:
+        eligible = [stamp for stamp in (*dates, *annual_deadlines) if stamp >= today]
+        return min(eligible) if eligible else max((*dates, *annual_deadlines))
     return min(dates, default="长期" if long_term else "")
 
 
@@ -304,7 +325,7 @@ def policy_validity(lines, published, expiry):
                     end = stamps[0]
             if re.search(r"本(?:政策|办法|意见|措施|指引|细则|规定).{0,12}长期有效", clause):
                 long_term = True
-    if (end and end < today) or (expiry and expiry != "长期" and expiry < today):
+    if (end and end < today) or (not end and expiry and expiry != "长期" and expiry < today):
         return "结束"
     if (start and start > today) or (published and published > today):
         return None
@@ -319,7 +340,8 @@ def extract_support_tags(lines, title=""):
         r"^(?:[\u4e00-\u9fff]{0,16})?(?:(?:支持|申报|申请|参赛|扶持|资助|申领)(?:对象|范围|条件|要求)|"
         r"适用范围|企业参评要求|申报(?:企业|单位|主体)应具备的条件)[：:为]?"
     )
-    stop = re.compile(r"(?:申报|申请|报名|提交)(?:时间|日期|流程|方式|程序|材料)|联系方式|管理部门|资助标准|扶持方式")
+    stop = re.compile(r"(?:申报|申请|报名|提交)(?:时间|日期|流程|方式|程序|材料)|联系方式|管理部门|资助标准|扶持方式|"
+                      r"奖励政策|激励政策|赛程安排|参与方式|咨询电话|组织架构")
     excluded = re.compile(r"不适用|不予支持|不支持|不属于.{0,8}(?:对象|范围)|排除对象")
     candidates = []
     for index, line in enumerate(lines):
@@ -523,6 +545,58 @@ def build_summary(raw_summary, lines, title):
     return (core or title).strip()
 
 
+APPLICATION_REQUIREMENT = re.compile(
+    r"^(?:(?:项目|企业|单位|资金|专项)?(?:申报|申请|认定|参赛|参评|申领)(?:企业|单位|主体)?"
+    r"(?:应具备的|基本)?(?:条件|资格|指标要求|要求)|(?:基本|资格)条件|指标要求)"
+    r"(?:(?:及|和|与)?指标要求)?\s*(?:[：:]\s*|$)"
+)
+APPLICATION_SECTION_END = re.compile(
+    r"^(?:(?:申报|申请|报名|提交|受理|认定)(?:时间|流程|程序|方式|材料)|"
+    r"联系方式|咨询电话|资助标准|扶持方式|支持内容|奖励政策|其他事项|申报附件|附件清单)"
+)
+
+
+def application_requirements(lines):
+    sections = []
+    current = None
+    level = None
+    for line in lines:
+        next_level, heading = policy_heading(line)
+        if match := APPLICATION_REQUIREMENT.match(heading):
+            current = []
+            sections.append((match[0].rstrip("：: "), current))
+            level = next_level
+            if detail := heading[match.end():].strip():
+                current.append(detail)
+            continue
+        if current is not None and (APPLICATION_SECTION_END.match(heading) or
+                                    next_level is not None and next_level <= (level if level is not None else 1)):
+            current = None
+        if current is not None:
+            current.append(line)
+            continue
+        for sentence in re.split(r"(?<=。)", heading):
+            if re.match(r"^(?:申报|申请)(?:企业|单位|主体)(?:应|须|需)", sentence) and re.search(
+                r"(?:不低于|不少于|不超过|达到|满)\s*\d|\d+(?:\.\d+)?(?:分|%|％|年)(?:及)?(?:以上|以下)", sentence
+            ):
+                sections.append(("", [sentence]))
+    return "\n".join(dict.fromkeys(
+        (f"{label}：\n" if label else "") + "\n".join(items) for label, items in sections if items
+    ))
+
+
+def referenced_requirements(lines, originals):
+    numbers = set(re.findall(r"(?:申报条件|指标要求).{0,16}?(?:详见|见)\s*附件\s*([0-9一二三四五六七八九十]+)",
+                             "\n".join(lines)))
+    if len(numbers) != 1:
+        return None, ""
+    number = numbers.pop()
+    candidates = [item for item in originals if item.role == "policy_attachment"
+                  and re.match(rf"^附件\s*{number}(?![0-9一二三四五六七八九十])", item.filename)
+                  and item.filename.lower().endswith((".pdf", ".docx"))]
+    return (candidates[0] if len(candidates) == 1 else None), f"原文注明详见附件{number}。"
+
+
 def cloud_response(raw):
     payload = json.loads(raw)
     data = payload.get("data") if isinstance(payload, dict) else None
@@ -532,6 +606,50 @@ def cloud_response(raw):
     return info | {"dataList": info.get("dataList") or []}
 
 
+def policy_images(url, article, title):
+    images = {}
+    for node in article.select("img[src],img[data-src]"):
+        target = link(url, node.get("data-src") or node.get("src"))
+        if not target or re.search(r"logo|icon|qrcode|qr_code|share|avatar", urlsplit(target).path, re.I):
+            continue
+        width, height = str(node.get("width") or ""), str(node.get("height") or "")
+        if width.isdigit() and int(width) < 300 or height.isdigit() and int(height) < 150:
+            continue
+        extension = re.search(r"\.(?:png|jpe?g|gif|webp)$", urlsplit(target).path, re.I)
+        filename = clean_filename(f"{title}-正文图片-{len(images) + 1}" + (extension[0] if extension else ".png"))
+        images.setdefault(target, Original("page_image", target, filename))
+    return tuple(images.values())
+
+
+def ocr_document_lines(results):
+    pieces = []
+    for _, result in results:
+        lines = list(result.lines)
+        labels = set()
+        for index, line in enumerate(lines):
+            if not re.fullmatch(r"资金\s*\d+(?:\.\d+)?\s*(?:亿元|万元|元)", line):
+                continue
+            adjacent = {i for i in (index - 1, index + 1) if 0 <= i < len(lines) and lines[i] == "立项资金"}
+            tier = (index > 0 and re.match(r"^[A-Z]档[：:]", lines[index - 1])
+                    and "立项资金" in lines[max(0, index - 5):index])
+            if adjacent or tier:
+                lines[index] = "立项" + line
+                labels.update(adjacent)
+        pieces.extend(line for index, line in enumerate(lines) if index not in labels)
+    return reflow_pdf("\n".join(pieces))
+
+
+def ocr_original(url, title, lines, results):
+    metrics = "".join(f"<li>{escape(name)}：平均置信度 {result.confidence:.1%}，最低 {result.minimum_confidence:.1%}</li>"
+                      for name, result in results)
+    raw_text = "\n\n".join(f"{name}\n" + "\n".join(result.lines) for name, result in results)
+    content = (f'<html><head><meta charset="utf-8"><title>{escape(title)} OCR识别结果</title></head><body>'
+               '<p>OCR识别结果待人工核对，金额、日期和资格条件请对照关联原件。</p>'
+               f'<ul>{metrics}</ul><h2>识别原始行</h2><pre>{escape(raw_text)}</pre>'
+               f'<h2>整理后的正文</h2><pre>{escape(chr(10).join(lines))}</pre></body></html>').encode()
+    return Original("policy_ocr", url, clean_filename(f"{title}-OCR识别结果.html"), content)
+
+
 
 class PolicyCollector(NoticeCollector):
     cap_option = "max_policies"
@@ -539,34 +657,81 @@ class PolicyCollector(NoticeCollector):
 
     def collect(self):
         self._document_pages = {}
+        self._requirement_pages = {}
         super().collect()
         cloud_cfg = self.config.get("ssme_cloud") or {}
         if not self.options.get("replay_cache") and cloud_cfg.get("enabled"):
             self.collect_ssme_cloud(cloud_cfg)
         self.reparse_documents()
+        for url, (entry, attachment, note) in self._requirement_pages.items():
+            self.ctx.heartbeat()
+            archived = self.archived_document(attachment)
+            if archived is None:
+                continue
+            try:
+                details = application_requirements(document_lines(*archived))
+            except ValueError as exc:
+                self.ctx.log("warning", f"申报条件附件无法解析：{exc}", url)
+                continue
+            if details:
+                summary = entry.values["政策摘要"].replace(note, details, 1)
+                originals = tuple(replace(item, fetchable=False) for item in entry.attachments)
+                self.ctx.emit(replace(entry, values=entry.values | {"政策摘要": summary},
+                                      attachments=originals, policy_document_update=True))
 
     def reparse_documents(self):
         for url, (raw, published, metadata, originals, title) in tuple(self._document_pages.items()):
             self.ctx.heartbeat()
             candidates = [item for item in originals[1:] if is_policy_document(item.filename, title)]
-            if len(candidates) != 1:
+            if len(candidates) > 1:
                 continue
-            original = candidates[0]
-            with self.ctx.db.engine.connect() as conn:
-                rows = conn.execute(select(attachments.c.relative_path, attachments.c.filename)
-                    .join(records["policies"], records["policies"].c.id == attachments.c.record_id)
-                    .where(attachments.c.kind == "policies", attachments.c.role == "policy_attachment",
-                           attachments.c.source_url == original.url, attachments.c.fetch_status == "downloaded",
-                           records["policies"].c.source_id == self.ctx.source_id)).all()
-            if not rows:
-                continue
-            path = original_path(self.ctx.db, rows[0].relative_path)
-            if path is None:
-                continue
+            config = self.config.get("ocr") or {}
+            enabled = config.get("enabled", True)
+            results = []
+
+            def scan_page(path, index):
+                self.ctx.log("info", f"开始本地 OCR · PDF 第 {index + 1} 页", url)
+                result = recognize_pdf_page(path, index, heartbeat=self.ctx.heartbeat,
+                                            min_confidence=float(config.get("min_confidence", 0.8)))
+                results.append((f"第 {index + 1} 页", result))
+                return result.lines
+
             try:
-                lines = document_lines(path, rows[0].filename)
+                if candidates:
+                    original = candidates[0]
+                    archived = self.archived_document(original)
+                    if archived is None:
+                        continue
+                    path, filename = archived
+                    lines = document_lines(path, filename, ocr=scan_page if enabled else None,
+                                           max_ocr_pages=int(config.get("max_pdf_pages", 20)))
+                elif enabled:
+                    images = [item for item in originals[1:] if item.role == "page_image"]
+                    if not images:
+                        continue
+                    if len(images) > int(config.get("max_images", 20)):
+                        raise ValueError("正文图片超过 OCR 数量上限，保留待补全文")
+                    for image in images:
+                        self.ctx.heartbeat()
+                        archived = self.archived_document(image)
+                        if archived is None:
+                            raise ValueError("正文图片尚未完整归档，保留待补全文")
+                        self.ctx.log("info", f"开始本地 OCR · {image.filename}", url)
+                        result = recognize_image(archived[0], heartbeat=self.ctx.heartbeat,
+                                                 min_confidence=float(config.get("min_confidence", 0.8)))
+                        if result is not None:
+                            results.append((image.filename, result))
+                    if not results:
+                        raise ValueError("正文图片未识别到足够文字，保留待补全文")
+                    lines = ocr_document_lines(results)
+                else:
+                    continue
                 for entry in self.entries(url, raw, published, metadata=metadata, document_text=lines):
                     archived = tuple(replace(item, fetchable=False) for item in entry.attachments)
+                    if results:
+                        archived = (*archived, ocr_original(url, title, lines, results))
+                        entry = replace(entry, values=entry.values | {"状态": "OCR待核对"})
+                        self.ctx.log("info", f"本地 OCR 补全 {len(results)} 页或图片，提取结果待核对", url)
                     table = records["policies"]
                     with self.ctx.db.engine.connect() as conn:
                         target = conn.scalar(select(table.c.id).where(table.c.unique_key == entry.key))
@@ -576,7 +741,19 @@ class PolicyCollector(NoticeCollector):
                         self.ctx.log("warning", "附件文号或正文与旧记录重复，仅补全当前来源，保留全部条目和原件供核对", url)
                     self.ctx.emit(replace(entry, attachments=archived, policy_document_update=True))
             except ValueError as exc:
-                self.ctx.log("warning", str(exc), original.url)
+                self.ctx.log("warning", str(exc), url)
+
+    def archived_document(self, original):
+        with self.ctx.db.engine.connect() as conn:
+            row = conn.execute(select(attachments.c.relative_path, attachments.c.filename)
+                .join(records["policies"], records["policies"].c.id == attachments.c.record_id)
+                .where(attachments.c.kind == "policies", attachments.c.role == original.role,
+                       attachments.c.source_url == original.url, attachments.c.fetch_status == "downloaded",
+                       records["policies"].c.source_id == self.ctx.source_id)
+                .order_by(attachments.c.fetched_at.desc(), attachments.c.id.desc()).limit(1)).first()
+        if row is not None and (path := original_path(self.ctx.db, row.relative_path)):
+            return path, row.filename
+        return None
 
     def _resolve_ssme_page(self, orig_url, fallback_url, allowed_hosts):
         if not orig_url:
@@ -775,7 +952,7 @@ class PolicyCollector(NoticeCollector):
         title, article, published, originals = self.parts(url, raw, listing_date)
         article = article.select_one(".news_text") or article
         lines = document_text or policy_lines(article)
-        if not lines:
+        if not lines and not article.find("img"):
             return
         title = resolve_title(title, article, lines)
         if title in GENERIC_TITLES or NON_POLICY.search(title) or EXCLUDE_TOPICS.search(title):
@@ -815,26 +992,42 @@ class PolicyCollector(NoticeCollector):
             outline_article = BeautifulSoup("<div>" + "".join(f"<p>{escape(line)}</p>" for line in lines) + "</div>", "lxml").div
         outline, raw_summary = policy_outline(outline_article, lines)
         summary = build_summary(raw_summary, lines, title)
-        attachment_only = not document_text and not any(len(line) >= 30 and not re.search(r"\.(?:pdf|docx?|xlsx?)$", line, re.I)
-                                  for line in lines) and (len(originals) > 1 or article.find("img"))
+        images = policy_images(url, article, title) if not document_text else ()
+        introduction_only = (len(lines) <= 2 and bool(images) and
+                             bool(re.search(r"〔20\d{2}〕\d+号.{0,35}(?:公开发布|正式实施|正式施行)",
+                                            "".join(lines))))
+        attachment_only = not document_text and (
+            introduction_only or not any(len(line) >= 30 and not re.search(r"\.(?:pdf|docx?|xlsx?)$", line, re.I)
+                                         for line in lines) and (len(originals) > 1 or article.find("img")))
         if attachment_only:
-            summary = "正文见原文图片或附件，待补充核对政策内容。"
+            if not introduction_only:
+                summary = "正文见原文图片或附件，待补充核对政策内容。"
+            if (self.config.get("ocr") or {}).get("enabled", True):
+                if len(images) <= int((self.config.get("ocr") or {}).get("max_images", 20)):
+                    originals = (*originals, *images)
+                else:
+                    self.ctx.log("warning", "正文图片超过 OCR 数量上限，保留待补全文", url)
         pointer_pattern = re.compile(r"详情请点击官网|原文请见|详情请见")
         pointer_only = any(pointer_pattern.search(line) for line in lines) and not any(
             len(line) >= 30 and line != title and not pointer_pattern.search(line) for line in lines
         )
         if pointer_only:
             summary = "此页仅提供原文链接，需核对链接中的政策正文。"
+        attachment, note = referenced_requirements(lines, originals)
+        if not (attachment_only or pointer_only):
+            details = "\n".join(filter(None, (application_requirements(lines), note)))
+            if details:
+                summary += f"\n\n申报条件指标要求：\n{details}"
         if attachment_only and hasattr(self, "_document_pages"):
             self._document_pages[url] = (raw, listing_date, metadata, originals, title)
         kind = policy_type(title)
-        names = [x.filename for x in originals[1:]]
+        names = [x.filename for x in originals[1:] if x.role == "policy_attachment"]
         names += [a.get_text(" ", strip=True) + "（小程序）"
                   for a in article.select("a[data-miniprogram-path]") if a.get_text(strip=True)]
         if not names and any("扫码下载附件" in line for line in lines):
             names.append("见原文附件清单（二维码）")
 
-        yield Entry("policies", url, {
+        entry = Entry("policies", url, {
             "政策名称": title, "政策类型": kind, "发布部门": department, "所属区域": region,
             "政策摘要": summary, "支持对象": support_text,
             "资助金额/力度": fund_text, "政策发布时间": published,
@@ -844,3 +1037,6 @@ class PolicyCollector(NoticeCollector):
             "文件信息": f"{originals[0].filename}（HTML，{len(raw)} 字节）",
             "上传人": "公开来源采集", "状态": "待补全文" if attachment_only or pointer_only else "已采集",
         }, url, evidence_date=published, attachments=originals, aliases=policy_aliases(url, title, lines, published))
+        if not document_text and not (attachment_only or pointer_only) and attachment and hasattr(self, "_requirement_pages"):
+            self._requirement_pages[url] = (entry, attachment, note)
+        yield entry

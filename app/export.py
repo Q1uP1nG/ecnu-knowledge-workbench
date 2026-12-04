@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.parse import quote
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
@@ -12,6 +13,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.hyperlink import Hyperlink
 from sqlalchemy import func, select
 
 from .attachments import clean_filename, original_path
@@ -32,6 +34,15 @@ MAX_DATA_ROW_HEIGHT = 66
 FACULTY_UNIT_COLUMN = "关联院系"
 WIDE_FIELDS = LONG_FIELDS | {"研究方向关键词", "技术领域关键词", "成果简介"}
 WIDE_CHARACTERS = re.compile(r"[\u2e80-\uffef\U00020000-\U0003ffff]")
+POLICY_FILES = "政策原件与附件"
+POLICY_FILE_COLUMNS = ("记录编号", "政策名称", "文件名称", "用途", "状态", "包内文件", "原始入口", "说明")
+POLICY_FILE_ROLES = {
+    "page_html": "政策原文", "policy_attachment": "政策附件",
+    "manual_upload": "手动归档", "attachment_hint": "附件线索",
+}
+POLICY_FILE_STATUSES = {"downloaded": "已打包", "manual": "已打包", "failed": "未取得",
+                        "link_only": "仅有入口", "no_attachment": "无归档记录"}
+ZIP_MEMBER_LIMIT = 240
 
 
 def export_records(conn, kind, review, *, filters=()):
@@ -108,10 +119,36 @@ def export_cell(value, strict, affected, key):
     return encoded[:65400].decode("utf-16-le", errors="ignore") + TRUNCATION_NOTE
 
 
-def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, compact=False, filters=()):
+def policy_file_index(workbook, manifest):
+    sheet = workbook.create_sheet(POLICY_FILES)
+    widths = dict(enumerate((16, 46, 38, 16, 16, 22, 22, 38), 1))
+    write_row(sheet, 1, POLICY_FILE_COLUMNS, header=True)
+    index = {}
+    for target, item in enumerate((item for item in manifest if item["库"] == POLICY), 2):
+        index.setdefault(item["编号"], target)
+        url = item["来源"] or ""
+        has_url = url.startswith(("https://", "http://"))
+        write_row(sheet, target, (item["编号"], item["标题"], item["文件名"],
+                  POLICY_FILE_ROLES.get(item["种类"], item["种类"]), POLICY_FILE_STATUSES.get(item["状态"], item["状态"]),
+                  "打开包内文件" if item["包内"] else None, "查看原始入口" if has_url else None, item["原因"]), widths=widths)
+        for column, link in ((6, quote(item["包内"]) if item["包内"] else ""), (7, url if has_url else "")):
+            if link:
+                cell = sheet.cell(target, column)
+                cell.hyperlink = link
+                cell.style = "Hyperlink"
+    sheet.freeze_panes = "C2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for column, width in widths.items():
+        sheet.column_dimensions[get_column_letter(column)].width = width
+    return index
+
+
+def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, compact=False, filters=(),
+               policy_manifest=None):
     workbook = Workbook()
     workbook.remove(workbook.active)
     affected = set()
+    original_index = policy_file_index(workbook, policy_manifest) if policy_manifest is not None else {}
     for sheet_name, kinds in GROUPS.items():
         if compact and kinds_filter is not None:
             kinds = tuple(kind for kind in kinds if kind in kinds_filter)
@@ -127,10 +164,14 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
         row_index = 1
         for kind in kinds:
             fields = column_names(kind)
+            paired = kind == "policies" and policy_manifest is not None
+            if paired:
+                extra = ("记录编号", "原件与附件")
+                widths.update({len(fields) + 1: 16, len(fields) + 2: 22})
             if sheet_name == RESEARCH:
                 write_row(sheet, row_index, [SPECS[kind].label] + [""] * (len(fields) - 1), section=True)
                 row_index += 1
-            write_row(sheet, row_index, fields, header=True)
+            write_row(sheet, row_index, fields + extra if paired else fields, header=True)
             if template:
                 spec = SPECS[kind]
                 for index, field in enumerate(fields, 1):
@@ -165,7 +206,14 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
                         if kind == "faculty":
                             entry = entry | {FACULTY_UNIT_COLUMN: row["linked_unit"]}
                         values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
+                        if paired:
+                            code = row["record_code"] or f'{row["id"]:04d}'
+                            values.extend((code, "查看原件与附件"))
                         write_row(sheet, row_index, values, widths=widths)
+                        if paired:
+                            cell = sheet.cell(row_index, len(values))
+                            cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'{POLICY_FILES}'!A{original_index[code]}")
+                            cell.style = "Hyperlink"
                         url = row["source_url"] or ""
                         if kind == "policies" and url.startswith(("https://", "http://")):
                             cell = sheet.cell(row_index, fields.index("来源") + 1)
@@ -176,6 +224,8 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
             sheet.auto_filter.ref = sheet.dimensions
         for i, width in widths.items():
             sheet.column_dimensions[get_column_letter(i)].width = width
+    if policy_manifest is not None:
+        workbook.move_sheet(POLICY_FILES, offset=len(workbook.sheetnames) - 1)
     workbook.save(target)
     return len(affected)
 
@@ -225,18 +275,22 @@ def json_lines(db, kinds, review):
         yield from iter_json(conn, kinds, review)
 
 
-def bundle_file(db, review, strict=False, *, school=False):
+def bundle_file(db, review, strict=False, *, scope="all"):
     with NamedTemporaryFile(suffix=".zip", delete=False) as temporary:
         output = Path(temporary.name)
     try:
         with TemporaryDirectory() as folder, db.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
             workbook = Path(folder) / "knowledge.xlsx"
-            kinds = SCHOOL_KINDS if school else tuple(SPECS)
-            truncated = save_excel(conn, review, workbook, strict, kinds_filter=kinds)
+            school = scope == "school"
+            policies = scope == "policies"
+            kinds = ("policies",) if policies else SCHOOL_KINDS if school else tuple(SPECS)
             with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
-                archive.write(workbook, SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME)
                 manifest = archive_originals(db, conn, archive, review, kinds=kinds)
+                truncated = save_excel(conn, review, workbook, strict, kinds_filter=kinds, compact=policies,
+                                       policy_manifest=manifest if "policies" in kinds else None)
+                name = EXCEL_NAMES["policies"] if policies else SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME
+                archive.write(workbook, name)
                 if school:
                     archive.writestr("院系与采集覆盖.csv", school_coverage_csv(conn, review))
                     archive.writestr("论文院系关联.csv", school_paper_links_csv(conn, review))
@@ -246,7 +300,7 @@ def bundle_file(db, review, strict=False, *, school=False):
                             full_records.write(line.encode("utf-8"))
                 headers = {"库": "知识库", "编号": "记录编号", "标题": "记录标题", "种类": "原件类型",
                            "状态": "取得状态", "包内": "包内相对路径", "来源": "原始URL", "原因": "失败原因",
-                           "sha256": "SHA256", "类型": "MIME", "字节": "字节数"}
+                           "sha256": "SHA256", "类型": "MIME", "字节": "字节数", "文件名": "文件名"}
                 buffer = BytesIO()
                 with TextIOWrapper(buffer, encoding="utf-8-sig", newline="") as csv_stream:
                     writer = csv.writer(csv_stream)
@@ -257,7 +311,7 @@ def bundle_file(db, review, strict=False, *, school=False):
                     archive.writestr("manifest.csv", buffer.getvalue())
                 totals = dict(Counter(item["状态"] for item in manifest))
                 archive.writestr("manifest.json", json.dumps({
-                    "范围": "school" if school else "all", "审核条件": review or "all", "截断记录数": truncated,
+                    "范围": scope, "审核条件": review or "all", "截断记录数": truncated,
                     "取得状态汇总": totals, "原件": manifest,
                 }, ensure_ascii=False, indent=2))
         return output, truncated
@@ -272,6 +326,15 @@ def csv_value(value):
     return value
 
 
+def archive_member_path(group, label, file_id, filename):
+    label = label.encode("utf-8")[:90].decode("utf-8", errors="ignore").rstrip(" .")
+    prefix = f"attachments/{group}/{label}/{file_id:04d}_"
+    name = Path(clean_filename(filename))
+    budget = ZIP_MEMBER_LIMIT - len((prefix + name.suffix).encode("utf-8"))
+    stem = name.stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip(" .")
+    return f"{prefix}{stem}{name.suffix}"
+
+
 def archive_originals(db, conn, archive, review, *, kinds):
     manifest = []
     for kind in kinds:
@@ -282,28 +345,35 @@ def archive_originals(db, conn, archive, review, *, kinds):
             relevant = relevant.where(table.c.review_status == review)
         by_record = defaultdict(list)
         for file in conn.execute(relevant.order_by(attachments.c.id)).mappings():
+            if kind == "policies" and (file["role"] in {"page_image", "policy_ocr"}
+                                       or (file["mime_type"] or "").lower().startswith("image/")):
+                continue
             by_record[file["record_id"]].append(file)
         group = f"{spec.sheet}_{spec.label}" if spec.sheet == RESEARCH else spec.sheet
         for row in export_records(conn, kind, review):
             title = row["values"].get(spec.title) or ""
             code = row["record_code"] or f'{row["id"]:04d}'
+            base = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",
+                    "包内": "", "来源": row["source_url"], "原因": "", "sha256": "", "类型": "", "字节": "", "文件名": ""}
             for file in by_record.get(row["id"]) or [None]:
-                item = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",
-                        "包内": "", "来源": row["source_url"], "原因": "", "sha256": "", "类型": "", "字节": ""}
+                item = base.copy()
                 if file:
                     item.update({"种类": file["role"], "状态": file["fetch_status"], "来源": file["source_url"],
                                  "原因": file["error_message"] or "", "sha256": file["sha256"] or "",
-                                 "类型": file["mime_type"] or "", "字节": file["size_bytes"] or ""})
+                                 "类型": file["mime_type"] or "", "字节": file["size_bytes"] or "", "文件名": file["filename"]})
                     if file["fetch_status"] in {"downloaded", "manual"}:
                         path = original_path(db, file["relative_path"])
                         if path:
-                            label = clean_filename(f"{code}_{title}")
-                            arc = f'attachments/{group}/{label}/{file["id"]:04d}_{file["filename"]}'
+                            label = clean_filename(code if kind == "policies" else f"{code}_{title}")
+                            arc = archive_member_path(group, label, file["id"], file["filename"])
                             archive.write(path, arc)
                             item["包内"] = arc
                         else:
                             item.update({"状态": "failed", "原因": "本地原件文件缺失"})
                 manifest.append(item)
+            if kind == "policies" and re.search(r"（(?:小程序|二维码)）", row["values"].get("政策附件") or ""):
+                manifest.append(base | {"种类": "attachment_hint", "状态": "link_only", "文件名": "见政策附件栏",
+                                        "原因": "原文通过小程序或二维码提供附件，请查看原始入口。"})
     return manifest
 
 

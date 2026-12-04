@@ -34,6 +34,27 @@ class PolicyExtraction(unittest.TestCase):
                 self.assertFalse(row.values["申报截止时间"])
                 self.assertIsNone(row.values["政策有效性"])
 
+    def test_summary_includes_all_eligibility_sections_even_with_a_separate_audience(self):
+        row, = self.entries("上海市企业技术中心申报通知", """
+            <h2>一、支持对象</h2><p>在本市依法开展生产经营活动的科技企业。</p>
+            <h2>二、申报企业应具备的条件</h2>
+            <p>（一）基本条件</p><p>1.企业注册满三年，且信用良好。</p>
+            <p>（二）指标要求</p><p>1.研发费用不低于1000万元且占主营收入的3%以上。</p>
+            <p>2.研发人员不少于60人，知识产权不少于6件。</p>
+            <h2>三、申报流程</h2><p>申报企业须按评价方法自评得分达到60分及以上。</p>
+            <p>申报材料上传不得超过5MB。</p>""")
+        summary = row.values["政策摘要"]
+        self.assertIn("申报条件指标要求", summary)
+        for threshold in ("注册满三年", "1000万元", "3%以上", "60人", "6件", "60分"):
+            self.assertIn(threshold, summary)
+        self.assertNotIn("5MB", summary)
+        self.assertNotIn("1000万元", row.values["资助金额/力度"])
+
+    def test_summary_keeps_a_reference_to_unavailable_requirements(self):
+        row, = self.entries("普陀区企业技术中心申报通知",
+                            "<p>请符合申报条件和指标要求（详见附件1）的企业按要求提交申报材料。</p>")
+        self.assertIn("申报条件指标要求：\n原文注明详见附件1。", row.values["政策摘要"])
+
     def test_application_deadline_is_independent_of_project_completion_and_effective_end(self):
         lines = ["项目申报时间：2025年8月11日-2025年9月11日（16:30系统关闭）。",
                  "项目应于2026年12月31日前完成建设且提交验收申请。",

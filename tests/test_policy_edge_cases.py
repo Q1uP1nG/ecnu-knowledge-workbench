@@ -104,6 +104,25 @@ class PolicyEdgeCases(unittest.TestCase):
         lines = ["网上申报时间：2026年12月1日至2026年12月10日，纸质材料申报截止时间为2026年12月12日。"]
         self.assertEqual(cutoff(lines, "2026-11-01", "项目申报指南"), "2026-12-10")
 
+    def test_annual_application_window_does_not_reuse_the_publication_year(self):
+        lines = ["三、申报时间", "（一）2026年提交申报材料时间为本通知印发之日起至2026年5月31日。",
+                 "（二）2027年至2030年，每年提交申报材料时间为1月1日至3月31日。",
+                 "本通知有效期为2026年1月1日至2030年12月31日。"]
+        for today, deadline, validity in (("2026-04-09", "2026-05-31", "有效"),
+                                          ("2026-12-04", "2027-03-31", "有效"),
+                                          ("2030-04-01", "2030-03-31", "有效"),
+                                          ("2031-01-01", "2030-03-31", "结束")):
+            with self.subTest(today=today), patch("app.collectors.policies.local_date", return_value=today):
+                self.assertEqual(cutoff(lines, "2026-04-08"), deadline)
+                self.assertEqual(policy_validity(lines, "2026-04-08", deadline), validity)
+
+    def test_annual_application_handles_single_cutoff_and_an_inline_first_window(self):
+        with patch("app.collectors.policies.local_date", return_value="2026-12-04"):
+            self.assertEqual(cutoff(["2027年至2030年，每年申报截止时间为3月31日。"], "2026-04-08"), "2027-03-31")
+            self.assertEqual(cutoff(["2027年至2030年，每年提交申报材料时间为1月1日至3月31日，"
+                                     "首次申报截止时间为2026年12月20日。"], "2026-04-08"), "2026-12-20")
+            self.assertEqual(cutoff(["2027年至2030年，每年申报开始时间为1月1日。"], "2026-04-08"), "")
+
     def test_formal_implementation_date_is_explicit_evidence(self):
         with patch("app.collectors.policies.local_date", return_value="2026-12-04"):
             self.assertEqual(policy_validity(["本政策已公开发布，并于2025年1月1日正式实施。"], "2025-01-13", ""), "有效")

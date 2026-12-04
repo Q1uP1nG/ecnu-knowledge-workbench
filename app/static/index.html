@@ -6,7 +6,7 @@
   <title>华东师大科技园｜知识库工作台</title>
   <link rel="stylesheet" href="/static/style.css?v=audit-fixes">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=audit-fixes"></script>
+  <script type="module" src="/static/workbench.js?v=zip-native-download"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -625,7 +625,7 @@
                 <input class="sr-only" type="radio" name="export-format" v-model="exportFormat" value="bundle" aria-labelledby="export-zip-title" aria-describedby="export-zip-summary">
                 <span class="export-format-content">
                   <strong id="export-zip-title">ZIP 交付包</strong><span class="format-extension">.zip</span>
-                  <span id="export-zip-summary" class="format-summary">打包交付工作簿及采集原件。</span>
+                  <span id="export-zip-summary" class="format-summary">打包工作簿与已归档文件。先解压，再打开包内 Excel。</span>
                 </span>
               </label>
               <label class="export-format">
@@ -638,7 +638,7 @@
             </div>
             <div class="export-filter-row">
               <label v-if="exportFormat === 'bundle'" class="inline-field">导出范围
-                <select v-model="exportScope"><option value="all">全库（4 张表）</option><option value="school">仅学校侧（科研成果库）</option></select>
+                <select v-model="exportScope"><option value="all">全库</option><option value="policies">仅扶持政策</option><option value="school">仅学校侧（科研成果库）</option></select>
               </label>
               <label v-else class="inline-field">导出范围
                 <select :value="exportFormat === 'xlsx' ? excelKind : exportKind" @change="exportFormat === 'xlsx' ? excelKind = $event.target.value : exportKind = $event.target.value">

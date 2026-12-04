@@ -443,6 +443,11 @@ sources:
     page_limit: 5
     full_page_limit: 10
     stale_after_days: 730
+    ocr:
+      enabled: true
+      max_images: 20
+      max_pdf_pages: 20
+      min_confidence: 0.8
     ssme_cloud:
       enabled: true
       url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc

@@ -1,4 +1,4 @@
-import { api, downloadFile, jsonResponse } from "../api.js";
+import { downloadBundle, downloadFile, jsonResponse } from "../api.js?v=zip-native-download";
 
 export default {
   data() {
@@ -54,7 +54,7 @@ export default {
         if (path === "xlsx" || path === "bundle") {
           if (!currentList && this.strictExport) filters.strict = "true";
         }
-        const truncated = await downloadFile("export/" + path, filters);
+        const truncated = path === "bundle" ? await downloadBundle(filters) : await downloadFile("export/" + path, filters);
         if (truncated) {
           const kind = filters.kind || "all";
           const count = this.recordCount(truncated, kind) + (kind === "papers" ? "论文" : "记录");

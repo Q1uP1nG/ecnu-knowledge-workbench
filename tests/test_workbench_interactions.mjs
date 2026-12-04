@@ -662,14 +662,20 @@ test("unit search reveals a matching descendant and clearing keeps the original 
 test("download prevents duplicate requests and strict mode applies only to Excel and ZIP", async t => {
   const state = makeWorkbench();
   Object.assign(state, { strictExport: true, exportReview: "approved", excelKind: "papers", exportScope: "school" });
-  let clicks = 0;
-  globalThis.document = { createElement: () => ({ click() { clicks++; } }) };
+  const links = [];
+  globalThis.document = { createElement: () => ({ click() { links.push(this.href); } }) };
   t.mock.method(globalThis, "setTimeout", callback => { callback(); });
   const requests = [];
   let reply;
-  globalThis.fetch = url => new Promise(resolve => {
-    requests.push(url);
-    reply = () => resolve(new Response("file"));
+  globalThis.fetch = (url, init) => new Promise(resolve => {
+    requests.push([url, init?.method || "GET"]);
+    reply = () => {
+      if (url.includes("/bundle/prepare?")) {
+        const prepared = Response.json({ download_url: "/api/export/bundle/download/token", truncated: 0 });
+        prepared.blob = () => assert.fail("ZIP must use the native download");
+        resolve(prepared);
+      } else resolve(new Response("file"));
+    };
   });
   for (const path of ["xlsx", "bundle", "jsonl/papers"]) {
     const before = requests.length;
@@ -682,11 +688,12 @@ test("download prevents duplicate requests and strict mode applies only to Excel
     assert.equal(state.downloading.export, false);
   }
   assert.deepEqual(requests, [
-    "/api/export/xlsx?review=approved&kind=papers&strict=true",
-    "/api/export/bundle?review=approved&scope=school&strict=true",
-    "/api/export/jsonl/papers?review=approved",
+    ["/api/export/xlsx?review=approved&kind=papers&strict=true", "GET"],
+    ["/api/export/bundle/prepare?review=approved&scope=school&strict=true", "POST"],
+    ["/api/export/jsonl/papers?review=approved", "GET"],
   ]);
-  assert.equal(clicks, 3);
+  assert.equal(links.length, 3);
+  assert.equal(links[1], "/api/export/bundle/download/token");
   assert.equal(state.error, "");
 });
 

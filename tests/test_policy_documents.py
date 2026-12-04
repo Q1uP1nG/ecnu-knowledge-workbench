@@ -67,6 +67,23 @@ class PolicyDocuments(TestCase):
         return (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1>'
                 f'<div class="wp_articlecontent"><a href="https://kjy.ecnu.edu.cn/policy.pdf">{name}</a></div>').encode()
 
+    def test_referenced_eligibility_attachment_adds_thresholds_to_summary(self):
+        raw = (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1>'
+               '<article class="wp_articlecontent">'
+               '<p>请符合申报条件和指标要求（详见附件1）的单位按要求及时申报。</p>'
+               '<p>申报截止时间为2025年12月20日。</p>'
+               '<a href="/eligibility.pdf">附件1.pdf</a></article>').encode()
+        pdf = policy_pdf(["（一）基本条件", "1、在本市依法登记并且正常生产经营的企业，信用记录良好。",
+                          "（二）指标要求", "1、企业上一年度研究开发费用不低于150万元，且占上一年度主营业务收入的比例不低于3%。",
+                          "2、企业上一年度研究开发人员不低于25人。"])
+        result = self.run_policy(raw=raw, data=pdf, download_attachments=True)
+        values = self.values()
+        self.assertEqual(result["failed"], 0, result)
+        self.assertIn("研发人员不低于25人", values["政策摘要"].replace("研究开发人员", "研发人员"))
+        self.assertIn("不低于3%", values["政策摘要"])
+        self.assertEqual(values["申报截止时间"], "2025-12-20")
+        self.assertFalse(values["资助金额/力度"])
+
     def run_policy(self, raw=None, data=None, dry_run=False, published="2025-08-11", **options):
         raw = self.page() if raw is None else raw
         data = self.pdf if data is None else data

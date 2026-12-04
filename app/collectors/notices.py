@@ -36,14 +36,14 @@ def url_date(url):
     return ""
 
 
-def first_nonempty(soup, selector):
+def first_nonempty(soup, selector, *, allow_images=False):
     for part in selector.split(","):
         css = part.strip()
         if not css:
             continue
         for node in soup.select(css):
             text = text_of(node)
-            if text and not text.startswith(("本区域包含", "无障碍")) and text not in SKIP_TITLES:
+            if (text or allow_images and node.find("img")) and not text.startswith(("本区域包含", "无障碍")) and text not in SKIP_TITLES:
                 return node
     return None
 
@@ -204,10 +204,11 @@ class NoticeCollector(BaseCollector):
         title = clean(title_node.get_text()) if title_node is not None else ""
         if not title and soup.title:
             title = re.split(r"[-_|]", text_of(soup.title))[0].strip()
-        article = first_nonempty(soup, selectors["article"])
-        if article is None or not text_of(article):
+        allow_images = self.record_kinds == ("policies",)
+        article = first_nonempty(soup, selectors["article"], allow_images=allow_images)
+        if article is None or not text_of(article) and not (allow_images and article.find("img")):
             article = next((s for s in soup.select("section") if len(text_of(s)) > 150), None)
-        if not title or article is None or not text_of(article):
+        if not title or article is None or not text_of(article) and not (allow_images and article.find("img")):
             raise ValueError("未命中有标题和正文的详情页")
         for node in article.select("script, style, iframe, noscript"):
             node.decompose()
@@ -283,7 +284,7 @@ class NoticeCollector(BaseCollector):
                         listing_dates.setdefault(target, published)
             else:
                 title = text_of(first_nonempty(page, selectors["title"]))
-                if first_nonempty(page, selectors["article"]) is not None and (
+                if first_nonempty(page, selectors["article"], allow_images=self.record_kinds == ("policies",)) is not None and (
                     url in record_dates or any(self.matches(title, item) for _, item in candidates)
                 ):
                     details[url] = raw

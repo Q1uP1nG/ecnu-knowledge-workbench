@@ -7,6 +7,13 @@ from zipfile import BadZipFile, ZipFile
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
+from .errors import Cancelled
+
+
+PDF_DRAW_OBJECT = {b"Do", b"INLINE IMAGE"}
+PDF_PAINT = PDF_DRAW_OBJECT | {b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"}
+PDF_TEXT = {b"Tj", b"TJ", b"'", b'"'}
+
 
 def is_policy_document(filename, title):
     if Path(filename).suffix.lower() not in {".pdf", ".docx"}:
@@ -28,9 +35,11 @@ def reflow_pdf(text):
     result = []
     boundary = re.compile(r"^(?:第[一二三四五六七八九十百\d]+[章条]|[（(][一二三四五六七八九十\d]+[）)]|"
                           r"[一二三四五六七八九十\d]+[、.．]|[\u4e00-\u9fff]{1,12}〔20\d{2}〕\d+号$|"
-                          r"20\d{2}年\d{1,2}月\d{1,2}日$)")
+                          r"20\d{2}年\d{1,2}月\d{1,2}日$|[A-Z]档[：:])")
     standalone = re.compile(r"^(?:上海市|普陀区|中共).{0,60}(?:委员会|财政局|人民政府办公厅(?:文件)?|管理办法|行动方案|实施细则)$")
     heading = re.compile(r"^第[一二三四五六七八九十百\d]+[章条](?:[（(][^）)]{1,30}[）)]|.{1,20})?$")
+    label = re.compile(r"^(?:(?:支持|扶持|资助|补贴|申报|申请|报名|参赛)(?:对象|范围|条件|要求|标准|时间|方式)|"
+                       r"适用范围|基本条件|指标要求|申报截止时间|奖励政策|激励政策|赛程安排|赛道设置|组织架构|参与方式|咨询电话)[：:]?$")
     for raw in text.splitlines():
         line = raw.strip()
         if not line or re.fullmatch(r"[-—－–]+\s*\d+\s*[-—－–]+", line):
@@ -42,6 +51,7 @@ def reflow_pdf(text):
         if (result and not re.search(r"[。；;：:!?！？.]$", result[-1])
                 and not boundary.search(line) and not standalone.fullmatch(line)
                 and not boundary.fullmatch(result[-1]) and not standalone.fullmatch(result[-1])
+                and not label.fullmatch(line) and not label.fullmatch(result[-1])
                 and not heading.fullmatch(result[-1])):
             result[-1] += line
         else:
@@ -49,7 +59,7 @@ def reflow_pdf(text):
     return result
 
 
-def document_lines(path, filename):
+def document_lines(path, filename, *, ocr=None, max_ocr_pages=20):
     try:
         if path.stat().st_size > 50 * 1024 * 1024:
             raise ValueError("政策附件超过解析大小上限")
@@ -60,13 +70,23 @@ def document_lines(path, filename):
                     raise ValueError("加密政策附件需人工核对")
                 if len(reader.pages) > 100:
                     raise ValueError("政策附件超过解析页数上限")
-                pages, length, stream_size = [], 0, 0
-                for page in reader.pages:
+                pages, length, stream_size, ocr_pages = [], 0, 0, 0
+                for index, page in enumerate(reader.pages):
                     contents = page.get_contents()
-                    stream_size += len(contents.get_data()) if contents is not None else 0
+                    page_size = len(contents.get_data()) if contents is not None else 0
+                    stream_size += page_size
                     if stream_size > 32 * 1024 * 1024:
                         raise ValueError("政策附件解码内容超过解析上限")
                     text = page.extract_text() or ""
+                    needs_ocr = False
+                    if ocr is not None and page_size and len(re.sub(r"\s+", "", text)) < 80:
+                        operators = PDF_DRAW_OBJECT if text.strip() else PDF_PAINT if text else PDF_PAINT | PDF_TEXT
+                        needs_ocr = any(operator in operators for _, operator in contents.operations)
+                    if needs_ocr:
+                        ocr_pages += 1
+                        if ocr_pages > max_ocr_pages:
+                            raise ValueError("扫描页超过 OCR 页数上限，保留待补全文")
+                        text = "\n".join(ocr(path, index))
                     length += len(text)
                     if length > 500_000:
                         raise ValueError("政策附件文本超过解析上限")
@@ -83,6 +103,8 @@ def document_lines(path, filename):
             lines = [re.sub(r"\s+", " ", line) for line in lines if line]
         else:
             raise ValueError("暂不支持此政策附件格式")
+    except Cancelled:
+        raise
     except (PyPdfError, BadZipFile, KeyError, ElementTree.ParseError, OSError, RuntimeError) as exc:
         raise ValueError(f"政策附件无法解析（{type(exc).__name__}）") from exc
     if len("".join(lines)) < 80:
