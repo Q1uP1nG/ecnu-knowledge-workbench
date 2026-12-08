@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 from sqlalchemy import func, select
 
 from ..attachments import Original
-from ..db import digest, faculty_profile_checks, logs, now, org, records, runs, snapshots, tombstones
+from ..db import digest, faculty_keyword_states, faculty_profile_checks, logs, now, org, records, runs, snapshots, tombstones
 from ..errors import Cancelled
 from ..store import FACULTY_DETAIL_FIELDS, Entry, Unit, append_notes, descendants, norm, sync_units, units
 from .base import BaseCollector, FetchError, clean, link, preferred, public_url, text_of
@@ -264,6 +264,33 @@ def split_keyword_terms(text):
 
 def keyword_key(term):
     return " ".join(unicodedata.normalize("NFKC", term).casefold().split())
+
+
+BIOGRAPHICAL_KEYWORD = re.compile(
+    r"(?:(?:(?:文学|理学|工学|法学|教育学|医学|管理学|经济学|历史学|哲学|农学|艺术学)"
+    r")?(?:博士|硕士|学士)|(?:博士|硕士)生导师|博导|硕导|(?:讲席|特聘|副|助理)?教授|"
+    r"(?:高级|青年|副|助理)?研究员|讲师|博士后)"
+)
+TOPIC_FRAGMENT = re.compile(r"^(?:[a-z0-9][a-z0-9 &/+.-]*-(?:based|driven)?|optimization|analysis|modeling|研究|方法)$", re.I)
+
+
+def is_biographical_keyword(term):
+    return bool(BIOGRAPHICAL_KEYWORD.fullmatch(keyword_key(term)))
+
+
+def is_research_keyword(term):
+    return not (is_biographical_keyword(term) or TOPIC_FRAGMENT.fullmatch(keyword_key(term)))
+
+
+def clean_faculty_keywords(value, name, *, model_output=False):
+    if not isinstance(value, str):
+        return value
+    terms = list(split_keyword_terms(value))
+    name_key = keyword_key(name or "")
+    drop_name = model_output or len(name_key) >= 3 or any(is_biographical_keyword(term) for term in terms)
+    keep = [term.strip() for term in terms if is_research_keyword(term)
+            and not (drop_name and name_key and keyword_key(term) == name_key)]
+    return (",".join(filter(None, keep)) or None) if len(keep) != len(terms) else value
 
 
 def is_generated_research_detail(text):
@@ -1196,8 +1223,13 @@ class FacultyCollector(BaseCollector):
             return set()
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="microseconds")
         with self.ctx.db.engine.connect() as conn:
-            return set(conn.scalars(select(faculty_profile_checks.c.profile_key).where(
-                faculty_profile_checks.c.profile_key.in_(keys), faculty_profile_checks.c.checked_at > cutoff)))
+            query = select(faculty_profile_checks.c.profile_key).where(
+                faculty_profile_checks.c.profile_key.in_(keys), faculty_profile_checks.c.checked_at > cutoff)
+            if getattr(self.ctx, "keyword_model", None):
+                query = query.where(~select(faculty_keyword_states.c.faculty_id).where(
+                    faculty_keyword_states.c.faculty_id == faculty_profile_checks.c.faculty_id,
+                    faculty_keyword_states.c.pending.is_(True)).exists())
+            return set(conn.scalars(query))
 
     def profiles(self, unit, items, *, department=False, batch=None, campus_only=False):
         if batch is None:

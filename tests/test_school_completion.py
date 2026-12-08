@@ -36,6 +36,11 @@ from app.schema import POLICY, SPECS
 from app.store import Entry, Unit, sync_units, units, upsert_entry
 
 
+def bulk_targets(client, kind, *ids):
+    rows = [client.get(f"/api/records/{kind}/{ident}").json() for ident in ids]
+    return [{key: row[key] for key in ("id", "created_at", "updated_at")} for row in rows]
+
+
 class SchoolCompletion(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -899,7 +904,8 @@ class SchoolCompletion(unittest.TestCase):
               TestClient(create_app(self.path)) as client):
             model.return_value.enrich.side_effect = draft
             self.assertIsNone(client.get("/api/enrich/papers/jobs/current").json())
-            self.assertEqual(client.post("/api/enrich/papers/jobs", json={"ids": [chosen]}).status_code, 202)
+            self.assertEqual(client.post("/api/enrich/papers/jobs",
+                                         json={"targets": bulk_targets(client, "papers", chosen)}).status_code, 202)
             result = self.wait_paper_task(client, lambda job: job["status"] == "succeeded")
             self.assertEqual((result["total"], result["processed"], result["updated"]), (1, 1, 1))
             response = client.post("/api/enrich/papers/jobs", json={"filtered": True, "review": "approved", "q": " 专题% "})
@@ -935,7 +941,8 @@ class SchoolCompletion(unittest.TestCase):
         app = create_app(self.path)
         with patch("app.enrich.LLMEnricher") as model, TestClient(app) as client:
             model.return_value.enrich.side_effect = draft
-            response = client.post("/api/enrich/papers/jobs", json={"ids": [first, second]})
+            targets = bulk_targets(client, "papers", first, second)
+            response = client.post("/api/enrich/papers/jobs", json={"targets": targets})
             self.assertEqual(response.status_code, 202, response.text)
             job_id = response.json()["id"]
             try:
@@ -944,12 +951,12 @@ class SchoolCompletion(unittest.TestCase):
                 self.add_paper("模型请求期间并行录入")
                 progress = fresh_client.get("/api/enrich/papers/jobs/current").json()
                 self.assertEqual((progress["id"], progress["status"], progress["processed"]), (job_id, "running", 0))
-                duplicate = fresh_client.post("/api/enrich/papers/jobs", json={"ids": [second]})
+                duplicate = fresh_client.post("/api/enrich/papers/jobs", json={"targets": targets[1:]})
                 self.assertEqual(duplicate.status_code, 409)
                 self.assertIn("已有", duplicate.json()["detail"])
                 stopped = fresh_client.post(f"/api/enrich/papers/jobs/{job_id}/stop")
                 self.assertEqual((stopped.status_code, stopped.json()["status"]), (202, "cancelling"))
-                self.assertEqual(client.post("/api/enrich/papers/jobs", json={"ids": [second]}).status_code, 409)
+                self.assertEqual(client.post("/api/enrich/papers/jobs", json={"targets": targets[1:]}).status_code, 409)
             finally:
                 release.set()
             result = self.wait_paper_task(client, lambda job: job["status"] == "cancelled")
@@ -966,7 +973,7 @@ class SchoolCompletion(unittest.TestCase):
             for scope in ({}, {"ids": []}, {"filtered": True, "ids": [record_id]}, {"ids": [-1]}):
                 self.assertEqual(client.post("/api/enrich/papers/jobs", json=scope).status_code, 422)
             model.assert_not_called()
-            response = client.post("/api/enrich/papers/jobs", json={"ids": [record_id]})
+            response = client.post("/api/enrich/papers/jobs", json={"targets": bulk_targets(client, "papers", record_id)})
             self.assertEqual(response.status_code, 422)
             self.assertIn("LLM_API_KEY", response.json()["detail"])
             self.assertIsNone(client.get("/api/enrich/papers/jobs/current").json())
@@ -1073,7 +1080,8 @@ class SchoolCompletion(unittest.TestCase):
             self.assertEqual(client.get("/api/units/999999/counts").status_code, 404)
             self.assertEqual(client.get("/api/records/papers", params={"unit_id": 999999}).json()["total"], 0)
             response = client.post("/api/records/papers/batch-review", json={
-                "ids": [children["papers"], outside["papers"]], "unit_id": parent, "target": "ignored",
+                "targets": bulk_targets(client, "papers", children["papers"], outside["papers"]),
+                "unit_id": parent, "target": "ignored",
             })
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json(), {"updated": 1})

@@ -5,12 +5,13 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 import yaml
 from sqlalchemy import (
     JSON, Boolean, CheckConstraint, Column, ForeignKey, Index, Integer, LargeBinary, MetaData,
-    String, Table, Text, UniqueConstraint, case, create_engine, event, select, update,
+    String, Table, Text, UniqueConstraint, case, create_engine, event, func, select, update,
 )
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import URL
@@ -22,6 +23,28 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config" / "sources.yaml"
 metadata = MetaData()
 
+@contextmanager
+def detached_sqlite(path):
+    """Copy a quiescent SQLite database without opening the original WAL index."""
+    path = Path(path).resolve(strict=True)
+    with TemporaryDirectory() as folder:
+        target = Path(folder) / path.name
+        copies = []
+        for suffix in ("", "-wal"):
+            source = path.with_name(path.name + suffix)
+            if suffix and not source.exists():
+                continue
+            copy = target.with_name(target.name + suffix)
+            copyfile(source, copy)
+            copies.append((source, copy))
+        for source, copy in copies:
+            with source.open("rb") as original, copy.open("rb") as replica:
+                if hashlib.file_digest(original, "sha256").digest() != hashlib.file_digest(replica, "sha256").digest():
+                    raise ValueError("复制期间数据库发生变动，请暂停写入后重试")
+        if len(copies) == 1 and path.with_name(path.name + "-wal").exists():
+            raise ValueError("复制期间数据库新增 WAL，请暂停写入后重试")
+        yield target
+
 
 def paper_keys_need_cascade(conn):
     return any(row[2] == "kb_papers" and row[6] != "CASCADE"
@@ -30,7 +53,7 @@ def paper_keys_need_cascade(conn):
 def research_schema_needs_migration(execute):
     return (any(not list(execute(f"PRAGMA table_info({table})")) for table in (
                 "paper_doi_conflicts", "faculty_profile_checks", "research_link_overrides",
-                "paper_source_authors", "patent_revoked_keys", "patent_publications")) or
+                "paper_source_authors", "patent_revoked_keys", "patent_publications", "faculty_keyword_states")) or
             "basis" not in {row[1] for row in execute("PRAGMA table_info(paper_org_units)")} or
             not {"org_unit_basis", "number_key"} <= {row[1] for row in execute("PRAGMA table_info(kb_patents)")})
 
@@ -143,10 +166,12 @@ research_refresh = Table("research_refresh", metadata,
 
 def request_refresh(conn, *, retry=False):
     table = research_refresh
-    stmt = insert(table).values(id=1, requested=1, status="pending")
+    stmt = insert(table).values(id=1, requested=1, status="pending",
+                               results={"_retry_generation": 1} if retry else {})
     changes = {"requested": table.c.requested + 1}
     if retry:
         changes["status"] = case((table.c.status == "running", "running"), else_="pending")
+        changes["results"] = func.json_set(table.c.results, "$._retry_generation", table.c.requested + 1)
     conn.execute(stmt.on_conflict_do_update(index_elements=["id"], set_=changes))
 
 
@@ -256,6 +281,11 @@ faculty_profile_checks = Table("faculty_profile_checks", metadata,
     Column("checked_at", String, nullable=False),
 )
 faculty_people = Table("faculty_people", metadata, Column("id", Integer, primary_key=True))
+faculty_keyword_states = Table("faculty_keyword_states", metadata,
+    Column("faculty_id", ForeignKey("kb_faculty.id", ondelete="CASCADE"), primary_key=True),
+    Column("completed_hash", String),
+    Column("pending", Boolean, nullable=False, default=False),
+)
 faculty_person_profiles = Table("faculty_person_profiles", metadata,
     Column("faculty_id", ForeignKey("kb_faculty.id", ondelete="CASCADE"), primary_key=True),
     Column("person_id", ForeignKey("faculty_people.id", ondelete="CASCADE"), nullable=False, index=True),

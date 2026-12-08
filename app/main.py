@@ -121,9 +121,16 @@ class RunForm(BaseModel):
     replay_cache: bool = False
 
 
+class BulkTarget(BaseModel):
+    id: int = Field(gt=0)
+    created_at: str = Field(min_length=1, max_length=80)
+    updated_at: str = Field(min_length=1, max_length=80)
+
+
 class BulkReviewForm(BaseModel):
     target: str
     ids: list[int] | None = Field(default=None, max_length=5000)
+    targets: list[BulkTarget] | None = Field(default=None, min_length=1, max_length=5000)
     filtered: bool = False
     q: str = ""
     review: str | None = None
@@ -147,6 +154,7 @@ class EnrichForm(BaseModel):
 
 class PaperEnrichmentForm(BaseModel):
     ids: list[int] | None = Field(default=None, max_length=5000)
+    targets: list[BulkTarget] | None = Field(default=None, min_length=1, max_length=5000)
     filtered: bool = False
     q: str = ""
     review: str | None = None
@@ -541,9 +549,10 @@ def create_app(db_path=None):
         ensure_kind(kind)
         if form.target not in {"approved", "ignored"}:
             raise ValueError("批量操作支持通过或忽略")
-        if form.filtered == bool(form.ids) or form.ids is not None and (not form.ids or any(v <= 0 for v in form.ids)):
+        if form.ids is not None or form.filtered == bool(form.targets):
             raise ValueError("请选择记录或明确使用当前筛选条件")
-        return {"updated": batch_review(app.state.db, kind, form.target, ids=form.ids,
+        return {"updated": batch_review(app.state.db, kind, form.target,
+                    targets=[target.model_dump() for target in form.targets] if form.targets else None,
                     query=form.q.strip(), review=filter_review(form.review), unit_scope=form.unit_scope,
                     profile_state=form.profile_state, core_problem_state=form.core_problem_state, unit_id=form.unit_id,
                     year_from=form.year_from, year_to=form.year_to, link_review=form.link_review)}
@@ -554,10 +563,11 @@ def create_app(db_path=None):
 
     @app.post("/api/enrich/papers/jobs", status_code=202)
     def start_paper_enrichment(form: PaperEnrichmentForm):
-        if form.filtered == (form.ids is not None) or form.ids is not None and (
-                not form.ids or any(record_id <= 0 for record_id in form.ids)):
+        if form.ids is not None or form.filtered == bool(form.targets):
             raise ValueError("请选择论文或明确使用当前筛选条件")
-        return app.state.paper_enrichment.start(ids=form.ids, query=form.q.strip(), review=filter_review(form.review),
+        return app.state.paper_enrichment.start(
+                                                targets=[target.model_dump() for target in form.targets] if form.targets else None,
+                                                query=form.q.strip(), review=filter_review(form.review),
                                                 core_problem_state=form.core_problem_state, unit_id=form.unit_id,
                                                 year_from=form.year_from, year_to=form.year_to,
                                                 link_review=form.link_review)

@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .collectors.faculty import balanced_brackets, is_campus_url, is_generated_research_detail, keyword_key
+from .collectors.faculty import balanced_brackets, is_campus_url, is_generated_research_detail, is_research_keyword, keyword_key
 
 
 MODEL = "deepseek-flash"
@@ -32,7 +32,6 @@ BARE_LINK = re.compile(
     r"(?<![\w.])(?:[a-z][a-z0-9-]*\.)+(?:edu\.cn|com|org|net|cn|io|edu)"
     r"(?=[:/\s)\]。；，,]|$)(?::\d+)?(?:/[^\s；。，、]+)?", re.I,
 )
-FRAGMENT = re.compile(r"^(?:[a-z0-9][a-z0-9 &/+.-]*-(?:based|driven)?|optimization|analysis|modeling|研究|方法)$", re.I)
 RETRY_STATUS = {429, 500, 502, 503, 504}
 NAME_CONTEXT = r"(?:(?<=我叫)|(?<=本人)|(?<=姓名[:：])|(?<=教授)|(?<=老师)|(?<=博士))"
 WORKS_PROMPT = (
@@ -119,7 +118,7 @@ def validate_topics(source_fields, content, *, maximum=12, minimum=1):
                 or REDACTED in term or balanced_brackets(term) != term):
             continue
         key = keyword_key(term)
-        if not FRAGMENT.fullmatch(key):
+        if is_research_keyword(term):
             accepted.setdefault(key, term)
     return serialize_keyword_terms(accepted.values()) if len(accepted) >= minimum else None
 

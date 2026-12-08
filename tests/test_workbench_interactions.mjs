@@ -160,11 +160,12 @@ test("bulk review and paper enrichment send the scope displayed at confirmation"
 
   const faculty = makeWorkbench("faculty");
   faculty.selectAllMatches = false;
-  faculty.selectedRecords = [17];
+  const chosen = { id: 17, created_at: "created", updated_at: "updated" };
+  faculty.selectedRecords = [chosen];
   faculty.loadRecords = async () => {};
   const review = faculty.bulkReview("approved");
   assert.match(faculty.confirmation.message, /1 条师资记录/);
-  faculty.selectedRecords.push(33);
+  faculty.selectedRecords.push({ ...chosen, id: 33 });
   faculty.answerConfirm(true);
   await review;
   assert.equal(faculty.error, "");
@@ -177,9 +178,24 @@ test("bulk review and paper enrichment send the scope displayed at confirmation"
   await extract;
 
   assert.deepEqual(sent, [
-    ["/api/records/faculty/batch-review", { ids: [17], target: "approved" }],
+    ["/api/records/faculty/batch-review", { targets: [chosen], target: "approved" }],
     ["/api/enrich/papers/jobs", { q: "光学", review: "", core_problem_state: "all", filtered: true }],
   ]);
+});
+
+test("a reused record ID cannot inherit the old row's selected versions", () => {
+  const state = makeWorkbench();
+  state.selectAllMatches = false;
+  state.records.items = [{ id: 17, created_at: "old", updated_at: "v1" }];
+  state.selectRecord(17, true);
+  state.records.items = [{ id: 17, created_at: "new", updated_at: "v2" }];
+  assert.equal(state.recordSelected(17), false);
+  assert.deepEqual(state.captureBulkIntent("ignored").scope.targets,
+    [{ id: 17, created_at: "old", updated_at: "v1" }]);
+  state.toggleSelection();
+  assert.equal(state.recordSelected(17), true);
+  assert.deepEqual(state.captureBulkIntent("ignored").scope.targets,
+    [{ id: 17, created_at: "new", updated_at: "v2" }]);
 });
 
 test("loading a changed filter cancels a pending confirmation", async () => {
@@ -497,8 +513,9 @@ test("unit scope round-trips through the library URL and both bulk selection mod
     q: "光学", review: "", core_problem_state: "all", unit_id: 42, filtered: true,
   });
   state.selectAllMatches = false;
-  state.selectedRecords = [17];
-  assert.deepEqual(state.captureBulkIntent("ignored").scope, { ids: [17], unit_id: 42 });
+  const target = { id: 17, created_at: "created", updated_at: "updated" };
+  state.selectedRecords = [target];
+  assert.deepEqual(state.captureBulkIntent("ignored").scope, { targets: [target], unit_id: 42 });
   assert.deepEqual(state.unitOptions.map(unit => [unit.id, unit.depth]), [[41, 0], [42, 1]]);
 });
 
@@ -594,8 +611,9 @@ test("namesake review survives the route and stays in filtered and explicit batc
     assert(state.filterSummary.includes("同名待核对"));
     assert.equal(state.captureBulkIntent("approved").scope.link_review, "ambiguous");
     state.selectAllMatches = false;
-    state.selectedRecords = [17];
-    assert.deepEqual(state.captureBulkIntent("approved").scope, { ids: [17], year_from: 2020, link_review: "ambiguous" });
+    const target = { id: 17, created_at: "created", updated_at: "updated" };
+    state.selectedRecords = [target];
+    assert.deepEqual(state.captureBulkIntent("approved").scope, { targets: [target], year_from: 2020, link_review: "ambiguous" });
   }
   assert.equal(readRoute("#library?kind=faculty&link_review=ambiguous").linkReview, "all");
   assert.equal(readRoute("#library?kind=papers&link_review=invalid").linkReview, "all");

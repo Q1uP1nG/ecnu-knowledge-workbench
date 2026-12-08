@@ -21,7 +21,10 @@ def refresh_status(db):
         status = "pending"
     if status != "running" and row["requested"] > row["completed"] and status != "failed":
         status = "pending"
-    return {key: row[key] for key in ("requested", "completed", "started_at", "finished_at", "results")} | {"status": status}
+    results = {key: value for key, value in row["results"].items() if key != "_retry_generation"}
+    return {key: row[key] for key in ("requested", "completed", "started_at", "finished_at")} | {
+        "status": status, "results": results,
+    }
 
 
 def expired(row):
@@ -34,20 +37,23 @@ def refresh_links(db, *, force=False):
     owner = uuid4().hex
     with db.write() as conn:
         if force:
-            request_refresh(conn)
+            request_refresh(conn, retry=True)
         row = conn.execute(select(table).where(table.c.id == 1)).mappings().one_or_none()
         if not row or row["requested"] <= row["completed"]:
             return {"status": "idle"}
         if row["status"] == "running" and not expired(row):
             return {"status": "running"}
         if row["status"] == "failed" and not force:
-            return {"status": "failed", **row["results"]}
+            return {"status": "failed", **{key: value for key, value in row["results"].items()
+                                          if key != "_retry_generation"}}
         if conn.scalar(select(runs.c.id).where(runs.c.source_id.in_(RESEARCH_SOURCES),
                                                runs.c.status == "running").limit(1)) is not None:
             return {"status": "pending"}
         target = row["requested"]
+        generation = row["results"].get("_retry_generation", 0)
         conn.execute(update(table).where(table.c.id == 1).values(
-            status="running", started_at=now(), finished_at=None, owner=owner, results={}))
+            status="running", started_at=now(), finished_at=None, owner=owner,
+            results={"_retry_generation": generation}))
     results = {}
     status = "succeeded"
     for label, refresh in (("paper_faculty", link_faculty_papers), ("patent_faculty", link_faculty_patents)):
@@ -63,7 +69,13 @@ def refresh_links(db, *, force=False):
             status = "failed"
             results[label] = {"status": status, "error": str(exc) or type(exc).__name__}
     with db.write() as conn:
-        finished = {"status": status, "finished_at": now(), "owner": None, "results": results}
+        current = conn.scalar(select(table.c.results).where(table.c.id == 1, table.c.owner == owner))
+        if current is None:
+            return {"status": status, **results}
+        latest = current.get("_retry_generation", 0)
+        next_status = "pending" if status in {"failed", "cancelled"} and latest > generation else status
+        finished = {"status": next_status, "finished_at": now(), "owner": None,
+                    "results": results | {"_retry_generation": latest}}
         if status == "succeeded":
             finished["completed"] = target
         conn.execute(update(table).where(table.c.id == 1, table.c.owner == owner).values(**finished))

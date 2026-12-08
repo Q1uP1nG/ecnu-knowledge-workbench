@@ -7,15 +7,16 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import select, update
 
-from .collectors.faculty import balanced_brackets, is_generated_research_detail, keyword_key, split_keyword_terms
-from .db import now, records
+from .collectors.faculty import (balanced_brackets, clean_faculty_keywords, is_generated_research_detail,
+                                 is_research_keyword, split_keyword_terms)
+from .db import now, records, request_refresh
 from .enrich import FACULTY_DETAIL, FACULTY_KEYWORDS, enrichment_blocked
 from .faculty_keyword_model import serialize_keyword_terms
+from .store import research_inputs_changed
 
 
 MODEL = "deepseek-flash"
 SETTINGS = {"thinking": {"type": "disabled"}, "temperature": 0, "max_tokens": 900}
-FRAGMENT = re.compile(r"^(?:[a-z0-9][a-z0-9 &/+.-]*-(?:based)?|optimization)$", re.I)
 
 
 def json_file(path, *, digest=None):
@@ -55,9 +56,10 @@ def serialize_terms(accepted, source):
             return None
         term, evidence = term.strip(), evidence.strip()
         if (not 2 <= len(term) <= 60 or not evidence or term not in evidence or evidence not in source
-                or FRAGMENT.fullmatch(keyword_key(term)) or balanced_brackets(term) != term):
+                or balanced_brackets(term) != term):
             return None
-        terms.append(term)
+        if is_research_keyword(term):
+            terms.append(term)
     return serialize_keyword_terms(terms)
 
 
@@ -121,6 +123,10 @@ def plan_keyword_import(conn, prepared):
             reasons["blocked" if row["blocked"] else "locked"] += 1
             continue
         values = row["values"]
+        candidate = clean_faculty_keywords(candidate, values.get("姓名"), model_output=True)
+        if not candidate:
+            reasons["no_research_topics"] += 1
+            continue
         current = values.get(FACULTY_KEYWORDS)
         if current == candidate:
             reasons["unchanged"] += 1
@@ -142,12 +148,15 @@ def plan_keyword_import(conn, prepared):
         if not (host == "ecnu.edu.cn" or host.endswith(".ecnu.edu.cn")) or not detail or is_generated_research_detail(detail):
             reasons["ineligible"] += 1
             continue
-        changes.append((record_id, values | {FACULTY_KEYWORDS: candidate}))
+        proposed = values | {FACULTY_KEYWORDS: candidate}
+        if research_inputs_changed("faculty", values, proposed):
+            changes.append((record_id, proposed))
     conflict_count = reasons["identity_conflict"] + reasons["snapshot_conflict"]
     unchanged = reasons["unchanged"]
     return changes, {"total": len(prepared), "updated": len(changes), "unchanged": unchanged,
                      "conflicts": conflict_count, "skipped": sum(reasons.values()) - conflict_count - unchanged,
-                     "reasons": dict(reasons)}
+                     "reasons": dict(reasons),
+                     "research_refresh": {"status": "would_enqueue" if changes else "unchanged"}}
 
 
 def apply_faculty_keyword_results(db, directory, *, dry_run=False):
@@ -167,4 +176,6 @@ def apply_faculty_keyword_results(db, directory, *, dry_run=False):
             stamp = now()
             for record_id, values in changes:
                 conn.execute(update(table).where(table.c.id == record_id).values(values=values, updated_at=stamp))
+            request_refresh(conn, retry=True)
+            result["research_refresh"] = {"status": "pending"}
     return {"dry_run": False, "backup": str(backup) if backup else None, **result}

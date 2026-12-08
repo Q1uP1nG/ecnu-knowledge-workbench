@@ -10,10 +10,14 @@ from urllib.parse import urlsplit
 import httpx
 from sqlalchemy import select, update
 
-from .collectors.faculty import is_generated_research_detail, keyword_key, split_keyword_terms
+from .collectors.faculty import clean_faculty_keywords, is_generated_research_detail, keyword_key, split_keyword_terms
 from .db import now, paper_faculty, patent_faculty, records, request_refresh, tombstones
 from .errors import NotFound
+from .errors import Cancelled
 from .faculty_identity import faculty_groups
+from .network import ReadBudget, ResponseTooLarge
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 from .faculty_keyword_model import KeywordModel, deepseek_keyword_key, public_research_source, serialize_keyword_terms
 from .paper_authors import UNIQUE_SCHOOL_NAME
 from .store import blank_field, faculty_filters, norm
@@ -235,6 +239,25 @@ class OfflineEnricher(BaseEnricher):
                 "代表性成果": "\n".join(results)}
 
 
+class ModelProviderError(ValueError):
+    def __init__(self, message, *, status=None, retry_after=None, transient=False):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+        self.transient = transient
+
+
+def model_retry_after(value):
+    if not value:
+        return None
+    if value.isdecimal() and len(value) <= 9:
+        return int(value)
+    try:
+        return max(0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 class LLMEnricher(BaseEnricher):
     def __init__(self, client):
         self.base, self.key, self.model = (os.environ.get(key, "").strip() for key in
@@ -253,6 +276,7 @@ class LLMEnricher(BaseEnricher):
             if not loopback:
                 raise ValueError("外部模型服务须使用 HTTPS，本机回环地址可使用 HTTP")
         self.client = client
+        self.cancel = None
 
     def enrich(self, kind, evidence, source_url=""):
         fields = {PAPER_FIELD}
@@ -273,15 +297,23 @@ class LLMEnricher(BaseEnricher):
                         max_tokens=4096 if effort == "high" else 1800)
             body.pop("temperature")
         try:
-            response = self.client.post(self.base.rstrip("/") + "/chat/completions", json=body,
-                                        headers={"Authorization": f"Bearer {self.key}"})
-            response.raise_for_status()
+            budget = ReadBudget(45, 1024 * 1024, self.cancel)
+            with self.client.stream("POST", self.base.rstrip("/") + "/chat/completions", json=body,
+                                    headers={"Authorization": f"Bearer {self.key}"},
+                                    timeout=httpx.Timeout(**budget.timeout(30))) as response:
+                response.raise_for_status()
+                raw = b"".join(budget.chunks(response))
         except httpx.HTTPStatusError as exc:
-            raise ValueError(f"模型服务请求失败（HTTP {exc.response.status_code}）") from None
+            status = exc.response.status_code
+            raise ModelProviderError(f"模型服务请求失败（HTTP {status}）", status=status,
+                                     retry_after=model_retry_after(exc.response.headers.get("Retry-After")),
+                                     transient=status == 429 or 500 <= status < 600) from None
         except httpx.RequestError:
-            raise ValueError("模型服务连接失败或超时") from None
+            raise ModelProviderError("模型服务连接失败或超时", transient=True) from None
+        except ResponseTooLarge:
+            raise ValueError("模型响应超出大小上限") from None
         try:
-            reply = json.loads(response.json()["choices"][0]["message"]["content"])
+            reply = json.loads(json.loads(raw)["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError, ValueError):
             raise ValueError("模型服务未返回约定的 JSON 对象") from None
         if not isinstance(reply, dict) or reply.keys() - fields:
@@ -393,6 +425,7 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
                     elif faculty_works and (not detail or is_generated_research_detail(detail)):
                         keywords = keyword_model.extract_works(faculty_works)
                         keyword_note = MODEL_WORK_KEYWORDS_NOTE
+                    keywords = clean_faculty_keywords(keywords, values.get("姓名"), model_output=True)
                     if keywords:
                         model_result[FACULTY_KEYWORDS] = keywords
             elif kind == "papers" and (evidence := paper_evidence(values)):

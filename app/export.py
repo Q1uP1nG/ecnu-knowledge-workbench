@@ -2,6 +2,7 @@ import csv
 import json
 import re
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -14,7 +15,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from sqlalchemy import func, select
 
-from .attachments import clean_filename, original_path
+from .attachments import attachment_read_lease, clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
 from .schema import (AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, PATENT_NUMBER_FIELDS,
                      POLICY, RESEARCH, SERVICE, SPECS)
@@ -29,6 +30,9 @@ EXCEL_NAMES = EXCEL_SHEETS | {"policies": "扶持政策库", "research": RESEARC
 BUNDLE_WORKBOOKS = ("companies", "policies", "research", "services")
 TRUNCATION_NOTE = "\n…[超长内容已截断，完整记录可在 JSONL 中取得]"
 MAX_DATA_ROW_HEIGHT = 66
+ZIP_SUPPLEMENTARY_CHAR = re.compile(r"[\U00010000-\U0010ffff]")
+# Windows Compressed Folders rejects an archive with a 260-byte member path.
+ZIP_MAX_PATH_BYTES = 259
 FACULTY_UNIT_COLUMN = "关联院系"
 WIDE_FIELDS = LONG_FIELDS | {"研究方向关键词", "技术领域关键词", "成果简介"}
 WIDE_CHARACTERS = re.compile(r"[\u2e80-\uffef\U00020000-\U0003ffff]")
@@ -225,7 +229,8 @@ def bundle_file(db, review, strict=False, *, school=False, include_originals=Tru
     with NamedTemporaryFile(suffix=".zip", delete=False) as temporary:
         output = Path(temporary.name)
     try:
-        with TemporaryDirectory() as folder, db.engine.connect() as conn:
+        lease = attachment_read_lease(db) if include_originals else nullcontext()
+        with lease, TemporaryDirectory() as folder, db.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
             workbook = Path(folder) / "knowledge.xlsx"
             kinds = SCHOOL_KINDS if school else tuple(SPECS)
@@ -277,6 +282,32 @@ def csv_value(value):
     return value
 
 
+def archive_component(value):
+    # Some Windows ZIP readers cannot list supplementary Unicode characters.
+    portable = ZIP_SUPPLEMENTARY_CHAR.sub(lambda match: f"~{ord(match[0]):X}~", str(value))
+    return clean_filename(portable)
+
+
+def archive_path(group, code, title, file_id, source_name):
+    label = archive_component(f"{code}_{title}")
+    filename = archive_component(source_name)
+    prefix = f"attachments/{group}/{label}/{file_id:04d}_"
+    if len((prefix + filename).encode("utf-8")) <= ZIP_MAX_PATH_BYTES:
+        return prefix + filename
+
+    # Keep the record number in the path. The manifest carries the full title.
+    label = archive_component(code).encode("utf-8")[:64].decode("utf-8", "ignore").rstrip(" .")
+    prefix = f"attachments/{group}/{label}/{file_id:04d}_"
+    budget = ZIP_MAX_PATH_BYTES - len(prefix.encode("utf-8"))
+    if len(filename.encode("utf-8")) > budget:
+        extension = Path(filename).suffix
+        stem = filename.removesuffix(extension)
+        stem_budget = budget - len(extension.encode("utf-8"))
+        stem = stem.encode("utf-8")[:stem_budget].decode("utf-8", "ignore").rstrip(" .")
+        filename = stem + extension
+    return prefix + filename
+
+
 def archive_originals(db, conn, archive, review, *, kinds):
     manifest = []
     for kind in kinds:
@@ -302,11 +333,14 @@ def archive_originals(db, conn, archive, review, *, kinds):
                     if file["fetch_status"] in {"downloaded", "manual"}:
                         path = original_path(db, file["relative_path"])
                         if path:
-                            label = clean_filename(f"{code}_{title}")
-                            arc = f'attachments/{group}/{label}/{file["id"]:04d}_{file["filename"]}'
-                            archive.write(path, arc)
-                            item["包内"] = arc
-                        else:
+                            arc = archive_path(group, code, title, file["id"], file["filename"])
+                            try:
+                                archive.write(path, arc)
+                            except FileNotFoundError:
+                                pass
+                            else:
+                                item["包内"] = arc
+                        if not item["包内"]:
                             item.update({"状态": "failed", "原因": "本地原件文件缺失"})
                 manifest.append(item)
     return manifest

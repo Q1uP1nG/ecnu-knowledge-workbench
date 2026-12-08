@@ -1,5 +1,7 @@
 import ipaddress
 import socket
+import time
+from threading import Timer
 
 import httpx
 
@@ -12,6 +14,62 @@ TUN_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 
 class NetworkBoundary(ValueError):
     pass
+
+
+class ResponseTooLarge(ValueError):
+    pass
+
+
+class ReadBudget:
+    def __init__(self, seconds, max_bytes, cancel=None):
+        self.deadline = time.monotonic() + seconds
+        self.max_bytes = max_bytes
+        self.cancel = cancel
+
+    def remaining(self):
+        if self.cancel is not None:
+            self.cancel()
+        seconds = self.deadline - time.monotonic()
+        if seconds <= 0:
+            raise httpx.ReadTimeout("响应读取超过总时限")
+        return seconds
+
+    def timeout(self, idle):
+        return httpx.Timeout(min(idle, self.remaining())).as_dict()
+
+    def chunks(self, response):
+        size = 0
+        remaining = self.remaining()
+        stream = getattr(response, "extensions", {}).get("network_stream")
+        sock = stream.get_extra_info("socket") if stream is not None else None
+
+        def end_read():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = None
+        if sock is not None:
+            timer = Timer(remaining, end_read)
+            timer.daemon = True
+            timer.start()
+        try:
+            for chunk in response.iter_bytes():
+                self.remaining()
+                size += len(chunk)
+                if size > self.max_bytes:
+                    raise ResponseTooLarge("响应超出大小上限")
+                if chunk:
+                    yield chunk
+            self.remaining()
+        except httpx.TransportError as exc:
+            if not isinstance(exc, httpx.ReadTimeout):
+                self.remaining()
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
 
 
 def host_allowed(host, hosts):

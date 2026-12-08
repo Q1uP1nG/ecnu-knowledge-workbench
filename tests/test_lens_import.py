@@ -325,14 +325,15 @@ class LensAndImport(unittest.TestCase):
 
         def request(url, *, json_body, **kwargs):
             offsets.append(json_body["from"])
-            return json.dumps({"data": [[PATENT_RECORD, document][offsets[-1]]], "total": 2}).encode()
+            data = [PATENT_RECORD, document] if len(offsets) == 1 else [document, PATENT_RECORD]
+            return json.dumps({"data": data, "total": 2}).encode()
 
         manager = RunManager(self.db)
         opts = {"max_patents": 1, "publication_year": 2025, "sort_order": "desc"}
         with patch.dict("os.environ", {"LENS_API_TOKEN": TOKEN}), patch.object(LensPatentCollector, "fetch", side_effect=request):
             first = manager.execute(SOURCE_ID, overrides=opts)
             second = manager.execute(SOURCE_ID, overrides=opts)
-        self.assertEqual(offsets, [0, 1])
+        self.assertEqual(offsets, [0, 0])
         self.assertEqual((first["status"], second["status"]), ("partial", "succeeded"))
         self.assertEqual(list(self.db.source(SOURCE_ID)["cursor_json"].values())[0]["watermark"], "2025-12-31")
         with self.db.write() as conn:
@@ -359,11 +360,11 @@ class LensAndImport(unittest.TestCase):
             "classifications_ipc": {"main_classification": "A01B1/00"}}}
         manager = RunManager(self.db)
         with patch.dict("os.environ", {"LENS_API_TOKEN": TOKEN}), \
-             patch.object(LensPatentCollector, "fetch", return_value=json.dumps({"data": [patent], "total": 10000}).encode()) as fetch:
+             patch.object(LensPatentCollector, "fetch", return_value=json.dumps({"data": [patent], "total": 1}).encode()) as fetch:
             result = manager.execute(SOURCE_ID, overrides={"publication_year": 2025, "max_patents": 100})
         self.assertEqual(result["status"], "succeeded")
         request = fetch.call_args.kwargs["json_body"]
-        self.assertEqual((request["from"], request["size"]), (9950, 50))
+        self.assertEqual((request["from"], request["size"]), (0, 100))
         self.assertIn("biblio.classifications_ipcr", request["include"])
         self.assertNotIn("biblio.classifications_ipc", request["include"])
         self.assertIn("A01B1/00", self.all("patents")[0]["values"]["技术领域关键词"])
@@ -376,9 +377,7 @@ class LensAndImport(unittest.TestCase):
             cursor = {key: {"windows": [["2025-01-01", "2025-12-31", offset]], "ceiling": "2025-12-31"}}
             with self.db.write() as conn:
                 conn.execute(update(sources).where(sources.c.id == SOURCE_ID).values(cursor_json=cursor))
-            responses = [{"data": [], "total": 0}] * 2
-            if offset == 0:
-                responses.insert(0, {"data": [], "total": 10001})
+            responses = [{"data": [], "total": 10001}] + [{"data": [], "total": 0}] * 2
             with self.subTest(offset=offset), patch.dict("os.environ", {"LENS_API_TOKEN": TOKEN}), \
                  patch.object(LensPatentCollector, "fetch", side_effect=[json.dumps(item).encode() for item in responses]) as fetch:
                 result = manager.execute(SOURCE_ID, overrides={"publication_year": 2025})

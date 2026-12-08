@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>华东师大科技园｜知识库工作台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23a62639'/%3E%3Cpath d='M7 12.5 18 6l11 6.5v12L18 31 7 24.5zM7 12.5 18 19l11-6.5M18 19v12M12.5 9.25l11 6.5' fill='none' stroke='%23fff5f6' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=delivery-structure">
+  <link rel="stylesheet" href="/static/style.css?v=run-log-viewport">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=delivery-structure"></script>
+  <script type="module" src="/static/workbench.js?v=bulk-target-versions"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -354,7 +354,7 @@
               <button v-if="sourceRunFilter" class="text-button" @click="navigate('sources', { tab: 'runs' })">显示全部</button></div>
             <div v-if="visibleRuns.length" class="run-list">
               <button v-for="run in visibleRuns" :key="run.id" :class="{ selected: run.id === activeRun }" @click="openRun(run.id)">
-                <span><b>{{ sourceName(run.source_id) }}</b><small class="tabular-nums">{{ formatTime(run.started_at) }} · #{{ run.id }}</small></span>
+                <span class="run-list-summary"><b>{{ sourceName(run.source_id) }}</b><small class="tabular-nums">{{ formatTime(run.started_at) }} · #{{ run.id }}</small></span>
                 <span class="badge" :class="runStatus(run).tone">{{ runStatus(run).label }}</span>
               </button>
             </div><div v-else class="empty">暂无运行记录。</div>
@@ -363,22 +363,24 @@
             <div class="panel-head"><div><h2>任务日志 <span v-if="runInfo" class="run-id">#{{ runInfo.id }}</span></h2>
               <p v-if="runInfo">{{ runInfo.mode === 'full' ? '全量' : '增量' }} · <span class="badge" :class="runStatus(runInfo).tone">{{ runStatus(runInfo).label }}</span><span v-if="runInfo.elapsed_ms != null"> · {{ (runInfo.elapsed_ms / 1000).toFixed(1) }} 秒</span></p>
             </div><button v-if="runInfo?.status === 'running'" class="button danger-outline" :disabled="runInfo.cancel_requested_at" @click="cancelRun">{{ runInfo.cancel_requested_at ? '正在中止…' : '中止任务' }}</button></div>
-            <div v-if="runInfo" class="run-counts">
-              <span class="count-chip">新增 <b class="tabular-nums">{{ runInfo.inserted }}</b></span>
-              <span class="count-chip">更新 <b class="tabular-nums">{{ runInfo.updated }}</b></span>
-              <span class="count-chip">跳过 <b class="tabular-nums">{{ runInfo.skipped }}</b></span>
-              <span class="count-chip" :class="{ 'chip-danger': runInfo.failed > 0 }">失败 <b class="tabular-nums">{{ runInfo.failed }}</b></span>
-            </div>
-            <div v-if="runInfo" class="page-tools">
-              <label class="inline-field">日志级别
-                <select :value="runLogLevel" @change="setRunLogLevel($event.target.value)">
-                  <option value="">全部</option><option value="info">信息</option>
-                  <option value="warning">提示</option><option value="error">错误</option>
-                </select>
-              </label>
-              <button v-if="runLogHasOlder" type="button" class="button" :disabled="runLogLoading" @click="loadOlderLogs">更早日志</button>
-              <button v-if="runLogHistory" type="button" class="button" :disabled="runLogLoading"
-                      @click="loadLogs(activeRun, { latest: true })">返回最新</button>
+            <div v-if="runInfo" class="log-toolbar">
+              <div class="run-counts">
+                <span class="count-chip">新增 <b class="tabular-nums">{{ runInfo.inserted }}</b></span>
+                <span class="count-chip">更新 <b class="tabular-nums">{{ runInfo.updated }}</b></span>
+                <span class="count-chip">跳过 <b class="tabular-nums">{{ runInfo.skipped }}</b></span>
+                <span class="count-chip" :class="{ 'chip-danger': runInfo.failed > 0 }">失败 <b class="tabular-nums">{{ runInfo.failed }}</b></span>
+              </div>
+              <div class="page-tools">
+                <label class="inline-field">日志级别
+                  <select :value="runLogLevel" @change="setRunLogLevel($event.target.value)">
+                    <option value="">全部</option><option value="info">信息</option>
+                    <option value="warning">提示</option><option value="error">错误</option>
+                  </select>
+                </label>
+                <button v-if="runLogHasOlder" type="button" class="button" :disabled="runLogLoading" @click="loadOlderLogs">更早日志</button>
+                <button v-if="runLogHistory" type="button" class="button" :disabled="runLogLoading"
+                        @click="loadLogs(activeRun, { latest: true })">返回最新</button>
+              </div>
             </div>
             <div v-if="runLogs.length" class="logs" aria-label="任务日志明细" :aria-busy="runLogLoading">
               <div v-for="line in runLogs" :key="line.id">
@@ -591,6 +593,22 @@
               <p v-for="(columns, sheet) in importResult.ignored_columns" :key="sheet" class="form-hint">
                 {{ sheet }}已忽略辅助列 {{ columns.join('、') }}
               </p>
+              <details v-if="importResult.match_details?.length || importResult.detail_replacements?.length">
+                <summary>查看匹配目标、覆盖字段及移除的明细</summary>
+                <ul>
+                  <li v-for="(match, index) in importResult.match_details" :key="'match-' + index">
+                    {{ match.sheet }} 第 {{ match.row }} 行 · {{ match.target_code || '#' + match.target_id }}
+                    {{ match.target_title }} · {{ { weak_match_ignored: '同名记录保留', identity_conflict: '标识冲突', existing_update: '更新已有记录' }[match.message] }}
+                    {{ match.fields.join('、') }}
+                  </li>
+                  <li v-for="(item, index) in importResult.detail_replacements" :key="'detail-' + index">
+                    {{ item.sheet }} 第 {{ item.row }} 行 · {{ item.field }}整组替换
+                    <ul><li v-for="(removed, entry) in item.removed" :key="entry">
+                      {{ Object.values(removed.entry).filter(Boolean).join(' · ') }} · {{ removed.fields?.join('、') || '移除整条' }}
+                    </li></ul>
+                  </li>
+                </ul>
+              </details>
               <div class="table-scroll">
                 <table class="compact-table">
                   <thead><tr><th>记录类别</th><th class="num-col">新增</th><th class="num-col">更新</th><th class="num-col">跳过</th></tr></thead>

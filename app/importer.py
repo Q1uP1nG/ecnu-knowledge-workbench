@@ -18,15 +18,18 @@ from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, recor
 from .export import EXCEL_SHEETS, FACULTY_UNIT_COLUMN, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import DATES, PATENT_NUMBER_FIELDS, RESEARCH, SPECS, clean_values
-from .store import Conflict, doi_key, find_patent, unit_links, write_record
+from .store import Conflict, doi_key, find_patent_number, unit_links, write_record
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_EXPANDED_BYTES = 150 * 1024 * 1024
 MAX_ROWS = 250000
 TEMPLATE_NAME = "华东师大知识库导入模板.xlsx"
 AUX_COLUMNS = {"院系", "所属学院/系"}
+LEGACY_SCHOOL_DISPLAY_COLUMNS = {"审核状态", "关联教师", FACULTY_UNIT_COLUMN}
 IMPORT_SHEETS = {sheet: kind for kind, sheet in EXCEL_SHEETS.items()} | {"扶持政策库": "policies"}
 STATS = ("will_insert", "will_update", "will_skip")
+DETAIL_ACTION = "明细操作"
+DETAIL_KEYS = {"章节": ("章节名称", "章节标题"), "需求登记": ("需求标题",), "年度经营数据": ("年度",)}
 
 
 class RollbackImport(Exception):
@@ -51,6 +54,8 @@ class InputRow:
     details: dict
     unit: str | None
     explicit_unit: bool = False
+    replace_details: tuple = ()
+    append_details: tuple = ()
 
     def issue(self, message, field=None):
         return {"sheet": self.sheet, "row": self.row, "field": field, "message": message}
@@ -139,6 +144,9 @@ def parse_workbook(payload, errors, ignored_columns=None):
                     continue
                 if headers is None:
                     allowed = set(column_names(kind)) | (AUX_COLUMNS if kind in SCHOOL_KINDS else set())
+                    if SPECS[kind].sections:
+                        allowed.add(DETAIL_ACTION)
+                    display_only = LEGACY_SCHOOL_DISPLAY_COLUMNS - allowed if kind in SCHOOL_KINDS else set()
                     labels = [str(value).strip() if value is not None else "" for value in flat]
                     headers = [label if label in allowed or not label else None for label in labels]
                     waiting_header = False
@@ -148,7 +156,7 @@ def parse_workbook(payload, errors, ignored_columns=None):
                     for name, count in names.items():
                         if count > 1:
                             errors.append(row.issue("表头重复", name))
-                    ignored = [label for label, header in zip(labels, headers) if header is None]
+                    ignored = [label for label, header in zip(labels, headers) if header is None and label not in display_only]
                     if ignored_columns is not None and ignored:
                         prior = ignored_columns.get(sheet.title, [])
                         ignored_columns[sheet.title] = list(dict.fromkeys([*prior, *ignored]))
@@ -177,6 +185,13 @@ def parse_workbook(payload, errors, ignored_columns=None):
                                 row.details.setdefault(section, {})[field] = cleaned[section][0][field]
                         elif field in spec.fields:
                             row.values.update(clean_values(kind, {field: value}, validate=True))
+                        elif field == DETAIL_ACTION:
+                            actions = tuple(part.strip() for part in re.split(r"[,，;；]", str(value)))
+                            valid = {prefix + name for name, _ in spec.sections for prefix in ("替换", "新增")}
+                            if any(action not in valid for action in actions):
+                                raise ValueError("明细操作须为「替换」或「新增」加明细组名称")
+                            row.replace_details = tuple(action[2:] for action in actions if action.startswith("替换"))
+                            row.append_details = tuple(action[2:] for action in actions if action.startswith("新增"))
                         elif field in AUX_COLUMNS | {FACULTY_UNIT_COLUMN} and kind in SCHOOL_KINDS:
                             if not isinstance(value, str):
                                 raise ValueError("院系需要填写名称")
@@ -231,15 +246,15 @@ class RecordIndex:
     def find(self, row):
         code = row.values.get(SPECS[self.kind].code)
         strong, name = identity(self.kind, row.values)
-        matches = set(self.strong.get(strong, ()))
-        if self.kind == "patents" and strong:
-            found = find_patent(self.conn, patent_lookup_keys(patent_import_keys(row.values)), row.values["专利名称"])
-            if found:
-                matches.add(found["id"])
+        matches = self.strong_matches(row.values, strong)
         if record_id := self.codes.get(code):
             if matches - {record_id}:
                 raise ValueError("编号与专利号、DOI 或信用代码指向不同记录")
             return record_id
+        if code:
+            if matches:
+                raise ValueError("新编号与已有专利号或 DOI 冲突，请填写已有记录编号")
+            return None
         if not matches:
             matches = {record_id for record_id in self.names[name]
                        if not strong or not identity(self.kind, self.by_id[record_id]["values"])[0]}
@@ -247,8 +262,17 @@ class RecordIndex:
             raise ValueError("匹配到多条已有记录，请填写明确的编号、信用代码或 DOI")
         return next(iter(matches), None)
 
+    def strong_matches(self, values, primary):
+        keys = patent_lookup_keys(patent_import_keys(values)) if self.kind == "patents" else (primary,)
+        matches = {ident for key in keys for ident in self.strong.get(key, ())}
+        if self.kind == "patents":
+            for key in keys:
+                if found := find_patent_number(self.conn, (key,)):
+                    matches.add(found["id"])
+        return matches
 
-def group_rows(conn, rows, errors):
+
+def group_rows(conn, rows, errors, risks):
     indexes = {kind: RecordIndex(conn, kind) for kind in {row.kind for row in rows}}
     groups = {}
     company_codes = defaultdict(set)
@@ -259,6 +283,8 @@ def group_rows(conn, rows, errors):
                 company_codes[name].add(strong)
     for row in rows:
         index = indexes[row.kind]
+        code = row.values.get(SPECS[row.kind].code)
+        strong = None
         try:
             strong, name = identity(row.kind, row.values)
             if row.kind == "companies" and not strong and company_codes[name]:
@@ -272,14 +298,70 @@ def group_rows(conn, rows, errors):
             record_id = index.find(row)
         except ValueError as exc:
             errors.append(row.issue(str(exc), SPECS[row.kind].title))
+            if code:
+                try:
+                    candidates = index.strong_matches(row.values, strong)
+                except Conflict:
+                    candidates = index.strong.get(strong, set())
+                candidates |= {index.codes[code]} if code in index.codes else set()
+                for ident in sorted(candidates):
+                    risks.append(match_risk(row, index.by_id[ident], "identity_conflict"))
             continue
-        code = row.values.get(SPECS[row.kind].code)
+        if code and record_id is None:
+            for ident in sorted(index.names[name]):
+                risks.append(match_risk(row, index.by_id[ident], "weak_match_ignored"))
         key = (row.kind, ("existing", record_id) if record_id else ("new", code or strong or name))
         groups.setdefault(key, []).append(row)
     return indexes, groups
 
 
-def merge_rows(rows, previous, errors):
+def match_risk(row, old, reason):
+    return row.issue(reason) | {"target_id": old["id"], "target_code": old["record_code"],
+                               "target_title": old["values"].get(SPECS[row.kind].title),
+                               "fields": [field for field, value in row.values.items()
+                                          if old["values"].get(field) != value]}
+
+
+def detail_identity(section, entry):
+    return next(((field, name_key(entry[field])) for field in DETAIL_KEYS[section] if name_key(entry.get(field))), None)
+
+
+def merge_details(section, existing, incoming, errors):
+    merged = [entry.copy() for entry in existing]
+    seen = {}
+    for row, detail in incoming:
+        key = detail_identity(section, detail)
+        exact = any(all(entry.get(field) == value for field, value in detail.items()) for entry in existing)
+        if key is None:
+            if not exact:
+                errors.append(row.issue("局部明细必须填写可识别的章节名称、需求标题或年度", section))
+            continue
+        field, value = key
+        matches = [i for i, entry in enumerate(merged) if name_key(entry.get(field)) == value]
+        if len(matches) > 1:
+            if not exact:
+                errors.append(row.issue("明细标识匹配到多行，请明确更换标识或显式替换整组", field))
+            continue
+        if not matches:
+            if existing and section not in row.append_details:
+                errors.append(row.issue("找不到这条已有明细，新增时请标记「新增" + section + "」", field))
+                continue
+            merged.append(detail.copy())
+            matches = [len(merged) - 1]
+        elif section in row.append_details:
+            errors.append(row.issue("新增明细的标识已存在", field))
+            continue
+        ident = matches[0]
+        submitted = seen.setdefault(ident, {})
+        if any(field in submitted and submitted[field] != value for field, value in detail.items()):
+            errors.append(row.issue("同一明细的多行填写不一致", section))
+            continue
+        submitted.update(detail)
+        merged[ident].update(detail)
+    return merged
+
+
+def merge_rows(rows, previous, errors, replacements):
     values, details = {}, defaultdict(list)
     changed_by = {}
     for row in rows:
@@ -308,15 +390,36 @@ def merge_rows(rows, previous, errors):
                     restored[field] = originals.pop()
                 else:
                     errors.append(row.issue("无法唯一核对截断的明细原文，请补入完整文本", field))
-            details[section].append(restored)
-    values.update(details)
+            details[section].append((row, restored))
+    replace = {section for row in rows for section in row.replace_details}
+    for section in sorted(details.keys() | replace):
+        existing = previous.get(section, [])
+        incoming = details[section]
+        if section in replace:
+            if any(section in row.append_details for row in rows):
+                errors.append(rows[0].issue("同一记录的明细组不能同时替换和新增", section))
+                continue
+            values[section] = [detail for _, detail in incoming]
+            removed = []
+            for entry in existing:
+                matches = [new for new in values[section] if detail_identity(section, new) is not None
+                           and detail_identity(section, new) == detail_identity(section, entry)]
+                if len(matches) != 1 and entry not in values[section]:
+                    removed.append({"entry": entry})
+                elif len(matches) == 1:
+                    cleared = [field for field, value in entry.items() if value is not None and field not in matches[0]]
+                    if cleared:
+                        removed.append({"entry": dict([detail_identity(section, entry)]), "fields": cleared})
+            replacements.append(rows[0].issue("显式替换整组", section) | {"removed": removed})
+        else:
+            values[section] = merge_details(section, existing, incoming, errors)
     if rows[0].kind == "services":
         values["章节数"] = len(values.get("章节", previous.get("章节", [])))
     return clean_values(rows[0].kind, values, validate=True)
 
 
-def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
-    indexes, groups = group_rows(conn, rows, errors)
+def save_groups(conn, rows, summary, errors, review_status, overwrite_review, risks, replacements):
+    indexes, groups = group_rows(conn, rows, errors, risks)
     units = defaultdict(list)
     names = {}
     for unit_id, name, archived in conn.execute(select(org.c.id, org.c.name, org.c.archived)):
@@ -349,7 +452,7 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
                     supplied.add("org_unit_id")
             if paper_units:
                 supplied.add("org_unit_ids")
-        values = merge_rows(group, previous, errors)
+        values = merge_rows(group, previous, errors, replacements)
         if len(errors) != count:
             continue
         actions = summary[kind]
@@ -386,6 +489,9 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review):
             errors.append(first.issue(str(exc)))
             continue
         actions["will_update" if old else "will_insert"] += 1
+        if old:
+            risks.append(match_risk(first, old, "existing_update") |
+                         {"fields": [field for field, value in values.items() if previous.get(field) != value]})
 
 
 def import_xlsx(db, stream, *, dry_run=True, review_status="pending", overwrite_review=False):
@@ -396,14 +502,15 @@ def import_xlsx(db, stream, *, dry_run=True, review_status="pending", overwrite_
     errors = []
     summary = {kind: dict.fromkeys(STATS, 0) for kind in SPECS}
     result = {"dry_run": dry_run, "committed": False, "tables": summary, "errors": errors,
-              "ignored_columns": {}, "failed": 0}
+              "ignored_columns": {}, "match_details": [], "detail_replacements": [], "failed": 0}
     try:
         payload = stream.read(MAX_UPLOAD_BYTES + 1)
         if len(payload) > MAX_UPLOAD_BYTES:
             raise ValueError("工作簿超过 25 MiB")
         rows = parse_workbook(payload, errors, result["ignored_columns"])
         with db.write() as conn:
-            save_groups(conn, rows, summary, errors, review_status, overwrite_review)
+            save_groups(conn, rows, summary, errors, review_status, overwrite_review,
+                        result["match_details"], result["detail_replacements"])
             if dry_run or errors:
                 raise RollbackImport
         result["committed"] = True

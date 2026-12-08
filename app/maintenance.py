@@ -1,8 +1,10 @@
 import re
+from contextlib import nullcontext
 
 from sqlalchemy import delete, func, select
 
 from .db import attachments, runs, snapshots
+from .attachments import attachment_read_lease
 from .paper_evidence import preserve_authorships
 from .store import Conflict
 
@@ -14,7 +16,8 @@ def cleanup(db, *, keep_snapshots=1, dry_run=False, vacuum=False):
         raise ValueError("数据库文件不存在")
     before = footprint(db.path)
     scope = db.engine.connect() if dry_run else db.write()
-    with scope as conn:
+    lease = nullcontext() if dry_run else attachment_read_lease(db)
+    with lease, scope as conn:
         if not dry_run and conn.scalar(select(runs.c.id).where(runs.c.status == "running").limit(1)):
             raise Conflict("存在运行中的采集任务，请等待结束后再执行清理")
         old_snapshots = snapshot_candidates(keep_snapshots)

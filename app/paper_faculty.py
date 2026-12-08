@@ -11,7 +11,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from .collectors.faculty import is_campus_url, norm, profile_key
 from .collectors.lens_scholar import SOURCE_ID as LENS, credited_names, ids, work_doi
-from .collectors.openalex import match_affiliation_units, paper_author_fields, paper_unit_names
+from .collectors.openalex import authorship_names, match_affiliation_units, paper_author_fields, paper_unit_names
 from .collectors.transfer import TEACHING_UNITS, person_names
 from .db import (attachments, now, org, paper_authorship_evidence, paper_doi_conflicts, paper_faculty, paper_keys, paper_org,
                  paper_source_authors, patent_faculty, records, request_refresh, research_link_overrides, snapshots,
@@ -20,6 +20,7 @@ from .errors import NotFound
 from .faculty_identity import canonical_faculty, faculty_groups
 from .paper_authors import AUTHOR_FIELDS, MANUAL_EVIDENCE, UNIQUE_SCHOOL_NAME, author_name_updates
 from .paper_cnki import CNKI, CNKI_KEY, cnki_links, cnki_originals
+from .paper_text import paper_text_changes
 from .paper_evidence import works_in_snapshot
 from .store import doi_key
 
@@ -178,7 +179,12 @@ def cached_authorships(conn, config, source_authors=None):
                     continue
                 if source == OPENALEX:
                     profile = author.get("author") or {}
-                    name = author.get("raw_author_name") or profile.get("display_name")
+                    names = authorship_names(author, prefer_raw=True)
+                    if len(names) != 1:
+                        for name in names:
+                            yield Authorship(paper_id, source, name, "", "", texts, doi)
+                        continue
+                    name = names[0]
                     ref = external_id(profile.get("id"))
                     if not re.fullmatch(r"A[0-9]+", ref):
                         ref = ""
@@ -649,7 +655,8 @@ def sync_paper_author_names(conn, links, saved_authors, source_authors, dry_run)
         if paper_id not in saved_authors:
             # A legacy snapshot can restore a populated field. It must not introduce an absent one.
             original = {field: value for field, value in original.items() if values.get(field)}
-        baseline = values | {field: value for field, value in original.items() if field not in locks}
+        clean_original = original | paper_text_changes(original)
+        baseline = values | {field: value for field, value in clean_original.items() if field not in locks}
         rendered, skipped = author_name_updates(baseline, locks, linked[paper_id])
         display = baseline | rendered
         revisions = {field: display[field] for field in AUTHOR_FIELDS

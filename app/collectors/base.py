@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
 from ..db import digest, now, snapshots
-from ..network import CheckedHTTPTransport, NetworkBoundary, host_allowed
+from ..network import CheckedHTTPTransport, NetworkBoundary, ReadBudget, ResponseTooLarge, host_allowed
 
 
 def public_url(url):
@@ -85,7 +85,7 @@ class BaseCollector(ABC):
         self.client.close()
 
     @contextmanager
-    def response(self, request, *, follow_redirects, https_redirect_host=None):
+    def response(self, request, *, follow_redirects, https_redirect_host=None, budget=None):
         hosts = self.http["source_hosts"].get(self.ctx.source_id, ())
         previous_scheme = request.url.scheme
         for _ in range(6):
@@ -95,6 +95,8 @@ class BaseCollector(ABC):
                     url.userinfo or not valid_port or not host_allowed(url.host, hosts)):
                 raise FetchError("采集请求地址超出来源允许范围")
             self.ctx.heartbeat()
+            if budget is not None:
+                request.extensions["timeout"] = budget.timeout(self.http["timeout_seconds"])
             with closing(self.client.send(request, stream=True, follow_redirects=False)) as response:
                 if not follow_redirects or response.next_request is None:
                     yield response
@@ -124,19 +126,15 @@ class BaseCollector(ABC):
             self.host_times[host] = time.monotonic()
             retry_after = 0
             try:
+                budget = ReadBudget(self.http.get("total_timeout_seconds", 3 * self.http["timeout_seconds"]),
+                                    self.http["max_response_bytes"], getattr(self.ctx, "check_cancelled", None))
                 request = self.client.build_request(method, url, params=params, data=data, json=json_body, headers=headers)
                 request_url = public_url(request.url)
                 with self.response(request, follow_redirects=follow_redirects,
-                                   https_redirect_host=https_redirect_host) as response:
+                                   https_redirect_host=https_redirect_host, budget=budget) as response:
                     self.response_url = public_url(response.url)
                     self.response_location = response.headers.get("location")
-                    chunks, size = [], 0
-                    for chunk in response.iter_bytes():
-                        size += len(chunk)
-                        if size > self.http["max_response_bytes"]:
-                            raise FetchError("响应超出大小上限")
-                        chunks.append(chunk)
-                    body = b"".join(chunks)
+                    body = b"".join(budget.chunks(response))
                     if cache_response and (cache_if is None or not response.is_success or cache_if(body)):
                         request = [method, request_url, data]
                         if json_body is not None:
@@ -164,7 +162,7 @@ class BaseCollector(ABC):
                         retry_after = int(retry)
                         if retry_after > 60:
                             raise error
-            except NetworkBoundary as exc:
+            except (NetworkBoundary, ResponseTooLarge) as exc:
                 raise FetchError(str(exc)) from None
             except httpx.RequestError as exc:
                 error = FetchError(f"网络请求失败（{type(exc).__name__}）")

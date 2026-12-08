@@ -9,10 +9,11 @@ from .collectors.transfer import TEACHING_UNITS
 from .db import digest, org, paper_org, patent_faculty, records, snapshots
 from .faculty_identity import unique_faculty
 from .paper_authors import HAN_NAME, name_key
+from .paper_text import CNKI_SOURCE, first_cnki_author
 from .store import education_affiliation
 
 
-CNKI = "cnki_manual_export"
+CNKI = CNKI_SOURCE
 CNKI_KEY = "cnki:title:"
 SCHOOL = "华东师范大学"
 NAME_SPLIT = re.compile(r"[;,；，、]")
@@ -31,6 +32,12 @@ def cnki_originals(conn):
                 key = CNKI_KEY + digest(name_key(fields["Title"]))
                 originals[key] = fields["Author"], fields.get("Organ", "")
     return originals
+
+
+def cnki_first_author(values, original=None):
+    if values.get("第一作者"):
+        return None
+    return (first_cnki_author(original[0]) if original else None) or first_cnki_author(values.get("作者"))
 
 
 def collaboration_graph(conn, links):

@@ -22,6 +22,7 @@ from .patent_storage import (PATENT_METADATA_FIELDS, application_checksum_confli
                              document_revocation, revoked_patent_numbers,
                              save_patent_documents, save_patent_keys, source_patent_metadata)
 from .schema import PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values
+from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
 
 
 class Conflict(ValueError):
@@ -58,9 +59,13 @@ YEAR_FIELDS = {"papers": "发表年份", "patents": "授权年份"}
 RECORD_SORTS = ("updated_desc", "year_desc", "year_asc")
 RESEARCH_INPUTS = {
     "faculty": {"姓名", "联系邮箱", "代表性成果", "研究方向关键词", "研究方向详述"},
-    "papers": {"论文标题", "DOI/链接", "技术领域关键词"},
+    "papers": {"论文标题", "DOI/链接", "技术领域关键词", "作者", "第一作者", "通讯作者/联系人"},
     "patents": {"专利名称", "发明人", "技术摘要", "技术领域关键词"},
 }
+
+
+def research_inputs_changed(kind, old, new):
+    return any(old.get(field) != new.get(field) for field in RESEARCH_INPUTS.get(kind, ()))
 
 
 def norm(name):
@@ -232,6 +237,10 @@ def find_paper(conn, table, entry_key, lookup, found):
 def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None):
     spec, table = SPECS[entry.kind], records[entry.kind]
     values = clean_values(entry.kind, entry.values)
+    if entry.kind == "papers":
+        values.update(paper_text_changes(values))
+        if source_id == CNKI_SOURCE and not values.get("第一作者") and (first := first_cnki_author(values.get("作者"))):
+            values["第一作者"] = first
     if not values.get(spec.title):
         raise ValueError(f"缺少{spec.title}")
     if spec.code:
@@ -679,7 +688,7 @@ def write_record(conn, kind, record_id, body, *, import_key=None):
     if kind in RESEARCH_INPUTS and (
             found is None or edit_paper_units or found["org_unit_id"] != unit_id or found["source_url"] != source_url
             or kind == "patents" and found["org_unit_basis"] != row["org_unit_basis"]
-            or any(old.get(key) != merged.get(key) for key in RESEARCH_INPUTS[kind])):
+            or research_inputs_changed(kind, old, merged)):
         request_refresh(conn, retry=True)
     result = dict(conn.execute(select(table).where(table.c.id == record_id)).mappings().one())
     return unit_links(conn, [result])[0] if kind == "papers" else result
@@ -984,9 +993,22 @@ def list_records(db, kind, *, query="", review=None, unit_id=None, limit=25, off
         return result | {"platform_scholars": True} if aggregated else result
 
 
-def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scope="all", profile_state="all",
+def check_bulk_targets(targets, rows):
+    expected = {row["id"]: (row["created_at"], row["updated_at"]) for row in targets}
+    if len(expected) != len(targets):
+        raise ValueError("选中的记录 ID 重复")
+    found = {ident: (created, updated) for ident, created, updated in rows}
+    stale = [str(ident) for ident, version in expected.items() if found.get(ident) != version]
+    if stale:
+        display = "、".join(stale[:15])
+        raise Conflict(f"{len(stale)} 条选择已失效（ID {display}），请刷新列表后重新选择")
+
+
+def batch_review(db, kind, target, *, ids=None, targets=None, query="", review=None, unit_scope="all", profile_state="all",
                  core_problem_state="all", unit_id=None, year_from=None, year_to=None, link_review="all"):
     table = records[kind]
+    if targets is not None:
+        ids = [row["id"] for row in targets]
     if ids is not None:
         filters = [table.c.id.in_(ids), *record_filters(table, "", None, year_from=year_from,
                                                       year_to=year_to, link_review=link_review)]
@@ -998,6 +1020,9 @@ def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scop
         if unit_id is not None:
             match, _ = unit_record_filter(conn, kind, unit_id)
             filters.append(match)
+        if targets is not None:
+            rows = conn.execute(select(table.c.id, table.c.created_at, table.c.updated_at).where(table.c.id.in_(ids)))
+            check_bulk_targets(targets, rows)
         result = conn.execute(update(table).where(table.c.review_status != target, *filters).values(
             review_status=target, updated_at=now()))
         return result.rowcount

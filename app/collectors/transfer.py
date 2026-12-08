@@ -43,6 +43,7 @@ FIELDS = {
 }
 LABEL = re.compile(r"(?:" + "|".join(f"(?P<{key}>{value})" for key, value in FIELDS.items()) + r")(?:\d+)?[:：]?")
 FILED = re.compile(r"专利申请权|申请阶段|申请中|尚未授权")
+SPLIT_AMOUNT = re.compile(r"(?<![\d.,])\d+(?:[ \t\u00a0\u3000]+\d+)+(?:\.\d+)?(?=[ \t\u00a0\u3000]*(?:亿元|万元|千元|元))")
 MODES = (
     ("专利申请权转让", r"专利申请权转让"),
     ("专利权转让", r"专利权转让|专利转让"),
@@ -51,6 +52,10 @@ MODES = (
     ("作价入股", r"作价入股|作价投资"),
     ("产学研成果转化", r"产学研.{0,10}(?:合作|转化)"),
 )
+
+
+def clean_transfer_amounts(text):
+    return SPLIT_AMOUNT.sub(lambda match: re.sub(r"\s+", "", match[0]), text)
 
 
 def label_key(label):
@@ -251,9 +256,9 @@ class TransferCollector(NoticeCollector):
         if "现金奖励" not in title:
             yield Entry("projects", url, {
                 "项目名称": f"{name} · {first}" if first else name, "项目类型": "成果转化",
-                "委托单位/合作方": partner, "项目简介": intro, "交付成果": delivery or method,
+                "委托单位/合作方": partner, "项目简介": clean_transfer_amounts(intro), "交付成果": delivery or method,
                 "项目时间": published[:4], "负责人": responsible or people,
-                "是否可对外展示": "是", "备注": notes,
+                "是否可对外展示": "是", "备注": clean_transfer_amounts(notes),
             }, url, org_id=project_org, evidence_date=published, attachments=originals)
         for item in items:
             name = item.get("name")

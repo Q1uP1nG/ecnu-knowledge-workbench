@@ -1,7 +1,8 @@
 import hashlib
 import os
 import re
-from contextlib import closing
+import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,7 +14,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from .db import attachments, now, records
 from .errors import Cancelled, NotFound
-from .network import NetworkBoundary, checked_addresses, host_allowed, private_networks_for
+from .network import NetworkBoundary, ReadBudget, checked_addresses, host_allowed, private_networks_for
 
 TYPES = {
     ".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -22,6 +23,36 @@ TYPES = {
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 }
 IMAGE_TYPES = frozenset(value for value in TYPES.values() if value.startswith("image/"))
+
+
+@contextmanager
+def attachment_read_lease(db, *, timeout=30):
+    """Serialize the archive snapshot with cleanup, including other processes."""
+    from .store import Conflict
+
+    lock_path = db.path.with_name(db.path.name + ".attachments.lock")
+    deadline = time.monotonic() + timeout
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        while True:
+            lock_file.seek(0)
+            try:
+                acquire()
+                break
+            except (BlockingIOError, PermissionError, OSError) as exc:
+                if time.monotonic() >= deadline:
+                    raise Conflict("正在归档或清理原件，请等待结束后重试") from exc
+                time.sleep(0.1)
+        yield
 
 
 @dataclass(frozen=True)
@@ -200,7 +231,7 @@ def fetch_original(db, original, filename, context):
                 context.wait(max(retry_after, http["backoff_seconds"] * 2 ** attempt))
 
 
-def open_original_response(client, url, target, private_networks):
+def open_original_response(client, url, target, private_networks, budget=None, idle=18):
     host = target.hostname
     port = target.port or (443 if target.scheme == "https" else 80)
     error = httpx.ConnectError("附件下载域名未返回可用地址")
@@ -213,6 +244,8 @@ def open_original_response(client, url, target, private_networks):
         request = client.build_request("GET", httpx.URL(url).copy_with(host=str(address)),
                                        headers={"Host": target.netloc},
                                        extensions={"sni_hostname": host} if target.scheme == "https" else {})
+        if budget is not None:
+            request.extensions["timeout"] = budget.timeout(idle)
         try:
             return client.send(request, stream=True)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
@@ -223,6 +256,9 @@ def open_original_response(client, url, target, private_networks):
 def fetch_original_attempt(client, db, original, filename, context, hosts):
     url = original.url
     config = db.config["attachments"]
+    idle = db.config["http"]["timeout_seconds"]
+    budget = ReadBudget(config.get("total_timeout_seconds", idle * 6), config["max_bytes"],
+                        getattr(context, "check_cancelled", None))
     for _ in range(5):
         target = urlsplit(url)
         host = target.hostname or ""
@@ -231,7 +267,7 @@ def fetch_original_attempt(client, db, original, filename, context, hosts):
             raise LinkOnly("下载地址不在该来源的自动归档域名范围内")
         networks = private_networks_for(host, config)
         context.asset_wait()
-        with closing(open_original_response(client, url, target, networks)) as response:
+        with closing(open_original_response(client, url, target, networks, budget, idle)) as response:
             if response.is_redirect and response.headers.get("location"):
                 url = urljoin(url, response.headers["location"])
                 continue
@@ -253,7 +289,7 @@ def fetch_original_attempt(client, db, original, filename, context, hosts):
             extension = next(ext for ext, value in TYPES.items() if value == mime)
             if expected != mime:
                 filename = clean_filename(filename + extension)
-            return store_content(db, response.iter_bytes(), mime), filename
+            return store_content(db, budget.chunks(response), mime), filename
     raise ValueError("附件重定向次数过多")
 
 

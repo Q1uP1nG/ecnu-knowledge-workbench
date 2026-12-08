@@ -161,7 +161,8 @@ class RoundTwoAudit(TestCase):
 
         with patch("app.enrich.LLMEnricher") as model, patch("app.paper_enrichment.BATCH_SIZE", 1):
             model.return_value.enrich.side_effect = draft
-            started_job = client.post("/api/enrich/papers/jobs", json={"ids": [first["id"], last["id"]]})
+            targets = [{field: row[field] for field in ("id", "created_at", "updated_at")} for row in (first, last)]
+            started_job = client.post("/api/enrich/papers/jobs", json={"targets": targets})
             self.assertEqual(started_job.status_code, 202, started_job.text)
             try:
                 self.assertTrue(started.wait(3))

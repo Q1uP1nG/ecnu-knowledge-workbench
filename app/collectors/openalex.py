@@ -8,12 +8,13 @@ from sqlalchemy import select
 
 from ..attachments import Original
 from ..db import now, paper_keys, records
+from ..paper_text import authors_in_credit, clean_paper_text
 from ..store import Entry, doi_key, education_affiliation, units
 from .base import BaseCollector, FetchError, clean, link
 from .faculty import norm
 
 
-def abstract_text(index):
+def abstract_text(index, *, preserve_scripts=True):
     if not isinstance(index, dict):
         return None
     positions = {}
@@ -21,14 +22,26 @@ def abstract_text(index):
         for offset in offsets:
             if isinstance(offset, int) and offset >= 0:
                 positions[offset] = word
-    return " ".join(positions[i] for i in sorted(positions)) or None
+    return clean_paper_text(" ".join(positions[i] for i in sorted(positions)), preserve_scripts=preserve_scripts)
+
+
+def authorship_names(item, *, prefer_raw=False):
+    profile = item.get("author") or {}
+    display = authors_in_credit(profile.get("display_name"))
+    raw = authors_in_credit(item.get("raw_author_name"))
+    if len(raw) > len(display):
+        return raw
+    if prefer_raw and len(raw) == len(display):
+        return raw
+    return display or raw
 
 
 def paper_author_fields(work):
     authorships = work.get("authorships") or []
-    names = [clean((item.get("author") or {}).get("display_name")) for item in authorships]
-    corresponding = [name for name, item in zip(names, authorships) if name and item.get("is_corresponding")]
-    return {"作者": ",".join(filter(None, names)) or None, "第一作者": (names[0] or None) if names else None,
+    names = [authorship_names(item) for item in authorships]
+    corresponding = [name for group, item in zip(names, authorships) if item.get("is_corresponding") for name in group]
+    return {"作者": ",".join(name for group in names for name in group) or None,
+            "第一作者": names[0][0] if names and names[0] else None,
             "通讯作者/联系人": ",".join(corresponding) or None}
 
 
@@ -43,7 +56,7 @@ def paper_values(work):
                 seen.add(tag.casefold())
     location = work.get("primary_location") or {}
     return {
-        "论文标题": work.get("title") or work.get("display_name"),
+        "论文标题": clean_paper_text(work.get("title")) or clean_paper_text(work.get("display_name")),
         "发表期刊/会议": (location.get("source") or {}).get("display_name"),
         "发表年份": work.get("publication_year"),
         "技术领域关键词": ",".join(tags[:10]) or None,
@@ -135,8 +148,8 @@ class OpenAlexCollector(BaseCollector):
             match.append(f"publication_year:{year}")
         if state["start"]:
             match.append(f'{ "from_updated_date" if strategy == "updated" else "from_publication_date" }:{state["start"]}')
-        if strategy == "publication":
-            match.append(f'to_publication_date:{state["end"]}')
+        bound = "to_updated_date" if strategy == "updated" else "to_publication_date"
+        match.append(f'{bound}:{state["end"]}')
         mailto = os.environ.get("OPENALEX_MAILTO") or self.config.get("mailto")
         args = {"filter": ",".join(match), "per_page": size,
                 "select": "id,doi,title,display_name,publication_year,authorships,primary_location,best_oa_location,open_access,keywords,topics,concepts,abstract_inverted_index",
@@ -148,28 +161,40 @@ class OpenAlexCollector(BaseCollector):
         self.ctx.log("info", f'OpenAlex · {"更新日期" if strategy == "updated" else "发表日期"} · {state["start"] or "不限"}',
                      self.config["url"])
         # Keep the in-flight query separate from the last completed watermark.
+        processed = set(state.get("processed_ids", ()))
+        state = state | {"cursor": "*", "page": 1, "offset": 0}
         self.save_progress(checkpoint_key, prior, state)
         unit_names = self.unit_names()
         seen = 0
-        while limit is None or seen < limit:
+        scanned = set()
+        while True:
             paging = state["paging"]
             page_args = args | ({"cursor": state["cursor"]} if paging == "cursor" else {"page": state["page"]})
             payload = json.loads(self.fetch(self.config["url"], params=page_args))
             works, meta = payload.get("results"), payload.get("meta")
             if not isinstance(works, list) or not isinstance(meta, dict):
                 raise ValueError("OpenAlex 返回了无法识别的分页结构")
-            start = state["offset"]
-            end = len(works) if limit is None else min(len(works), start + limit - seen)
-            for work in works[start:end]:
+            for i, work in enumerate(works):
+                work_id = openalex_work_id(work)
+                if work_id in scanned:
+                    raise ValueError("OpenAlex 分页结果重复，本窗口将重新核对")
+                scanned.add(work_id)
+                if work_id in processed:
+                    continue
+                if limit is not None and seen >= limit:
+                    self.save_progress(checkpoint_key, prior, state | {"offset": i, "processed_ids": sorted(processed)})
+                    self.ctx.partial = True
+                    return
                 self.emit_work(work, unit_names)
-            seen += end - start
-            if end < len(works):
-                self.save_progress(checkpoint_key, prior, state | {"offset": end})
-                self.ctx.partial = True
-                return
+                processed.add(work_id)
+                seen += 1
             next_cursor = meta.get("next_cursor")
             has_more = bool(next_cursor) if paging == "cursor" else state["page"] * size < int(meta.get("count") or 0)
             if not works or not has_more:
+                total = meta.get("count")
+                if type(total) is int and len(scanned) != total:
+                    self.save_progress(checkpoint_key, prior, state | {"processed_ids": sorted(processed)})
+                    raise ValueError("OpenAlex 分页记录数与窗口总数不一致，本窗口将重新核对")
                 self.ctx.checkpoint(checkpoint_key, {"watermark": state["end"], "signature": signature})
                 return
             if paging == "page" and (state["page"] + 1) * size > 10000:
@@ -177,16 +202,13 @@ class OpenAlexCollector(BaseCollector):
             if paging == "cursor" and next_cursor == state["cursor"]:
                 raise ValueError("OpenAlex 返回了重复游标")
             state = state | {"cursor": next_cursor, "page": state["page"] + 1, "offset": 0}
-            self.save_progress(checkpoint_key, prior, state)
-        self.ctx.partial = True
+            self.save_progress(checkpoint_key, prior, state | {"processed_ids": sorted(processed)})
 
     def save_progress(self, strategy, prior, state):
         self.ctx.checkpoint(strategy, prior | {"inflight": state | {"saved_at": now()}})
 
     def emit_work(self, work, unit_names):
-        work_id = (work.get("id") or "").rstrip("/").rsplit("/", 1)[-1].upper()
-        if not re.fullmatch(r"W[0-9]+", work_id):
-            raise ValueError("OpenAlex 论文缺少可用的唯一 ID")
+        work_id = openalex_work_id(work)
         aliases = tuple(filter(None, (f"openalex:{work_id}", doi_key(work.get("doi")))))
         matches = self.match_units(work, unit_names)
         access = work.get("open_access") or {}
@@ -234,3 +256,10 @@ class OpenAlexCollector(BaseCollector):
                 if any(marker in raw for marker in markers) or institutions == {institution}:
                     affiliations.append(value)
         return set().union(*(match_affiliation_units(text, names) for text in affiliations))
+
+
+def openalex_work_id(work):
+    work_id = (work.get("id") or "").rstrip("/").rsplit("/", 1)[-1].upper()
+    if not re.fullmatch(r"W[0-9]+", work_id):
+        raise ValueError("OpenAlex 论文缺少可用的唯一 ID")
+    return work_id

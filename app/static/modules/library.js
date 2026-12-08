@@ -184,14 +184,23 @@ export default {
         if (request === this.recordRequest) this.recordsLoading = false;
       }
     },
-    recordSelected(id) { return this.selectAllMatches || this.selectedRecords.includes(id); },
+    recordSelected(id) {
+      const record = this.records.items.find(item => item.id === id);
+      return this.selectAllMatches || !!record && this.selectedRecords.some(item => item.id === id &&
+        item.created_at === record.created_at && item.updated_at === record.updated_at);
+    },
     selectRecord(id, checked) {
-      this.selectedRecords = checked ? [...this.selectedRecords, id] : this.selectedRecords.filter(value => value !== id);
+      const selected = this.selectedRecords.filter(value => value.id !== id);
+      const target = this.records.items.find(item => item.id === id);
+      if (checked && target) {
+        const { created_at, updated_at } = target;
+        selected.push({ id, created_at, updated_at });
+      }
+      this.selectedRecords = selected;
     },
     toggleSelection() {
-      const pageIds = new Set(this.records.items.map(item => item.id));
-      this.selectedRecords = this.selectedPage ? this.selectedRecords.filter(id => !pageIds.has(id)) :
-        [...new Set([...this.selectedRecords, ...pageIds])];
+      const checked = !this.selectedPage;
+      for (const { id } of this.records.items) this.selectRecord(id, checked);
     },
     isPaperTaskActive(task) { return ["running", "cancelling"].includes(task?.status); },
     async updatePaperTask(task) {
@@ -256,7 +265,7 @@ export default {
     captureBulkIntent(action) {
       if (this.confirmation || !this.selectionCurrent || !this.selectionCount) return null;
       const filtered = this.selectAllMatches;
-      const scope = filtered ? { ...this.appliedFilter, filtered: true } : { ids: this.selectedRecords };
+      const scope = filtered ? { ...this.appliedFilter, filtered: true } : { targets: this.selectedRecords };
       if (!filtered) {
         for (const key of ["unit_id", "year_from", "year_to", "link_review"]) {
           if (this.appliedFilter[key] != null) scope[key] = this.appliedFilter[key];

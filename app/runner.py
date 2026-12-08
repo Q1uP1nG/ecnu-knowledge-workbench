@@ -16,8 +16,9 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .collectors import COLLECTORS
 from .collectors.base import public_url
+from .collectors.faculty import clean_faculty_keywords
 from .attachments import register_original
-from .db import faculty_profile_checks, logs, now, records, runs, sources
+from .db import digest, faculty_keyword_states, faculty_profile_checks, logs, now, records, runs, sources
 from .enrich import BaseEnricher, FACULTY_DETAIL, FACULTY_KEYWORDS
 from .errors import Cancelled, NotFound
 from .faculty_keyword_model import KeywordModel, KeywordProviderError, TIMEOUT, deepseek_keyword_key, public_research_source
@@ -101,6 +102,7 @@ class RunContext:
         self.counts = dict.fromkeys(STATUS_KEYS, 0)
         self.messages = []
         self.last_asset_at = 0
+        self.last_cancel_check = 0
 
     def active(self, conn):
         row = conn.execute(select(runs.c.status, runs.c.cancel_requested_at).where(runs.c.id == self.run_id)).one_or_none()
@@ -124,6 +126,15 @@ class RunContext:
             with self.db.write() as conn:
                 self.active(conn)
                 conn.execute(update(runs).where(runs.c.id == self.run_id).values(heartbeat_at=now()))
+
+    def check_cancelled(self):
+        if self.stop.is_set():
+            raise Cancelled("工作台正在关闭")
+        checked_at = time.monotonic()
+        if not self.dry_run and checked_at - self.last_cancel_check >= 0.25:
+            with self.db.engine.connect() as conn:
+                self.active(conn)
+            self.last_cancel_check = checked_at
 
     def asset_wait(self):
         self.heartbeat()
@@ -174,13 +185,15 @@ class RunContext:
             self.log("info", f"试解析 {entry.kind} · {next(iter(entry.values.values()), '')}", entry.url)
             return "inserted"
         created_at = None
-        prior_faculty = {} if self.keyword_model and entry.faculty_research_source else None
+        prior_faculty = {} if entry.faculty_research_source and not self.options.get("replay_cache") else None
         with self.db.write() as conn:
             self.active(conn)
             result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True, prior_faculty=prior_faculty)
             if record_id and (entry.attachments or prior_faculty is not None):
                 table = records[entry.kind]
                 created_at = conn.scalar(select(table.c.created_at).where(table.c.id == record_id))
+            if prior_faculty is not None and created_at is not None:
+                self.mark_faculty_keyword_update(conn, entry, record_id, prior_faculty)
             if entry.kind in {"faculty", "papers", "patents"} and result in {"inserted", "updated"}:
                 request_refresh(conn)
             self.counts[result] += 1
@@ -199,29 +212,48 @@ class RunContext:
         if created_at is not None:
             for original in entry.attachments:
                 register_original(self.db, entry.kind, record_id, original, self, created_at=created_at)
-        if prior_faculty is not None and created_at is not None:
-            self.extract_faculty_keywords(entry, record_id, created_at, prior_faculty)
+        if self.keyword_model and prior_faculty is not None and created_at is not None:
+            self.extract_faculty_keywords(entry, record_id, created_at)
         return result
 
-    def extract_faculty_keywords(self, entry, record_id, created_at, prior):
+    def mark_faculty_keyword_update(self, conn, entry, record_id, prior):
+        table = records["faculty"]
+        states = faculty_keyword_states
+        values, locks = conn.execute(select(table.c["values"], table.c.locked_fields)
+                                     .where(table.c.id == record_id)).one()
+        url, supplied = entry.faculty_research_source
+        detail = supplied.strip()
+        if ({FACULTY_DETAIL, FACULTY_KEYWORDS} & set(locks) or values.get(FACULTY_DETAIL) != detail
+                or not public_research_source(values, url)):
+            return
+        state = conn.execute(select(states).where(states.c.faculty_id == record_id)).mappings().one_or_none()
+        if state is None:
+            pending = not values.get(FACULTY_KEYWORDS) or prior.get("detail", detail) != detail
+            conn.execute(sqlite_insert(states).values(faculty_id=record_id, pending=pending,
+                         completed_hash=None if pending else digest(detail)).on_conflict_do_nothing())
+        elif state["completed_hash"] != digest(detail) or not values.get(FACULTY_KEYWORDS):
+            conn.execute(update(states).where(states.c.faculty_id == record_id).values(pending=True))
+
+    def extract_faculty_keywords(self, entry, record_id, created_at):
         url, detail = entry.faculty_research_source
         detail = detail.strip()
         table = records["faculty"]
         with self.db.engine.connect() as conn:
             row = conn.execute(select(table).where(table.c.id == record_id,
                                                    table.c.created_at == created_at)).mappings().one_or_none()
+            pending = conn.scalar(select(faculty_keyword_states.c.pending)
+                                  .where(faculty_keyword_states.c.faculty_id == record_id))
         if not row or {FACULTY_DETAIL, FACULTY_KEYWORDS} & set(row["locked_fields"]):
             return
         values = row["values"]
-        if values.get(FACULTY_DETAIL) != detail or (
-                values.get(FACULTY_KEYWORDS) and ("detail" not in prior or prior["detail"] == detail)):
+        if not pending or values.get(FACULTY_DETAIL) != detail:
             return
         source = public_research_source(values, url)
         if not source:
             return
         self.heartbeat()
         try:
-            keywords = self.keyword_model.extract(source)
+            keywords = clean_faculty_keywords(self.keyword_model.extract(source), values.get("姓名"), model_output=True)
         except KeywordProviderError as exc:
             self.keyword_failures += 1
             if self.keyword_failures >= 3:
@@ -231,15 +263,24 @@ class RunContext:
                 self.log("warning", f"{exc}，当前教师关键词保留原值，采集继续")
             return
         self.keyword_failures = 0
-        if not keywords or keywords == values.get(FACULTY_KEYWORDS):
+        if not keywords:
             return
         with self.db.write() as conn:
             self.active(conn)
+            if keywords == values.get(FACULTY_KEYWORDS):
+                unchanged = conn.scalar(select(table.c.id).where(
+                    table.c.id == record_id, table.c.created_at == created_at, table.c.updated_at == row["updated_at"]))
+                if unchanged:
+                    conn.execute(update(faculty_keyword_states).where(faculty_keyword_states.c.faculty_id == record_id)
+                                 .values(completed_hash=digest(detail), pending=False))
+                return
             saved = conn.execute(update(table).where(
                 table.c.id == record_id, table.c.created_at == row["created_at"],
                 table.c.updated_at == row["updated_at"],
             ).values(values=values | {FACULTY_KEYWORDS: keywords}, updated_at=now()))
             if saved.rowcount:
+                conn.execute(update(faculty_keyword_states).where(faculty_keyword_states.c.faculty_id == record_id)
+                             .values(completed_hash=digest(detail), pending=False))
                 request_refresh(conn)
 
 
@@ -294,10 +335,13 @@ class RunManager:
     def execute(self, source_id, mode="incremental", *, overrides=None, unlimited=False, dry_run=False,
                 trigger="cli", claim=None):
         source = self.db.source(source_id)
-        options = source["options"] | options_for(source_id, overrides or {}, scoped=True)
+        scoped = options_for(source_id, overrides or {}, scoped=True)
+        run_id, started = (None, now()) if dry_run else (claim or self.claim(source_id, mode, trigger))
+        if not dry_run and claim is None:
+            source = self.db.source(source_id)
+        options = source["options"] | scoped
         if unlimited:
             options = {key: 0 if key.startswith("max_") else value for key, value in options.items()}
-        run_id, started = (None, now()) if dry_run else (claim or self.claim(source_id, mode, trigger))
         ctx = RunContext(self, source, run_id, started, mode, options, dry_run)
         start = time.monotonic()
         fatal_error = None

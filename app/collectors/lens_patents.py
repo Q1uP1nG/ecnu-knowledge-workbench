@@ -204,16 +204,24 @@ class LensPatentCollector(BaseCollector):
         previous = self.ctx.previous_cursor.get(key, {}) if self.ctx.mode == "incremental" else {}
         if previous.get("watermark"):
             start = max(start, date.fromisoformat(previous["watermark"]) - timedelta(days=30))
-        windows = previous.get("windows") or [[start.isoformat(), end.isoformat(), 0]]
+        windows = [list(window[:2]) for window in previous.get("windows", ())] or [[start.isoformat(), end.isoformat()]]
         ceiling = previous.get("ceiling") if previous.get("windows") else end.isoformat()
+        processed = set(previous.get("processed_ids", ()))
         limit = self.options.get("max_patents") or float("inf")
         count = 0
-        while windows and count < limit:
-            lower, upper, offset = windows[0]
+        offset = 0
+        scanned = set()
+
+        def checkpoint():
+            self.ctx.checkpoint(key, {"windows": windows, "ceiling": ceiling, "processed_ids": sorted(processed)}
+                                if windows else {"watermark": ceiling})
+
+        while windows:
+            lower, upper = windows[0]
             if lower > upper:
                 windows.pop(0)
                 continue
-            size = min(100, limit - count, OFFSET_LIMIT - offset)
+            size = min(100, OFFSET_LIMIT - offset)
             page = self.request(self.query(lower, upper, order, offset, size), credential) if size > 0 else None
             total = page.get("total") if page is not None else None
             if page is None or type(total) is int and total > OFFSET_LIMIT:
@@ -221,16 +229,37 @@ class LensPatentCollector(BaseCollector):
                 if begin == finish:
                     raise ValueError("Lens 同一天的结果超过分页上限，请缩小申请人或专利局范围")
                 pivot = begin + (finish - begin) // 2
-                parts = [[lower, pivot.isoformat(), 0], [(pivot + timedelta(days=1)).isoformat(), upper, 0]]
+                parts = [[lower, pivot.isoformat()], [(pivot + timedelta(days=1)).isoformat(), upper]]
                 windows[:1] = parts if order == "asc" else parts[::-1]
+                offset = 0
+                scanned.clear()
             else:
                 items = page["data"]
                 for patent in items:
+                    ident = patent.get("lens_id")
+                    if not ident and patent.get("doc_number"):
+                        ident = ":".join(str(patent.get(field) or "") for field in ("jurisdiction", "doc_number", "kind"))
+                    if not ident or ident in scanned:
+                        checkpoint()
+                        raise ValueError("Lens 分页出现不明或重复的专利标识，本窗口将重新核对")
+                    scanned.add(ident)
+                    if ident in processed:
+                        continue
+                    if count >= limit:
+                        checkpoint()
+                        self.ctx.partial = True
+                        return
                     self.emit_patent(patent)
-                count += len(items)
+                    processed.add(ident)
+                    count += 1
                 if len(items) < size or type(total) is int and offset + len(items) >= total:
+                    if type(total) is int and len(scanned) != total:
+                        checkpoint()
+                        raise ValueError("Lens 分页记录数与窗口总数不一致，本窗口将重新核对")
                     windows.pop(0)
+                    offset = 0
+                    scanned.clear()
                 else:
-                    windows[0][2] += len(items)
-            self.ctx.checkpoint(key, {"windows": windows, "ceiling": ceiling} if windows else {"watermark": ceiling})
+                    offset += len(items)
+            checkpoint()
         self.ctx.partial = bool(windows)
