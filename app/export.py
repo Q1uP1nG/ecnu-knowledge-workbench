@@ -16,10 +16,11 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.hyperlink import Hyperlink
 from sqlalchemy import func, select
 
+from . import store
 from .attachments import clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
-from .schema import AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, POLICY, RESEARCH, SERVICE, SPECS
-from .store import UNIT_RECORD_KINDS, record_filters, unit_record_filter
+from .schema import AMOUNTS, APPLICATION_STATUS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, POLICY, RESEARCH, SERVICE, SPECS
+from .store import UNIT_RECORD_KINDS, record_filters, record_view, unit_record_filter
 
 GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",),
           RESEARCH: UNIT_RECORD_KINDS}
@@ -45,21 +46,26 @@ POLICY_FILE_STATUSES = {"downloaded": "已打包", "manual": "已打包", "faile
 ZIP_MEMBER_LIMIT = 240
 
 
-def export_records(conn, kind, review, *, filters=()):
+def export_records(conn, kind, review, *, filters=(), as_of=None):
     table = records[kind]
     query = (select(table.c.id, table.c.record_code, table.c.source_url, table.c["values"])
              .where(*record_filters(table, "", review), *filters).order_by(table.c.id))
     if kind == "faculty":
         query = query.outerjoin(org, org.c.id == table.c.org_unit_id).add_columns(org.c.name.label("linked_unit"))
-    yield from conn.execute(query).mappings()
+    if kind == "policies" and as_of is None:
+        as_of = store.local_date()
+    for row in conn.execute(query).mappings():
+        yield record_view(kind, row, as_of=as_of) if kind == "policies" else row
 
 
-def column_names(kind):
+def column_names(kind, *, include_calculated=False):
     spec = SPECS[kind]
     if kind == "services":
         return spec.fields[:-2] + spec.sections[0][1] + spec.fields[-2:]
     if kind == "faculty":
         return spec.fields + (FACULTY_UNIT_COLUMN,)
+    if kind == "policies" and include_calculated:
+        return spec.fields + (APPLICATION_STATUS,)
     return spec.fields + tuple(field for _, columns in spec.sections for field in columns)
 
 
@@ -144,7 +150,7 @@ def policy_file_index(workbook, manifest):
 
 
 def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, compact=False, filters=(),
-               policy_manifest=None):
+               policy_manifest=None, as_of=None):
     workbook = Workbook()
     workbook.remove(workbook.active)
     affected = set()
@@ -158,12 +164,12 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
         sheet.freeze_panes = "B3" if sheet_name == RESEARCH else "B2"
         widths = {}
         for kind in kinds:
-            for i, field in enumerate(column_names(kind), 1):
+            for i, field in enumerate(column_names(kind, include_calculated=not template), 1):
                 width = 46 if field in WIDE_FIELDS else max(16, len(field) * 2 + 3)
                 widths[i] = max(widths.get(i, 0), width)
         row_index = 1
         for kind in kinds:
-            fields = column_names(kind)
+            fields = column_names(kind, include_calculated=not template)
             paired = kind == "policies" and policy_manifest is not None
             if paired:
                 extra = ("记录编号", "原件与附件")
@@ -172,6 +178,10 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
                 write_row(sheet, row_index, [SPECS[kind].label] + [""] * (len(fields) - 1), section=True)
                 row_index += 1
             write_row(sheet, row_index, fields + extra if paired else fields, header=True)
+            if kind == "policies" and not template:
+                sheet.cell(row_index, fields.index(APPLICATION_STATUS) + 1).comment = Comment(
+                    "按导出当天的上海日期计算。截止当天仍计入申报期，具体截止时刻以原文为准。", "知识库工作台"
+                )
             if template:
                 spec = SPECS[kind]
                 for index, field in enumerate(fields, 1):
@@ -201,7 +211,7 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
                 write_row(sheet, row_index, [None] * len(fields), widths=widths)
                 row_index += 1
             elif kinds_filter is None or kind in kinds_filter:
-                for row in export_records(conn, kind, review, filters=filters):
+                for row in export_records(conn, kind, review, filters=filters, as_of=as_of):
                     for entry in horizontal_rows(kind, row["values"]):
                         if kind == "faculty":
                             entry = entry | {FACULTY_UNIT_COLUMN: row["linked_unit"]}
@@ -256,12 +266,13 @@ def excel_file(db, review, *, strict=False, with_count=False, school=False, kind
     return (content, count) if with_count else content
 
 
-def iter_json(conn, kinds, review):
+def iter_json(conn, kinds, review, *, as_of=None):
     for kind in kinds:
         spec = SPECS[kind]
-        for result in export_records(conn, kind, review):
+        for result in export_records(conn, kind, review, as_of=as_of):
             values = result["values"]
-            row = {field: values.get(field) for field in spec.fields}
+            fields = spec.fields + (APPLICATION_STATUS,) if kind == "policies" else spec.fields
+            row = {field: values.get(field) for field in fields}
             for name, fields in spec.sections:
                 row[name] = [{field: item.get(field) for field in fields} for item in values.get(name, [])]
             if len(kinds) > 1:
@@ -275,7 +286,8 @@ def json_lines(db, kinds, review):
         yield from iter_json(conn, kinds, review)
 
 
-def bundle_file(db, review, strict=False, *, scope="all"):
+def bundle_file(db, review, strict=False, *, scope="all", as_of=None):
+    as_of = as_of or store.local_date()
     with NamedTemporaryFile(suffix=".zip", delete=False) as temporary:
         output = Path(temporary.name)
     try:
@@ -286,9 +298,9 @@ def bundle_file(db, review, strict=False, *, scope="all"):
             policies = scope == "policies"
             kinds = ("policies",) if policies else SCHOOL_KINDS if school else tuple(SPECS)
             with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
-                manifest = archive_originals(db, conn, archive, review, kinds=kinds)
+                manifest = archive_originals(db, conn, archive, review, kinds=kinds, as_of=as_of)
                 truncated = save_excel(conn, review, workbook, strict, kinds_filter=kinds, compact=policies,
-                                       policy_manifest=manifest if "policies" in kinds else None)
+                                       policy_manifest=manifest if "policies" in kinds else None, as_of=as_of)
                 name = EXCEL_NAMES["policies"] if policies else SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME
                 archive.write(workbook, name)
                 if school:
@@ -296,7 +308,7 @@ def bundle_file(db, review, strict=False, *, scope="all"):
                     archive.writestr("论文院系关联.csv", school_paper_links_csv(conn, review))
                 if truncated:
                     with archive.open("完整记录.jsonl", "w") as full_records:
-                        for line in iter_json(conn, kinds, review):
+                        for line in iter_json(conn, kinds, review, as_of=as_of):
                             full_records.write(line.encode("utf-8"))
                 headers = {"库": "知识库", "编号": "记录编号", "标题": "记录标题", "种类": "原件类型",
                            "状态": "取得状态", "包内": "包内相对路径", "来源": "原始URL", "原因": "失败原因",
@@ -335,7 +347,7 @@ def archive_member_path(group, label, file_id, filename):
     return f"{prefix}{stem}{name.suffix}"
 
 
-def archive_originals(db, conn, archive, review, *, kinds):
+def archive_originals(db, conn, archive, review, *, kinds, as_of):
     manifest = []
     for kind in kinds:
         spec = SPECS[kind]
@@ -350,7 +362,7 @@ def archive_originals(db, conn, archive, review, *, kinds):
                 continue
             by_record[file["record_id"]].append(file)
         group = f"{spec.sheet}_{spec.label}" if spec.sheet == RESEARCH else spec.sheet
-        for row in export_records(conn, kind, review):
+        for row in export_records(conn, kind, review, as_of=as_of):
             title = row["values"].get(spec.title) or ""
             code = row["record_code"] or f'{row["id"]:04d}'
             base = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",

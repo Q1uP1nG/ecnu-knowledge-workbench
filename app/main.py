@@ -35,7 +35,7 @@ from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
 from .store import (Conflict, batch_review, delete_record, descendants, list_records, list_tombstones, local_date,
-                    paper_core_problem_conditions, research_platform_units, restore_tombstone, save_record, unit_links,
+                    paper_core_problem_conditions, record_view, research_platform_units, restore_tombstone, save_record, unit_links,
                     unit_record_counts, units)
 
 STATIC = ROOT / "app" / "static"
@@ -518,7 +518,7 @@ def create_app(db_path=None):
     def edit_record(kind: str, form: RecordForm, record_id: int | None = None):
         ensure_kind(kind)
         ensure_url(form.source_url)
-        return save_record(app.state.db, kind, record_id, form)
+        return record_view(kind, save_record(app.state.db, kind, record_id, form))
 
     @app.get("/api/records/{kind}/{record_id}")
     def record_detail(kind: str, record_id: int):
@@ -528,7 +528,7 @@ def create_app(db_path=None):
             row = conn.execute(select(table).where(table.c.id == record_id)).mappings().one_or_none()
             if row is None:
                 raise NotFound("记录不存在")
-            return unit_links(conn, [dict(row)])[0] if kind == "papers" else dict(row)
+            return unit_links(conn, [dict(row)])[0] if kind == "papers" else record_view(kind, row)
 
     @app.get("/api/records/{kind}/{record_id}/related")
     def record_relations(kind: str, record_id: int, limit: int = Query(10, ge=1, le=100),
@@ -680,9 +680,10 @@ def create_app(db_path=None):
 
     def build_bundle(review, strict, scope):
         school = school_scope(scope) if scope != "policies" else False
-        path, count = bundle_file(app.state.db, filter_review(review), strict, scope=scope)
+        as_of = local_date()
+        path, count = bundle_file(app.state.db, filter_review(review), strict, scope=scope, as_of=as_of)
         label = "华东师大扶持政策" if scope == "policies" else "华东师大学校侧知识库" if school else "华东师大科技园知识库"
-        filename = f"{label}交付包_{local_date().replace('-', '')}.zip"
+        filename = f"{label}交付包_{as_of.replace('-', '')}.zip"
         return path, attachment(filename) | {"X-Truncated-Records": str(count)}, count
 
     @app.get("/api/export/bundle")

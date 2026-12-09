@@ -3,8 +3,8 @@ import { readRoute, writeRoute } from "./route.js?v=relation-review";
 import dashboard from "./modules/dashboard.js?v=workbench-modules";
 import units from "./modules/units.js?v=workbench-modules";
 import sources from "./modules/sources.js?v=audit-fixes";
-import library from "./modules/library.js?v=relation-review";
-import drawer from "./modules/drawer.js?v=relation-review";
+import library from "./modules/library.js?v=application-status";
+import drawer from "./modules/drawer.js?v=application-status";
 import drawerRelations from "./modules/drawer-relations.js?v=audit-fixes";
 import exchange from "./modules/exchange.js?v=zip-native-download";
 

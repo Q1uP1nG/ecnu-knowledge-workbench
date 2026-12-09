@@ -117,6 +117,7 @@ export default {
       this.allowRecrawl = false;
       this.pickerQuery = "";
       const values = record ? clone(record.values) : {};
+      if (kind === "policies") delete values["申报状态"];
       for (const section of this.schema[kind].sections) values[section.name] ||= [];
       this.draft = { values, review_status: record?.review_status || "pending", org_unit_id: record?.org_unit_id ?? newUnit ?? null,
                      source_url: record?.source_url || "" };

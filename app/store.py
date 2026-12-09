@@ -1,7 +1,7 @@
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -16,7 +16,7 @@ from .errors import NotFound
 from .paper_authors import (AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates, linked_author_names,
                             remember_source_authors)
 from .patent_identity import patent_key, patent_lookup_keys
-from .schema import REVIEW, SPECS, clean_values
+from .schema import APPLICATION_STATUS, REVIEW, SPECS, clean_values
 
 
 class Conflict(ValueError):
@@ -129,6 +129,37 @@ class Unit:
 
 def local_date():
     return datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+
+
+def record_view(kind, row, *, as_of=None):
+    result = dict(row)
+    if kind != "policies":
+        return result
+    values = result["values"]
+    start = values.get("申报开始时间")
+    deadline = values.get("申报截止时间")
+    today = as_of or local_date()
+    try:
+        if start and date.fromisoformat(start).isoformat() != start:
+            raise ValueError
+        if deadline and deadline != "长期" and date.fromisoformat(deadline).isoformat() != deadline:
+            raise ValueError
+        if start and deadline and deadline != "长期" and start > deadline:
+            raise ValueError
+    except (ValueError, TypeError):
+        status = "待确认"
+    else:
+        if start and today < start:
+            status = "未开始"
+        elif deadline == "长期":
+            status = "长期受理"
+        elif not deadline:
+            status = "待确认"
+        elif today > deadline:
+            status = "已截止"
+        else:
+            status = "申报中" if start else "未截止"
+    return result | {"values": values | {APPLICATION_STATUS: status}}
 
 
 def next_code(conn, kind):
@@ -785,7 +816,8 @@ def list_records(db, kind, *, query="", review=None, unit_id=None, limit=25, off
             filters.append(older)
         total = conn.scalar(select(func.count()).select_from(table).where(*filters))
         query = select(table).where(*filters).order_by(*order).offset(offset).limit(limit)
-        rows = [dict(row) for row in conn.execute(query).mappings()]
+        as_of = local_date() if kind == "policies" else None
+        rows = [record_view(kind, row, as_of=as_of) for row in conn.execute(query).mappings()]
         result = {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
         return result | {"platform_scholars": True} if aggregated else result
 

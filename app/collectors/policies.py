@@ -30,7 +30,7 @@ BENEFIT = re.compile(
 FUND_THRESHOLD = re.compile(
     r"(?:营业收入|营收|注册资本|设备原值|仪器设备|研发费用|研发投入|占比).{0,15}(?:不低于|不少于|不超过)|"
     r"申报条件|认定条件|指标要求|应具备|应当具备|须具备|经费总额|资助项目总|拨款总|共同资助|首批拨款|"
-    r"总奖金额|参赛作品总数|限期整改"
+    r"总奖金额|总奖金池|参赛作品总数|当年参评机构的|限期整改"
 )
 DEADLINE = re.compile(
     r"(?:申报|申请|报名|填报|申领|征集|参赛|受理).{0,35}(?:截止|截至|时间|日期|期限|起止|开放|前提交|前报送|止)|"
@@ -40,11 +40,15 @@ DEADLINE = re.compile(
 )
 TIME_CUTOFF = re.compile(
     r"(?<!\d)(?:(20\d{2})\s*[-./年]\s*)?(\d{1,2})\s*[-./月]\s*"
-    r"(?:(\d{1,2})(?:日|号)?|(底|末))(?!\d)"
+    r"(?:(\d{1,2})(?!\d)(?:日|号)?|(底|末)(?!\d))"
 )
 ANNUAL_APPLICATION = re.compile(
     r"(20\d{2})\s*年?\s*(?:至|到|[-—–])\s*(20\d{2})\s*年\s*[，,]?\s*"
     r"每年\s*((?:(?:提交|报送)(?:申报|申请|报名)材料|(?:申报|申请|报名|受理))[^。；;，,]*)"
+)
+REVIEW_DEADLINE_ACTOR = re.compile(
+    r"^(?:(?:线上|线下)?申报[：:]\s*)?(?:请)?(?:推荐单位(?:应|须|请)|各投促中心|"
+    r"各(?:区|县|地区)(?:投促分中心|发展改革委|知识产权局|人力资源社会保障局|.{0,12}主管部门))"
 )
 NON_POLICY = re.compile(
     r"政策月报|入选名单|遴选结果|拟认定|拟入库|拟支持|拟立项|名单公示|公布.{0,30}(?:名单|结果)|"
@@ -54,6 +58,7 @@ NON_POLICY = re.compile(
     r"(?:举行|举办).{0,50}(?:决赛|颁奖仪式)$|(?:决赛|颁奖仪式).{0,20}(?:举行|举办|落幕|结束)$|"
     r"(?:获奖|授奖|联合发起高校|推荐参赛).{0,8}名单|"
     r"(?:口号|会徽|吉祥物|主题歌|宣传内容).{0,16}征集|"
+    r"征集.{0,40}(?:相关工作情况|工作开展情况)(?:的)?(?:通知|公告)$|"
     r"召开.{0,30}(?:大会|会议)|项目立项的通知|下达.{0,30}(?:经费|资金).{0,8}通知|"
     r"政策专题培训|政策.{0,8}(?:宣讲会|培训会)|^样例新闻[-—:：]|^测试新闻"
 )
@@ -213,12 +218,52 @@ def dates_in(text, published):
     return found
 
 
+def submission_windows(line, published):
+    for sentence in re.split(r"[。；;！？!?]", line):
+        sentence = policy_heading(sentence.strip())[1]
+        if REVIEW_DEADLINE_ACTOR.match(sentence):
+            continue
+        if re.search(r"转报|审核推荐|预审推荐|推荐单位(?:应|须|请)|参会报名|报名参会|宣介会报名|会议报名", sentence):
+            continue
+        matches = list(TIME_CUTOFF.finditer(sentence))
+        for index, match in enumerate(matches):
+            before = sentence[:match.start()]
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(sentence)
+            after = sentence[match.end():end]
+            if index and re.search(r"纸质(?:申报|申请)?材料.{0,25}(?:递送|送至|提交|报送)", after):
+                first = matches[index - 1]
+                if re.search(r"(?:申报|申请)(?:单位|企业|人).{0,30}(?:于|在)\s*$", sentence[:first.start()]) and re.fullmatch(
+                    r"\s*(?:至|到|[-—–~～])\s*", sentence[first.end():match.start()]
+                ):
+                    stamps = dates_in(sentence[first.start():match.end()], published)
+                    if len(stamps) == 2 and stamps[0] <= stamps[1]:
+                        yield stamps[0], stamps[1]
+            since_now = bool(re.search(r"即日起\s*[至到]\s*$", before))
+            if not since_now and not re.match(
+                r"\s*(?:上午|下午|中午)?\s*(?:\d{1,2}[:：]\d{2}|\d{1,2}[时点](?:\d{1,2}分?)?)?\s*(?:前|之前)", after
+            ):
+                continue
+            if re.search(r"审核截止|材料补正|完成验收|经费决算|总结报告", before[-45:] + after):
+                continue
+            if re.search(r"(?:进行|严格)审核", before[-50:]):
+                continue
+            online = re.search(r"(?:进行|完成|在线|网上|线上)\s*(?:申报|申请|报名|填报)(?!单位|条件|人)", after)
+            submit = re.search(r"提交|上传|报送|邮寄|发送|递交|函报|送至|递送", after)
+            evidence = re.search(r"(?:申报|申请|报名)(?:材料|(?:汇总)?表|书|单位|企业)|征集表", before[-90:] + after)
+            if online or submit and evidence:
+                if stamps := dates_in(match[0], published):
+                    if not since_now or not published or stamps[0] >= published:
+                        yield "", stamps[0]
+
+
 def cutoff(lines, published, title=""):
     dates = []
     annual_deadlines = []
     today = local_date()
     long_term = False
     for index, line in enumerate(lines):
+        line = "".join(sentence for sentence in re.split(r"(?<=[。；;！？!?])", line)
+                       if not REVIEW_DEADLINE_ACTOR.match(policy_heading(sentence.strip())[1]))
         for annual in ANNUAL_APPLICATION.finditer(line):
             first_year, last_year = map(int, annual.group(1, 2))
             window = annual[3]
@@ -229,6 +274,7 @@ def cutoff(lines, published, title=""):
                         if stamp := _safe_date(year, stamps[-1][5:7], stamps[-1][8:10]):
                             annual_deadlines.append(stamp)
         line = ANNUAL_APPLICATION.sub("", line)
+        dates.extend(end for _, end in submission_windows(line, published))
         for sentence in re.split(r"[。；;]", line):
             if re.match(r"\s*(?:各区|各县|各投促中心)", sentence) or "转报" in sentence:
                 continue
@@ -257,7 +303,7 @@ def cutoff(lines, published, title=""):
                     stamps = dates_in(following, published)
             if stamps:
                 if len(stamps) == 1 and not re.search(r"截止|截至", clause) and (
-                    re.search(r"开始|起始|启动", clause) or re.search(r"截止|截至", line)
+                    re.search(r"开始|起始|启动|开放(?:时间|日期)", clause) or re.search(r"截止|截至", line)
                 ):
                     continue
                 dates.append(stamps[-1])
@@ -275,6 +321,37 @@ def policy_heading(line):
             heading = line[match.end():]
             return level, re.sub(r"^[（(]([^（）()]{2,20})[）)]", r"\1：", heading)
     return None, line
+
+
+def application_start(lines, published, expiry):
+    starts = set()
+    for index, line in enumerate(lines):
+        starts.update(start for start, end in submission_windows(line, published) if start and end == expiry)
+        for sentence in re.split(r"[。；;！？!?]", line):
+            sentence = policy_heading(sentence.strip())[1]
+            if REVIEW_DEADLINE_ACTOR.match(sentence) or ANNUAL_APPLICATION.search(sentence) or re.search(
+                r"转报|审核推荐|内部审核|参会报名|报名参会|会议报名|宣讲会|验收", sentence
+            ):
+                continue
+            marker = re.search(
+                r"(?:申报|申请|报名|填报|申领|受理)(?:[：:]|.{0,12}?(?:时间|日期|期限|起止|起始|开始|启动|开放))",
+                sentence
+            )
+            if not marker or re.search(r"截止|截至|停止", marker[0]):
+                continue
+            window = sentence[marker.end():]
+            if not window.strip(" ：:") and index + 1 < len(lines):
+                window = lines[index + 1]
+            matches = list(TIME_CUTOFF.finditer(window))
+            stamps = dates_in(window, published)
+            if len(matches) == len(stamps) == 2 and stamps[-1] == expiry:
+                separator = window[matches[0].end():matches[1].start()]
+                if stamps[0] <= expiry and re.search(r"至|到|[-—–~～]|截止|截至", separator):
+                    starts.add(stamps[0])
+            elif len(matches) == len(stamps) == 1 and re.search(r"起始|开始|启动|开放", marker[0]):
+                if not re.search(r"截止|截至|停止", sentence) and (not expiry or expiry == "长期" or stamps[0] <= expiry):
+                    starts.add(stamps[0])
+    return next(iter(starts)) if len(starts) == 1 else ""
 
 
 def policy_validity(lines, published, expiry):
@@ -398,7 +475,12 @@ def extract_support_tags(lines, title=""):
 def extract_fund_tags(lines):
     found = []
     for line in lines:
-        for clause in re.split(r"[。；;]", line):
+        for clause in re.split(r"[。；;！!？?]", line):
+            if history := re.search(r"(?:历届|往届|(?:大赛|赛事)至今|至今.{0,10}届|累计兑现|已累计发放|已举办.{0,8}届)", clause):
+                restart = re.search(r"[，,]\s*(?=本届|本年度|本次|本批|今年)", clause[history.end():])
+                if not restart:
+                    continue
+                clause = clause[history.end() + restart.end():]
             clause = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", clause)
             parts = [part.strip() for part in re.split(r"[，,]", clause) if part.strip()]
             eligible = [part for part in parts if not FUND_THRESHOLD.search(part)
@@ -425,6 +507,14 @@ def policy_type(title):
     if re.search(r"资质|认定|科技型中小企业评价|创新型、专精特新|高新技术企业|小巨人|企业技术中心", title):
         return "资质认定"
     return "扶持政策"
+
+
+def is_selection_result(title, lines):
+    if not re.search(r"关于(?:确定|公布).{0,65}(?:项目|基地|名单)的(?:通知|公告)$", title):
+        return False
+    intro = "".join(lines[:8])
+    return bool(re.search(r"确定.{0,45}列入|经(?:专家评议|专家评审|评审遴选).{0,40}(?:确定|入选|列入)", intro)
+                and not re.search(r"(?:现|将|拟)(?:组织)?开展.{0,30}(?:补充|下一批).{0,10}申报", intro))
 
 
 def source_doc_name(lines, title):
@@ -829,7 +919,7 @@ class PolicyCollector(NoticeCollector):
                 aliases = (*aliases, "policy-cloud:" + code)
             originals = entry.attachments
             if replay_urls is not None:
-                originals = tuple(replace(original, fetchable=False) for original in originals)
+                originals = self.replay_attachments(originals)
             yield replace(entry, aliases=aliases, attachments=originals, policy_document_update=True)
 
     def replay(self):
@@ -955,7 +1045,7 @@ class PolicyCollector(NoticeCollector):
         if not lines and not article.find("img"):
             return
         title = resolve_title(title, article, lines)
-        if title in GENERIC_TITLES or NON_POLICY.search(title) or EXCLUDE_TOPICS.search(title):
+        if title in GENERIC_TITLES or NON_POLICY.search(title) or EXCLUDE_TOPICS.search(title) or is_selection_result(title, lines):
             return
         published = original_date(lines, published, include_cover=bool(document_text))
         expiry = cutoff(lines, published, title)
@@ -1031,6 +1121,7 @@ class PolicyCollector(NoticeCollector):
             "政策名称": title, "政策类型": kind, "发布部门": department, "所属区域": region,
             "政策摘要": summary, "支持对象": support_text,
             "资助金额/力度": fund_text, "政策发布时间": published,
+            "申报开始时间": application_start(lines, published, expiry),
             "申报截止时间": expiry, "政策有效性": validity,
             "来源": source_doc_name(lines, title), "政策附件": "、".join(names) or "无",
             "原文目录": outline, "标题": title, "分类": kind, "标签": region,

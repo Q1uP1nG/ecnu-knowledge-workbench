@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, records
 from .export import FACULTY_UNIT_COLUMN, GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
-from .schema import DATES, RESEARCH, SPECS, clean_values
+from .schema import APPLICATION_STATUS, DATES, RESEARCH, SPECS, clean_values
 from .store import Conflict, doi_key, find_patent, unit_links, write_record
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -134,7 +134,7 @@ def parse_workbook(payload, errors, ignored_columns=None):
                     errors.append(row.issue("请先填写科研分区名及字段表头"))
                     continue
                 if headers is None:
-                    allowed = set(column_names(kind)) | (AUX_COLUMNS if sections else set())
+                    allowed = set(column_names(kind, include_calculated=True)) | (AUX_COLUMNS if sections else set())
                     labels = [str(value).strip() if value is not None else "" for value in flat]
                     headers = [label if label in allowed or not label else None for label in labels]
                     waiting_header = False
@@ -158,6 +158,8 @@ def parse_workbook(payload, errors, ignored_columns=None):
                 has_data = False
                 for index, cell in enumerate(cells):
                     field = headers[index] if index < len(headers) else ""
+                    if kind == "policies" and field == APPLICATION_STATUS:
+                        continue
                     if field is None or cell.value is None or isinstance(cell.value, str) and not cell.value.strip():
                         continue
                     has_data = True

@@ -3,6 +3,7 @@ import json
 import time
 import unittest
 from io import BytesIO
+from itertools import chain, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -21,6 +22,7 @@ from app.collectors.base import clean
 from app.collectors.faculty import profile_key, research_keywords
 from app.collectors.openalex import OpenAlexCollector
 from app.db import Database, attachments
+from app.importer import parse_workbook
 from app.main import create_app
 from app.runner import RunManager
 from app.store import Entry, Unit, sync_units, units, upsert_entry
@@ -72,6 +74,75 @@ class PhaseTwo(unittest.TestCase):
         rows = [json.loads(line)["字段"] for line in response.text.splitlines()]
         self.assertEqual([next(value for value in (row.get("标题"), row.get("项目名称")) if value)
                           for row in rows], ["服务", "项目"])
+
+    def test_policy_application_status_changes_daily_across_reads_and_exports(self):
+        policies = {
+            "批次": {"申报开始时间": "2026-12-10", "申报截止时间": "2026-12-12", "政策有效性": "有效"},
+            "仅截止日": {"申报截止时间": "2026-12-12"},
+            "全年": {"申报截止时间": "长期"},
+            "缺失": {},
+            "日期冲突": {"申报开始时间": "2026-12-13", "申报截止时间": "2026-12-12"},
+        }
+        for title, dates in policies.items():
+            response = self.api("POST", "records/policies", json={"values": {"政策名称": title, **dates}})
+            self.assertEqual(response.status_code, 201, response.text)
+            if title == "批次":
+                record = response.json()
+
+        for date, current, legacy in (("2026-12-09", "未开始", "未截止"), ("2026-12-10", "申报中", "未截止"),
+                                      ("2026-12-12", "申报中", "未截止"), ("2026-12-13", "已截止", "已截止")):
+            with self.subTest(date=date), patch("app.store.local_date", return_value=date):
+                expected = {"批次": current, "仅截止日": legacy, "全年": "长期受理", "缺失": "待确认", "日期冲突": "待确认"}
+                rows = self.api("GET", "records/policies").json()["items"]
+                self.assertEqual({row["values"]["政策名称"]: row["values"]["申报状态"] for row in rows}, expected)
+                detail = self.api("GET", f"records/policies/{record['id']}").json()
+                self.assertEqual(detail["values"]["申报状态"], current)
+                self.assertEqual(detail["values"]["政策有效性"], "有效")
+                self.assertEqual(detail["updated_at"], record["updated_at"])
+
+        with patch("app.store.local_date", return_value="2026-12-13"), patch("app.main.local_date", return_value="2026-12-13"):
+            xlsx = self.api("GET", "export/xlsx?kind=policies")
+            bundle = self.api("GET", "export/bundle?scope=policies")
+            with ZipFile(BytesIO(bundle.content)) as archive:
+                filename, = (name for name in archive.namelist() if name.endswith(".xlsx"))
+                paired_xlsx = archive.read(filename)
+            for payload in (xlsx.content, paired_xlsx):
+                with BytesIO(payload) as stream:
+                    workbook = load_workbook(stream, read_only=True)
+                    try:
+                        fields, *rows = workbook["扶持政策知识库"].values
+                        self.assertEqual({row[0]: row[fields.index("申报状态")] for row in rows}, expected)
+                    finally:
+                        workbook.close()
+            jsonl = self.api("GET", "export/jsonl/policies")
+            self.assertEqual({row["政策名称"]: row["申报状态"] for row in map(json.loads, jsonl.text.splitlines())}, expected)
+
+        errors = []
+        rows = list(parse_workbook(xlsx.content, errors))
+        self.assertEqual(errors, [])
+        self.assertTrue(all("申报状态" not in row.values for row in rows))
+        self.assertEqual(rows[0].values["申报开始时间"], "2026-12-10")
+
+    def test_policy_bundle_keeps_one_application_date_across_midnight(self):
+        for title in ("甲政策", "乙政策"):
+            response = self.api("POST", "records/policies", json={"values": {
+                "政策名称": title, "申报截止时间": "2026-12-12", "政策摘要": "说明" * 17000,
+            }})
+            self.assertEqual(response.status_code, 201, response.text)
+        clock = chain(("2026-12-12",), repeat("2026-12-13"))
+        with patch("app.store.local_date", side_effect=clock), patch("app.main.local_date", return_value="2026-12-12"):
+            response = self.api("GET", "export/bundle?scope=policies")
+        self.assertIn("20261212.zip", response.headers["Content-Disposition"])
+        with ZipFile(BytesIO(response.content)) as archive:
+            workbook_name, = (name for name in archive.namelist() if name.endswith(".xlsx"))
+            workbook = load_workbook(BytesIO(archive.read(workbook_name)), read_only=True)
+            try:
+                fields, *rows = workbook["扶持政策知识库"].values
+                self.assertEqual([row[fields.index("申报状态")] for row in rows], ["未截止", "未截止"])
+            finally:
+                workbook.close()
+            rows = map(json.loads, archive.read("完整记录.jsonl").decode().splitlines())
+            self.assertEqual([row["申报状态"] for row in rows], ["未截止", "未截止"])
 
     def test_attachments_bundle_and_long_field(self):
         source = self.api("POST", "records/policies", json={"values": {"政策名称": "测试政策", "政策摘要": "🀄文本" * 11000}})
@@ -248,7 +319,7 @@ class PhaseTwo(unittest.TestCase):
             self.assertEqual(downloaded.headers["Cache-Control"], "no-store")
             self.assertFalse(path.exists())
             self.assertEqual(self.client.get(prepared["download_url"]).status_code, 404)
-            generate.assert_called_once_with(self.db, None, False, scope="policies")
+            generate.assert_called_once_with(self.db, None, False, scope="policies", as_of=unittest.mock.ANY)
 
     def test_paper_associations_and_deleted_source_keys(self):
         sync_units(self.db, [Unit("a", "甲院", "学院"), Unit("b", "乙院", "学院")])

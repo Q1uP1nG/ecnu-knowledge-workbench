@@ -6,7 +6,7 @@
   <title>华东师大科技园｜知识库工作台</title>
   <link rel="stylesheet" href="/static/style.css?v=audit-fixes">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=zip-native-download"></script>
+  <script type="module" src="/static/workbench.js?v=application-status"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -677,6 +677,7 @@
               <span v-else-if="editKind === 'papers' && original.org_unit_ids?.length">{{ original.org_unit_ids.map(unitName).filter(Boolean).join('、') }}</span>
             </div>
             <dl class="read-grid">
+              <div v-if="editKind === 'policies'"><dt>申报状态</dt><dd>{{ original.values['申报状态'] }}</dd></div>
               <div v-for="field in detailFields" :key="field.name"
                    :class="{ wide: field.wide, 'paper-core-problem': field.paperFocus && field.name === '解决的核心问题' }">
                 <dt>{{ field.name }} <em v-if="isFieldLocked(field.name)" class="field-lock" title="重新采集时保留此值">已人工保护</em></dt>

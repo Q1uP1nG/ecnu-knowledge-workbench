@@ -34,6 +34,79 @@ class PolicyExtraction(unittest.TestCase):
                 self.assertFalse(row.values["申报截止时间"])
                 self.assertIsNone(row.values["政策有效性"])
 
+    def test_application_start_has_explicit_evidence_and_matches_the_cutoff(self):
+        cases = (
+            ("<p>（二）网上申报时间2026年12月1日9:00-2026年12月21日24:00。</p>", "2026-12-01", "2026-12-21"),
+            ("<p>网上申报时间：</p><p>2026年12月4日至2027年1月25日。</p>", "2026-12-04", "2027-01-25"),
+            ("<p>项目填报时间为2026年1月28日9:00，截止时间（含申报单位网上审核提交）为2026年12月31日16:30。</p>",
+             "2026-01-28", "2026-12-31"),
+            ("<p>网上申报开始时间：2026年12月4日。</p><p>常年受理。</p>", "2026-12-04", "长期"),
+            ("<p>网上申报开放时间：2026年12月4日。</p>", "2026-12-04", ""),
+            ("<p>各申报单位应于2026年10月10日-10月15日，将纸质材料按要求递送至投促分中心统一受理。</p>",
+             "2026-10-10", "2026-10-15"),
+            ("<p>申报单位纸质材料须在10月30日17点前送至各区主管部门。各区主管部门请于11月5日17点前完成线上审核流程。</p>",
+             "", "2026-10-30"),
+            ("<p>认定奖励申请汇总表Excel版请于12月3日下午17:30之前发送至受理邮箱。</p>", "", "2026-12-03"),
+            ("<p>申报截止时间：12月21日。</p><p>会议报名时间：12月5日至12月21日。</p>", "", "2026-12-21"),
+            ("<p>申报截止时间：12月21日。</p><p>推荐单位须在网上申报时间12月5日至12月21日完成转报。</p>",
+             "", "2026-12-21"),
+            ("<p>网上申报时间：12月5日至12月21日。</p><p>申报材料截止时间：12月18日。</p>", "", "2026-12-18"),
+        )
+        for body, start, end in cases:
+            with self.subTest(body=body):
+                row, = self.entries("2026年度项目申报通知", body)
+                self.assertEqual(row.values["申报开始时间"] or "", start)
+                self.assertEqual(row.values["申报截止时间"], end)
+
+    def test_deadline_before_online_or_material_submission(self):
+        for text, expected in (
+            ("请各申报单位按科技部通知要求，于3月9日前通过项目管理系统进行申报，经预审后由我委组织推荐上报。", "2026-03-09"),
+            ("各申报单位于11月20日前通过申报平台在线填写申报书并提交相关证明材料。", "2026-11-20"),
+            ("各区企业请于9月24日前通过本市在线平台提交申报材料。", "2026-09-24"),
+            ("各申报单位请于2026年9月24日16:30前，将申报材料电子档打包后，通过平台进行线上申报。", "2026-09-24"),
+            ("请填写附件《创新成果推荐目录征集表》，并于9月16日前将电子版发送至指定邮箱。", "2026-09-16"),
+            ("即日起至2026年12月9日，请填写项目申报表并提交至组委会。", "2026-12-09"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(cutoff([text], "2026-01-21", "项目申报通知"), expected)
+
+    def test_submission_deadline_rule_ignores_later_review_and_other_events(self):
+        for text in (
+            "推荐单位应于12月11日前汇总申报材料并上报。",
+            "各申报单位于6月10日12:00前扫码完成参会报名。",
+            "请申报单位于12月1日前完成验收并提交相关证明材料。",
+            "即日起至2026年2月9日，请填写项目申报表并提交至组委会。",
+            "各区知识产权局应于2026年10月12日前统一向市知识产权局提交推荐名单和申报材料。",
+            "请相关单位于2026年9月24日前将相关证明材料书面报送市发展改革委。",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(cutoff([text], "2026-03-17", "项目申报通知"), "")
+
+    def test_selection_results_are_distinct_from_application_and_program_launch(self):
+        title = "关于确定2026年国家和本市专家服务基层项目的通知"
+        self.assertFalse(self.entries(title, "<p>经专家评议，确定本市15个服务团列入市级专家服务团。</p>"
+                                          "<p>本市对市级服务团给予10万元经费支持。</p>"))
+        self.assertTrue(self.entries("关于组织申报2026年专家服务基层项目的通知",
+                                     "<p>申报时间为2026年2月6日截止。</p>"))
+        self.assertTrue(self.entries("关于公布2026年创新创业资助项目的通知",
+                                     "<p>现向本市科技企业征集项目，申报截止时间为2026年12月20日。</p>"))
+
+    def test_funding_omits_historical_totals_and_prize_pool(self):
+        lines = [
+            "大赛至今已举办四届，为获奖团队兑现科研奖励经费超过3000万元。",
+            "历届大赛累计兑现科研奖励经费超过1000万元。",
+            "今年擂主团队可获得不低于10万元的奖金，总奖金池超过3000万元！各发榜单位还提供就业直通。",
+            "往届累计兑现资助资金超过2000万元，本届为每支优胜队伍提供5万元奖励。",
+            "每家人力资源服务机构每年获得奖励资金总额不超过100万元人民币。",
+        ]
+        result = extract_fund_tags(lines)
+        self.assertIn("不低于10万元", result)
+        self.assertIn("不超过100万元", result)
+        self.assertIn("5万元奖励", result)
+        self.assertNotIn("3000万元", result)
+        self.assertNotIn("1000万元", result)
+        self.assertNotIn("2000万元", result)
+
     def test_summary_includes_all_eligibility_sections_even_with_a_separate_audience(self):
         row, = self.entries("上海市企业技术中心申报通知", """
             <h2>一、支持对象</h2><p>在本市依法开展生产经营活动的科技企业。</p>
@@ -155,7 +228,7 @@ class PolicyExtraction(unittest.TestCase):
                   "关于公布2026年度专项资金拟支持项目名单的通知",
                   "文化创意产业扶持实施意见（征求意见稿）征求公众意见的公告",
                   "普陀区举行女性创新创业大赛决赛", "创青春创新创业大赛颁奖仪式举行",
-                  "关于废止企业创建管理办法的通知"]
+                  "关于废止企业创建管理办法的通知", "关于征集“人工智能+新材料”相关工作情况的通知"]
         for title in titles:
             with self.subTest(title=title):
                 for kind in ("application", "guidance", "talent"):
@@ -165,6 +238,7 @@ class PolicyExtraction(unittest.TestCase):
     def test_real_policy_and_application_titles_are_retained(self):
         for title, kind in (("关于组织申报重点研发计划项目的通知", "application"),
                             ("2026全国颠覆性技术创新大赛项目公开征集通知", "application"),
+                            ("关于征集2026年度上海市概念验证项目的通知", "application"),
                             ("关于印发科技金融扶持管理办法的通知", "guidance"),
                             ("关于开展创业培训补贴申领工作的通知", "talent"),
                             ("关于举办创新创业大赛决赛的通知", "application"),

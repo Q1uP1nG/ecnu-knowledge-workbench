@@ -49,6 +49,10 @@ def options_for(source_id, raw, *, scoped=False):
             result[key] = list(dict.fromkeys(value))
         elif key == "replay_cache" and scoped:
             result[key] = bool(value)
+        elif key == "download_cached_attachments" and scoped and source_id == "shanghai_policies":
+            if type(value) is not bool:
+                raise ValueError("快照附件补下载需要选择开启或关闭")
+            result[key] = value
         elif key == "supplement_only" and scoped and source_id == "ecnu_faculty":
             result[key] = bool(value)
         elif key not in allowed:
@@ -247,6 +251,10 @@ class RunManager:
                 trigger="cli", claim=None):
         source = self.db.source(source_id)
         options = source["options"] | options_for(source_id, overrides or {}, scoped=True)
+        if options.get("download_cached_attachments"):
+            if not options.get("replay_cache"):
+                raise ValueError("补下载快照附件须同时开启快照重解析")
+            options["download_attachments"] = True
         if unlimited:
             options = {key: 0 if key.startswith("max_") else value for key, value in options.items()}
         run_id, started = (None, now()) if dry_run else (claim or self.claim(source_id, mode, trigger))

@@ -85,6 +85,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe cli.py run --source ecnu_science_park --mode full --unlimited
 .\.venv\Scripts\python.exe cli.py run --source ecnu_openalex_papers --max-papers 2 --dry-run
 .\.venv\Scripts\python.exe cli.py run --source ecnu_science_park --replay-cache --download-attachments
+.\.venv\Scripts\python.exe cli.py run --source shanghai_policies --replay-cache --download-cached-attachments
 .\.venv\Scripts\python.exe cli.py run --source ecnu_openalex_papers --replay-cache
 .\.venv\Scripts\python.exe cli.py tombstones list --kind papers
 .\.venv\Scripts\python.exe cli.py tombstones restore --kind papers --key openalex:W123
@@ -111,7 +112,7 @@ Web 定时默认关闭。在 **采集与调度 → 采集计划** 可以按来�
 
 按年份采集论文时，每个查询窗口独立保留进度。例如 `cli.py run --source ecnu_openalex_papers --publication-year 2026 --max-papers 60` 按年份继续扫描。院系还可以保存校内 `ecnu.edu.cn` 及其子域的公开 HTTP 或 HTTPS 教师目录。自定义目录用通用链接规则尝试采集。选择 `--max-units 0 --max-teachers-per-unit 1` 可对全部启用目录各抽样一人。
 
-师资、OpenAlex、Lens Scholar、Lens Patent、科技园、科技处公示和扶持政策均支持 `--replay-cache`。科技处、扶持政策和 Lens 重解析时完全离线。OpenAlex 和科技园可在重解析时启用 `--download-attachments` 补下载支持的原件。科技处和扶持政策在正常采集时默认下载公开直链原件。
+师资、OpenAlex、Lens Scholar、Lens Patent、科技园、科技处公示和扶持政策均支持 `--replay-cache`。科技处、扶持政策和 Lens 默认离线重解析。扶持政策可在重解析时加 `--download-cached-attachments`，从已有快照识别附件地址并联网补下载尚未归档的公开文件。OpenAlex 和科技园可在重解析时启用 `--download-attachments` 补下载支持的原件。科技处和扶持政策在正常采集时默认下载公开直链原件。
 
 园区新闻达到条数或页数配额时记录为部分完成，增量任务从保存的位置继续。来源配置只保存覆盖值，点击「恢复默认采集参数」并保存可重新继承 YAML。普通联网采集按 `http.source_hosts` 校验每次请求，校内私网依据同节的例外配置开放。
 
@@ -209,6 +210,8 @@ Excel 保留原字段字典的四张工作表名称、字段名和顺序。科�
 
 Excel 工作簿可选择科研成果合表或单类导出。例如 `GET /api/export/xlsx?kind=patents` 只包含科研成果库的专利分区。单类工作簿可直接回导预检。与库中原文对应的未改动截断文本会保留库中完整值。
 
+扶持政策列表、详情和新导出按上海日期计算「申报状态」。有完整日期的批次显示「未开始」「申报中」或「已截止」。只有截止日且日期未过时显示「未截止」，明确长期受理时显示「长期受理」，日期依据不足时显示「待确认」。截止当日计入申报期，具体截止时刻以原文为准。导出文件保留导出时的状态，刷新工作台可查看当天状态。旧记录可通过采集运行页的「重解析快照」补提取原文中明确的申报开始时间。
+
 Excel 会截断超过单元格字符上限的内容，提示受影响记录数。可通过导出中心的严格模式在遇到超长文本时停止 Excel 或 ZIP 导出。ZIP 交付包含同一审核条件下的 Excel、已归档文件、UTF-8 BOM 的 `manifest.csv` 及机器可读 `manifest.json`。出现截断时，包内会附带完整记录 JSONL。
 
 要把政策信息和对应的原件一起交付，在导出中心选择「ZIP 交付包」和「仅扶持政策」。解压后打开包内 Excel，单击政策行末的「查看原件与附件」，在索引中打开同一记录编号下的原文和附件。正文图片、图片附件及 OCR 核对稿仅保留在工作台的关联原件中。文件按记录编号存放在 `attachments/扶持政策知识库/`，同名政策也可区分。未归档或仅能通过小程序、二维码获取的文件会标明状态，并保留可用的原始入口。移动交付包时，请保留工作簿与 `attachments/` 的相对位置。
@@ -235,7 +238,7 @@ Excel 会截断超过单元格字符上限的内容，提示受影响记录数�
 
 政策提取支持条款编号、嵌套申报条件及横排、竖排表格。申报开始时间不写入截止日；旧办法的有效期不覆盖当前政策。明确的“全年常态化申报”记为长期，有具体批次截止日时优先使用日期；“本通知有效期为……至……”按实施期限解析，起效和到期日期均限制在当前政策及其连续期限句，企业资质和证书期限不覆盖政策期限。联合落款在落款区域识别机构，不从引用段落推测发布部门。图解和政策解读等导航链接不参与正文去重，资助力度保留明确的配套比例。
 
-仅提供附件正文的政策在本轮原件归档后，会继续解析与政策名称对应的 PDF 或 DOCX，补充支持对象、资助力度、发布部门和有效期；支持 PDF 跨行、跨页的中文和金额。附件封面有明确落款，或文号与公开标记共同确认发文日期时，使用早于转载日期的原文日期。申报表、模板、名单等配套材料和年份明显不符的旧附件不作为正文；有多个候选正文时保留待核对状态。缓存重解析只读取已归档原件，全程离线；人工锁定字段保留。加密或损坏文件及旧版 DOC 仍标为“待补全文”，不据此猜填。
+仅提供附件正文的政策在本轮原件归档后，会继续解析与政策名称对应的 PDF 或 DOCX，补充支持对象、资助力度、发布部门和有效期；支持 PDF 跨行、跨页的中文和金额。附件封面有明确落款，或文号与公开标记共同确认发文日期时，使用早于转载日期的原文日期。申报表、模板、名单等配套材料和年份明显不符的旧附件不作为正文；有多个候选正文时保留待核对状态。缓存重解析默认离线，人工锁定字段保留。加密或损坏文件及旧版 DOC 仍标为“待补全文”，不据此猜填。
 
 图片正文和扫描型 PDF 支持本地中文 OCR：正文仅有图片时归档公开图片，PDF 优先读取文字层，少于 80 个非空白字符且无文字或包含图像的非空页面再渲染识别，混合 PDF 按页处理。长图片分片识别；大 JPEG 先使用解码缩放，再检查像素上限。识别结果及置信度保存为关联原件中的“OCR识别结果.html”，记录标注“OCR待核对”，金额、日期、资格条件须对照原件确认。置信度不足、未完整归档或超出限制时保留“待补全文”，不会用部分页面冒充完整正文。
 

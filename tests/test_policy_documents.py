@@ -1,3 +1,4 @@
+import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +13,7 @@ from sqlalchemy import select, update
 from app.attachments import store_content
 from app.collectors.policies import PolicyCollector, cutoff, extract_fund_tags, extract_support_tags, policy_validity, publisher
 from app.db import Database, policy_keys, records, tombstones
+from app.export import bundle_file
 from app.policy_documents import document_lines, is_policy_document, reflow_pdf
 from app.runner import RunManager
 from app.store import Conflict, Entry, upsert_entry
@@ -112,6 +114,48 @@ class PolicyDocuments(TestCase):
             self.assertIn(amount, values["资助金额/力度"])
         self.assertEqual(values["政策有效性"], "有效")
         self.assertIn("沪科规〔2025〕6号", values["来源"])
+
+    def test_cached_policy_link_is_recovered_and_packed_after_explicit_download(self):
+        url = "https://kjy.ecnu.edu.cn/policy.htm"
+        raw = self.page().replace(b'policy.pdf"', b'policy.pdf "')
+        self.run_policy(raw=raw, download_attachments=False)
+
+        def download(db, original, filename, context):
+            self.assertEqual(original.url, "https://kjy.ecnu.edu.cn/policy.pdf")
+            return store_content(db, [self.pdf], "application/pdf"), filename
+
+        def cached(mime):
+            return [(url, raw)] if mime == "text/html" else []
+
+        with patch.object(PolicyCollector, "cached", side_effect=cached), \
+             patch.object(PolicyCollector, "fetch", side_effect=AssertionError("不应重采详情页")), \
+             patch("app.attachments.fetch_original", side_effect=download) as fetch:
+            manager = RunManager(self.db)
+            result = manager.execute("shanghai_policies", overrides={"replay_cache": True})
+            self.assertEqual(result["failed"], 0, result)
+            fetch.assert_not_called()
+            path, _ = bundle_file(self.db, None, scope="policies")
+            self.addCleanup(path.unlink, missing_ok=True)
+            with ZipFile(path) as archive:
+                attachment, = [item for item in json.loads(archive.read("manifest.json"))["原件"]
+                               if item["种类"] == "policy_attachment"]
+                self.assertEqual(attachment["状态"], "link_only")
+                self.assertFalse(attachment["包内"])
+
+            options = {"replay_cache": True, "download_cached_attachments": True}
+            for _ in range(2):
+                result = manager.execute("shanghai_policies", overrides=options)
+                self.assertEqual(result["failed"], 0, result)
+            fetch.assert_called_once()
+
+        path, _ = bundle_file(self.db, None, scope="policies")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with ZipFile(path) as archive:
+            self.assertIsNone(archive.testzip())
+            attachment, = [item for item in json.loads(archive.read("manifest.json"))["原件"]
+                           if item["种类"] == "policy_attachment"]
+            self.assertEqual(attachment["状态"], "downloaded")
+            self.assertEqual(archive.read(attachment["包内"]), self.pdf)
 
     def test_application_form_is_never_promoted_to_policy_body(self):
         self.run_policy(raw=self.page(self.title + "申报表.pdf"))

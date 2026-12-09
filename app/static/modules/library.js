@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { columnLabels, coreLabels, recordColumns } from "../columns.js?v=workbench-polish";
+import { columnLabels, coreLabels, recordColumns } from "../columns.js?v=application-status";
 import { pageSizes, recordSorts, writeRoute, yearKinds } from "../route.js?v=relation-review";
 import { blankList, clone, compare } from "./shared.js?v=workbench-modules";
 

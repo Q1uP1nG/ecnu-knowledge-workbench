@@ -68,7 +68,7 @@ def article_lines(article):
 def archived_originals(url, title, article, raw, selector):
     originals = [Original("page_html", url, clean_filename(f"{title}.html"), raw)]
     for anchor in article.select(selector):
-        target = link(url, anchor.get("href"))
+        target = link(url, (anchor.get("href") or "").strip())
         if not target:
             continue
         path = PurePosixPath(unquote(urlsplit(target).path))
@@ -107,6 +107,11 @@ class NoticeCollector(BaseCollector):
 
     def entries(self, url, raw, listing_date):
         raise NotImplementedError
+
+    def replay_attachments(self, originals):
+        download = self.options.get("download_cached_attachments", False)
+        return tuple(replace(item, fetchable=download and item.fetchable and item.role == "policy_attachment")
+                     for item in originals)
 
     def listing_links(self, url, page, listing):
         host = urlsplit(url).hostname
@@ -294,8 +299,7 @@ class NoticeCollector(BaseCollector):
             try:
                 published = listing_dates.get(url) or record_dates.get(url, "")
                 for entry in self.entries(url, details[url], published):
-                    originals = tuple(replace(original, fetchable=False) for original in entry.attachments)
-                    self.ctx.emit(replace(entry, attachments=originals))
+                    self.ctx.emit(replace(entry, attachments=self.replay_attachments(entry.attachments)))
             except (ValueError, RuntimeError) as exc:
                 self.ctx.failure(f"公示快照解析失败：{exc}", url)
         self.ctx.log("info", f"本地公示快照重解析 · {len(details)} 篇")
