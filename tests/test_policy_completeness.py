@@ -134,7 +134,7 @@ class PolicyCompleteness(TestCase):
     def test_cloud_replay_preserves_metadata_and_never_requests_network(self):
         raw = self.payload([self.item()])
         with patch.object(NoticeCollector, "replay") as html_replay, \
-             patch.object(self.collector, "cached", return_value=[("https://shpolicy.ssme.sh.gov.cn/test", raw)]), \
+             patch.object(self.collector, "cached", side_effect=lambda mime, **_: [("https://shpolicy.ssme.sh.gov.cn/test", raw)] if mime == "application/json" else []), \
              patch.object(self.collector, "fetch", side_effect=AssertionError("不应请求网络")):
             self.collector.replay()
         html_replay.assert_called_once()
@@ -146,7 +146,7 @@ class PolicyCompleteness(TestCase):
     def test_cloud_replay_deduplicates_repeated_api_pages(self):
         raw = self.payload([self.item()])
         with patch.object(NoticeCollector, "replay"), \
-             patch.object(self.collector, "cached", return_value=[("page1", raw), ("page2", raw)]), \
+             patch.object(self.collector, "cached", side_effect=lambda mime, **_: [("page1", raw), ("page2", raw)] if mime == "application/json" else []), \
              patch.object(self.collector, "fetch", side_effect=AssertionError("不应请求网络")):
             self.collector.replay()
         self.ctx.emit.assert_called_once()
@@ -154,14 +154,15 @@ class PolicyCompleteness(TestCase):
     def test_malformed_cached_api_page_does_not_abort_other_pages(self):
         raw = self.payload([self.item()])
         with patch.object(NoticeCollector, "replay"), \
-             patch.object(self.collector, "cached", return_value=[("bad", b"not json"), ("good", raw)]):
+             patch.object(self.collector, "cached", side_effect=lambda mime, **_: [("bad", b"not json"), ("good", raw)] if mime == "application/json" else []):
             self.collector.replay()
         self.ctx.failure.assert_called_once()
         self.ctx.emit.assert_called_once()
 
     def test_null_cached_data_list_is_an_empty_page(self):
         raw = json.dumps({"data": {"respData": {"dataList": None}}}).encode()
-        with patch.object(NoticeCollector, "replay"), patch.object(self.collector, "cached", return_value=[("empty", raw)]):
+        with patch.object(NoticeCollector, "replay"), \
+             patch.object(self.collector, "cached", side_effect=lambda mime, **_: [("empty", raw)] if mime == "application/json" else []):
             self.collector.replay()
         self.ctx.failure.assert_not_called()
         self.ctx.emit.assert_not_called()

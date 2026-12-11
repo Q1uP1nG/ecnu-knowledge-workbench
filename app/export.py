@@ -39,6 +39,7 @@ POLICY_FILES = "政策原件与附件"
 POLICY_FILE_COLUMNS = ("记录编号", "政策名称", "文件名称", "用途", "状态", "包内文件", "原始入口", "说明")
 POLICY_FILE_ROLES = {
     "page_html": "政策原文", "policy_attachment": "政策附件",
+    "policy_reprint": "服务云转载",
     "manual_upload": "手动归档", "attachment_hint": "附件线索",
 }
 POLICY_FILE_STATUSES = {"downloaded": "已打包", "manual": "已打包", "failed": "未取得",
@@ -134,9 +135,10 @@ def policy_file_index(workbook, manifest):
         index.setdefault(item["编号"], target)
         url = item["来源"] or ""
         has_url = url.startswith(("https://", "http://"))
+        source_label = "查看转载入口" if item["种类"] == "policy_reprint" else "查看原始入口"
         write_row(sheet, target, (item["编号"], item["标题"], item["文件名"],
                   POLICY_FILE_ROLES.get(item["种类"], item["种类"]), POLICY_FILE_STATUSES.get(item["状态"], item["状态"]),
-                  "打开包内文件" if item["包内"] else None, "查看原始入口" if has_url else None, item["原因"]), widths=widths)
+                  "打开包内文件" if item["包内"] else None, source_label if has_url else None, item["原因"]), widths=widths)
         for column, link in ((6, quote(item["包内"]) if item["包内"] else ""), (7, url if has_url else "")):
             if link:
                 cell = sheet.cell(target, column)
@@ -367,10 +369,19 @@ def archive_originals(db, conn, archive, review, *, kinds, as_of):
             code = row["record_code"] or f'{row["id"]:04d}'
             base = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",
                     "包内": "", "来源": row["source_url"], "原因": "", "sha256": "", "类型": "", "字节": "", "文件名": ""}
-            for file in by_record.get(row["id"]) or [None]:
+            files = by_record.get(row["id"], ())
+            copies = {file["source_url"] for file in files if file["role"] == "policy_reprint"
+                      and file["fetch_status"] in {"downloaded", "manual"} and original_path(db, file["relative_path"])}
+            for file in files or [None]:
                 item = base.copy()
                 if file:
-                    item.update({"种类": file["role"], "状态": file["fetch_status"], "来源": file["source_url"],
+                    role = file["role"]
+                    if (kind == "policies" and role == "page_html"
+                            and file["source_url"].startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=")):
+                        if file["source_url"] in copies:
+                            continue
+                        role = "policy_reprint"
+                    item.update({"种类": role, "状态": file["fetch_status"], "来源": file["source_url"],
                                  "原因": file["error_message"] or "", "sha256": file["sha256"] or "",
                                  "类型": file["mime_type"] or "", "字节": file["size_bytes"] or "", "文件名": file["filename"]})
                     if file["fetch_status"] in {"downloaded", "manual"}:

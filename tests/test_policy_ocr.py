@@ -18,7 +18,7 @@ from app.collectors.policies import (PolicyCollector, extract_fund_tags, extract
 from app.db import Database, attachments, records
 from app.errors import Cancelled
 from app.policy_documents import document_lines, reflow_pdf
-from app.policy_ocr import OCRResult, recognize_image, recognize_pdf_page
+from app.policy_ocr import OCRNoText, OCRResult, recognize_image, recognize_pdf_page
 from app.runner import RunManager
 from test_policy_documents import policy_pdf
 
@@ -58,6 +58,15 @@ class PolicyOCR(TestCase):
             with self.assertRaisesRegex(ValueError, "置信度"):
                 recognize_image(image)
 
+    def test_review_mode_retains_line_confidence_without_relaxing_acceptance(self):
+        prediction_with_low_line = prediction(lines=(*POLICY_LINES, "5"))
+        prediction_with_low_line.scores[-1] = 0.23
+        with Image.new("RGB", (600, 800), "white") as image, \
+             patch("app.policy_ocr._recognize_tile", return_value=prediction_with_low_line):
+            result = recognize_image(image, keep_low_confidence=True)
+        self.assertEqual(result.line_confidences[-1], 0.23)
+        self.assertIn("最低 23%", result.warning(0.8))
+
     def test_single_low_confidence_digit_or_negation_is_rejected(self):
         for character in ("5", "不"):
             result = prediction(lines=(*POLICY_LINES, character))
@@ -70,6 +79,18 @@ class PolicyOCR(TestCase):
         with Image.new("RGB", (100, 100), "white") as image, patch("app.policy_ocr._recognize_tile") as engine:
             self.assertIsNone(recognize_image(image))
         engine.assert_not_called()
+
+    def test_blank_tiles_do_not_start_recognition(self):
+        with Image.new("RGB", (600, 3400), "white") as image, patch("app.policy_ocr._get_engine") as engine:
+            with self.assertRaises(OCRNoText):
+                recognize_image(image)
+        engine.assert_not_called()
+
+    def test_exact_tile_height_does_not_recognize_the_covered_overlap(self):
+        with Image.new("RGB", (600, 1800), "white") as image, \
+             patch("app.policy_ocr._recognize_tile", return_value=prediction()) as engine:
+            self.assertEqual(recognize_image(image).lines, POLICY_LINES)
+        engine.assert_called_once()
 
     def test_long_image_tiles_have_overlap_and_deduplicate_lines(self):
         repeated = POLICY_LINES[0]
@@ -161,6 +182,7 @@ class PolicyOCR(TestCase):
         with patch("app.policy_ocr._engine", None), patch("app.policy_ocr.find_spec", return_value=SimpleNamespace(origin=str(self.directory / "__init__.py"))), \
              patch("requests.sessions.Session.request", side_effect=AssertionError("不应下载模型")):
             with Image.new("RGB", (600, 800), "white") as image, self.assertRaisesRegex(ValueError, "模型不完整"):
+                ImageDraw.Draw(image).text((20, 20), "OCR", fill="black")
                 recognize_image(image)
 
     def test_cancel_during_image_recognition_is_propagated(self):
@@ -318,6 +340,28 @@ class PolicyOCRCollection(TestCase):
             roles = set(conn.scalars(select(attachments.c.role)))
             self.assertTrue({"page_html", "page_image", "policy_ocr"}.issubset(roles))
 
+    def test_explicit_decorations_are_ignored_and_the_policy_poster_is_retained(self):
+        raw = self.raw.replace(b'</article>', ('<img src="/q.jpg" alt="报名二维码"><img src="/header.jpg" title="网站横幅">'
+            '<img src="/event.jpg" alt="活动合影"><footer><img src="/promo.jpg"></footer></article>').encode())
+        with patch("app.collectors.policies.recognize_image", return_value=RESULT) as engine:
+            self.assertEqual(self.run_policy(raw=raw)["failed"], 0)
+        engine.assert_called_once()
+        with self.db.engine.connect() as conn:
+            urls = list(conn.scalars(select(attachments.c.source_url).where(attachments.c.role == "page_image")))
+        self.assertEqual(urls, ["https://kjy.ecnu.edu.cn/poster.jpg"])
+        self.assertIn("30万元", self.values()["资助金额/力度"])
+
+    def test_wordless_file_is_cached_but_engine_failures_remain_retryable(self):
+        with patch("app.collectors.policies.recognize_image", side_effect=ValueError("模型暂时不可用")) as engine:
+            self.run_policy()
+            self.run_policy()
+        self.assertEqual(engine.call_count, 2)
+        with patch("app.collectors.policies.recognize_image", side_effect=OCRNoText("未识别到足够正文")) as engine:
+            self.run_policy()
+            self.run_policy()
+        engine.assert_called_once()
+        self.assertEqual(self.values()["状态"], "待补全文")
+
     def test_policy_illustration_with_a_press_introduction_is_ocr_processed(self):
         raw = self.raw.replace(b'<img', ('<p>近期，《上海市科技创新企业扶持政策》（沪科规〔2025〕5号）已公开发布，'
                                         '并于2025年1月1日正式实施。配套措施将进一步支持科技创新企业发展。</p><img').encode())
@@ -345,7 +389,7 @@ class PolicyOCRCollection(TestCase):
     def test_replay_uses_archived_images_without_requests(self):
         with patch("app.collectors.policies.recognize_image", return_value=RESULT):
             self.run_policy()
-        with patch.object(PolicyCollector, "cached", side_effect=lambda mime: [(self.url, self.raw)] if mime == "text/html" else []), \
+        with patch.object(PolicyCollector, "cached", side_effect=lambda mime, **_: [(self.url, self.url, self.raw)] if mime == "text/html" else []), \
              patch.object(PolicyCollector, "fetch", side_effect=AssertionError("不应请求网络")), \
              patch("app.attachments.fetch_original", side_effect=AssertionError("不应下载原件")), \
              patch("app.collectors.policies.recognize_image", return_value=RESULT):
@@ -365,6 +409,39 @@ class PolicyOCRCollection(TestCase):
         self.assertEqual(result["failed"], 0, result)
         self.assertEqual(self.values()["状态"], "待补全文")
         self.assertFalse(self.values()["资助金额/力度"])
+
+    def test_low_confidence_saves_flagged_review_and_reuses_original_hash(self):
+        low = OCRResult((*POLICY_LINES, "5"), 0.98, 0.23, (0.99,) * len(POLICY_LINES) + (0.23,))
+        with patch("app.collectors.policies.recognize_image", return_value=low):
+            first = self.run_policy()
+        self.assertEqual(first["failed"], 0)
+        self.assertEqual(self.values()["状态"], "待补全文")
+        self.assertFalse(self.values()["资助金额/力度"])
+        self.assertFalse(self.values()["申报截止时间"])
+        with self.db.engine.connect() as conn:
+            relative = conn.scalar(select(attachments.c.relative_path).where(attachments.c.role == "policy_ocr"))
+        text = (self.db.attachment_root / relative).read_text(encoding="utf-8")
+        self.assertIn("[低置信 23%] 5", text)
+        self.assertIn("以下内容仅供人工核对", text)
+        self.assertNotIn("整理后的正文", text)
+        raw = self.raw.replace(b"poster.jpg", b"copied-poster.jpg")
+        with patch("app.collectors.policies.recognize_image", side_effect=AssertionError("同文件哈希应复用识别结果")):
+            repeat = self.run_policy(raw=raw)
+        self.assertEqual(repeat["failed"], 0)
+        self.assertEqual(self.values()["状态"], "待补全文")
+
+    def test_low_confidence_pdf_keeps_review_with_page_label(self):
+        raw = (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1>'
+               f'<article class="wp_articlecontent"><a href="/policy.pdf">{self.title}.pdf</a></article>').encode()
+        low = OCRResult(POLICY_LINES, 0.98, 0.72, (0.72, *([0.99] * (len(POLICY_LINES) - 1))))
+        with patch("app.collectors.policies.recognize_pdf_page", return_value=low):
+            result = self.run_policy(raw=raw, data=raster_pdf())
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(self.values()["状态"], "待补全文")
+        self.assertFalse(self.values()["资助金额/力度"])
+        with self.db.engine.connect() as conn:
+            relative = conn.scalar(select(attachments.c.relative_path).where(attachments.c.role == "policy_ocr"))
+        self.assertIn("第 1 页", (self.db.attachment_root / relative).read_text(encoding="utf-8"))
 
     def test_ocr_can_be_disabled(self):
         self.config["ocr"]["enabled"] = False

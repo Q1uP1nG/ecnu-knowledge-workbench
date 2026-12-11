@@ -1,4 +1,5 @@
 import math
+import os
 import re
 from dataclasses import dataclass
 from importlib.util import find_spec
@@ -14,11 +15,21 @@ _engine_lock = Lock()
 _render_lock = Lock()
 
 
+class OCRNoText(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class OCRResult:
     lines: tuple[str, ...]
     confidence: float
     minimum_confidence: float
+    line_confidences: tuple[float, ...] = ()
+
+    def warning(self, minimum):
+        if self.minimum_confidence < minimum or self.confidence < max(0.9, minimum):
+            return f"OCR 文字置信度不足（最低 {self.minimum_confidence:.0%}，平均 {self.confidence:.0%}），保留待补全文"
+        return ""
 
 
 def _get_engine():
@@ -37,15 +48,17 @@ def _get_engine():
         _engine = RapidOCR(params={key: str(path) for key, path in models.items()} | {
             "Global.log_level": "error", "Global.text_score": 0.0,
             "Det.limit_type": "max", "Det.limit_side_len": 1800,
-            "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+            "EngineConfig.onnxruntime.intra_op_num_threads": min(4, os.cpu_count() or 2),
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         })
     return _engine
 
 
 def _recognize_tile(image):
+    if all(low == high for low, high in image.getextrema()):
+        return None
     stream = BytesIO()
-    image.save(stream, format="PNG")
+    image.save(stream, format="PNG", compress_level=0)
     try:
         with _engine_lock:
             return _get_engine()(stream.getvalue(), text_score=0.0)
@@ -55,7 +68,7 @@ def _recognize_tile(image):
         raise ValueError(f"本地 OCR 运行失败（{type(exc).__name__}）") from exc
 
 
-def recognize_image(source, *, heartbeat=None, min_confidence=0.8):
+def recognize_image(source, *, heartbeat=None, min_confidence=0.8, keep_low_confidence=False):
     try:
         from PIL import Image, ImageOps
     except ImportError as exc:
@@ -87,15 +100,13 @@ def recognize_image(source, *, heartbeat=None, min_confidence=0.8):
             image.close()
             image = resized
         records = []
-        for offset in range(0, image.height, 1720):
+        for offset in range(0, max(1, image.height - 80), 1720):
             if heartbeat:
                 heartbeat()
             bottom = min(offset + 1800, image.height)
-            if offset and bottom - offset < 80:
-                break
             with image.crop((0, offset, image.width, bottom)) as tile:
                 result = _recognize_tile(tile)
-            if result.txts is None:
+            if result is None or result.txts is None:
                 continue
             if result.scores is None or result.boxes is None or not (len(result.txts) == len(result.scores) == len(result.boxes)):
                 raise ValueError("OCR 返回的文本、置信度和位置不一致")
@@ -112,12 +123,14 @@ def recognize_image(source, *, heartbeat=None, min_confidence=0.8):
                     continue
                 records.append((text, score, top))
         if sum(len(text) for text, _, _ in records) < 80:
-            raise ValueError("OCR 未识别到足够正文，需人工核对")
+            raise OCRNoText("OCR 未识别到足够正文，需人工核对")
         weighted = sum(len(text) * score for text, score, _ in records) / sum(len(text) for text, _, _ in records)
         minimum = min(score for _, score, _ in records)
-        if minimum < min_confidence or weighted < max(0.9, min_confidence):
-            raise ValueError(f"OCR 文字置信度不足（最低 {minimum:.0%}，平均 {weighted:.0%}），保留待补全文")
-        return OCRResult(tuple(text for text, _, _ in records), weighted, minimum)
+        recognized = OCRResult(tuple(text for text, _, _ in records), weighted, minimum,
+                               tuple(score for _, score, _ in records))
+        if not keep_low_confidence and (warning := recognized.warning(min_confidence)):
+            raise ValueError(warning)
+        return recognized
     finally:
         image.close()
 
@@ -137,7 +150,7 @@ def recognize_pdf_page(path, page_index, **options):
         try:
             result = recognize_image(image, **options)
             if result is None:
-                raise ValueError("PDF 扫描页尺寸不足，需人工核对")
+                raise OCRNoText("PDF 扫描页尺寸不足，需人工核对")
             return result
         finally:
             image.close()

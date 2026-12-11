@@ -58,6 +58,47 @@ class PolicyExtraction(unittest.TestCase):
                 self.assertEqual(row.values["申报开始时间"] or "", start)
                 self.assertEqual(row.values["申报截止时间"], end)
 
+    def test_contest_summary_includes_all_tracks_conditions_and_non_cash_awards(self):
+        body = ("<h2>一、赛制安排</h2><p>企业组可选择人工智能赛道。</p><p>创业组可选择数字经济赛道。</p>"
+                "<h2>二、参赛条件及要求</h2><p>企业须在本市登记满12个月。</p><p>同一项目只能参赛一次。</p>"
+                "<h2>三、奖励与支持</h2><p>一等奖给予20万元奖励。</p><p>优先获得展位和投融资对接。</p>"
+                "<h2>四、联系方式</h2><p>其他信息请咨询组委会。</p>")
+        row, = self.entries("关于举办创客上海创新创业大赛的通知", body)
+        summary = row.values["政策摘要"]
+        for fragment in ("赛道与组别", "数字经济赛道", "申报条件指标要求", "只能参赛一次",
+                         "赛事奖励与扶持", "20万元", "优先获得展位和投融资对接"):
+            self.assertIn(fragment, summary)
+        self.assertNotIn("请咨询组委会", summary)
+        self.assertIn("20万元", row.values["资助金额/力度"])
+
+    def test_contest_cutoff_excludes_later_organizer_qualification_check(self):
+        body = ("<p>参加区域赛的团队或企业可于2026年5月31日前登录大赛官网统一注册报名，选择参赛组别。"
+                "各区主办单位对报名材料进行形式审查，对符合参赛条件的团队确认参赛资格，"
+                "参赛资格确认截止日期为2026年6月15日。</p>")
+        row, = self.entries("2026创·在上海国际创新创业大赛征集通知", body, published="2026-03-24")
+        self.assertEqual(row.values["申报截止时间"], "2026-05-31")
+
+    def test_contest_cutoff_ignores_a_different_event_and_keeps_explicit_awards(self):
+        body = ('<h2>征集范围</h2><p>具有较成熟创业方案的女性个人或团队。</p>'
+                '<h2>赛事预告</h2><p>征集截止时间：2026年12月20日</p>'
+                '<p>直通上海“海聚英才”全球创新创业大赛普陀选拔赛（2026年12月10日前提交报名表）。</p>'
+                '<p>注：意向参与“海聚英才”选拔赛，请于2026年12月10日前提交报名表。</p>'
+                '<h2>大赛奖项</h2><p>一等奖奖金20000元。</p>')
+        row, = self.entries("普陀区第十一届女性创新创业大赛开启，欢迎来赛！", body)
+        self.assertEqual(row.values["申报截止时间"], "2026-12-20")
+        self.assertIn("女性个人或团队", row.values["政策摘要"])
+        self.assertIn("赛事奖励与扶持", row.values["政策摘要"])
+
+    def test_run_in_contest_headings_preserve_pdf_details(self):
+        body = ("<p>（一）参赛对象及条件面向高教主赛道的优秀项目。</p>"
+                "<p>1．团队负责人为符合要求的女大学生。</p>"
+                "<p>（二）奖项设置大赛设十佳女大学生优秀项目。</p>"
+                "<p>五、大赛扶持措施参赛和获奖项目可获得创业指导。</p>")
+        row, = self.entries("关于开展上海市女大学生创新创业大赛的通知", body)
+        summary = row.values["政策摘要"]
+        for fragment in ("赛道与组别", "高教主赛道", "申报条件指标要求", "团队负责人", "赛事奖励与扶持", "十佳", "创业指导"):
+            self.assertIn(fragment, summary)
+
     def test_deadline_before_online_or_material_submission(self):
         for text, expected in (
             ("请各申报单位按科技部通知要求，于3月9日前通过项目管理系统进行申报，经预审后由我委组织推荐上报。", "2026-03-09"),

@@ -4,7 +4,7 @@ attachments:
   private_dns_hosts: [ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, sheitc.sh.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, ssme.sh.gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, yeeol.com, dhu.edu.cn]
   source_hosts:
     ecnu_kjc_transfer: [ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, sh-italent.com, shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, mmbiz.qpic.cn]
   park_hosts: [kjy.ecnu.edu.cn, ecnu.edu.cn]
   paper_hosts: [arxiv.org, nih.gov, europepmc.org, hal.science, biorxiv.org, medrxiv.org, nature.com, springer.com, springernature.com, wiley.com, mdpi.com, frontiersin.org, plos.org, openreview.net, acm.org, ieee.org, science.org, sciencedirect.com, elsevier.com, taylorandfrancis.com, tandfonline.com, oup.com, cambridge.org, iop.org, ecnu.edu.cn, osf.io, zenodo.org, doi.org]
 http:
@@ -23,7 +23,7 @@ http:
     ecnu_lens_scholar: [api.lens.org]
     ecnu_science_park: [kjy.ecnu.edu.cn, ecnu.edu.cn]
     ecnu_kjc_transfer: [kjc.ecnu.edu.cn, ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, mp.weixin.qq.com]
 sources:
   ecnu_lens_patents:
     label: 华东师大专利 · Lens
@@ -448,6 +448,10 @@ sources:
       max_images: 20
       max_pdf_pages: 20
       min_confidence: 0.8
+    attachment_mirrors:
+      https://wzq.ecnu.edu.cn/_upload/article/files/b1/94/2bb0c2164026853ec335228aae00/2cf8ec25-4765-48d9-94b0-2efe767fada7.pdf:
+        url: https://kjy.ecnu.edu.cn/_upload/article/files/b1/94/2bb0c2164026853ec335228aae00/2cf8ec25-4765-48d9-94b0-2efe767fada7.pdf
+        sha256: c2b918fcd18afb413f9bdb0a440c264836d22e69265eb841c5aa42bc375ce174
     ssme_cloud:
       enabled: true
       url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc
@@ -455,6 +459,12 @@ sources:
       max_pages: 5
       areas: ["上海市", "普陀区"]
       categories: ["申报通知", "政策法规"]
+    cqc_news:
+      list_url: https://cqc-admin.yeeol.com/api/content/newsList
+      detail_url: https://cqc-admin.yeeol.com/api/News/newsDetail
+      author_group: "861,862"
+    startup_sh: true
+    leye_putuo_articles: []
     listings:
       # 1. 华东师大科技园 & 校科技处（全量主要栏目）
       - url: https://kjy.ecnu.edu.cn/47074/list.htm
@@ -472,6 +482,11 @@ sources:
         type: application
       - url: https://stcsm.sh.gov.cn/zwgk/tzgg/
         type: application
+      - url: https://stcsm.sh.gov.cn/zwgk/kyjhxm/xmsb/
+        type: application
+        title_keywords: ["创·在上海", "创•在上海", "创・在上海", "创在上海"]
+        list_link: 'a[href^="/zwgk/kyjhxm/xmsb/"][href$=".html"]:not([href$="/index.html"])'
+        numbered_pages: true
       - url: https://stcsm.sh.gov.cn/zwgk/tzgs/gsgg/index.html
         type: application
       - url: https://stcsm.sh.gov.cn/zwgk/zcwj/hkznwj/index.html
@@ -487,6 +502,11 @@ sources:
       # 3. 上海市人社局
       - url: https://rsj.sh.gov.cn/trsrc_17739/index.html
         type: talent
+      - url: https://rsj.sh.gov.cn/tgwyrsb_17088/index.html
+        type: application
+        title_keywords: ["中国创翼", "创赢未来"]
+        require_notice: true
+        numbered_pages: true
       # 4. 创业大赛官方通知栏目
       - url: https://www.tiaozhanbei.net/tzb/notice
         type: application
@@ -496,21 +516,51 @@ sources:
         type: application
         title_keywords: ["女大学生", "女性创新创业", "挑战杯", "创业计划", "创新创业大赛"]
         require_notice: true
+      - url: https://fwh.shnu.edu.cn/16613/list.htm
+        type: application
+        title_keywords: ["上海市女大学生创新创业大赛"]
+        require_notice: true
+      - url: https://www.ssme.sh.gov.cn/contest/match!matchDynamic.do
+        type: application
+        title_keywords: ["创客中国", "创客上海"]
+        require_notice: true
+        list_link: 'a[href*="news!loadNewsDetail.do?id="]'
+      - url: https://www.sheitc.sh.gov.cn/cyfz/index.html
+        type: application
+        title_keywords: ["创客中国", "创客上海"]
+        require_notice: true
+        list_link: 'a[href^="/cyfz/"][href$=".html"]:has(h2)'
+      - url: https://www.sh-italent.com/Article/Search.aspx?Key=%E6%B5%B7%E8%81%9A%E8%8B%B1%E6%89%8D
+        type: application
+        title_keywords: ["海聚英才", "海聚大赛"]
+        require_notice: true
+        list_link: 'a[href*="/Article/"][href$=".shtml"]'
+        next_page: 'a.next[href*="Search.aspx"]'
       - url: https://www.shanghai.gov.cn/nw17239/index.html
         type: application
-        title_keywords: ["创业星", "女性创新创业", "女大学生", "创·在上海", "创•在上海"]
+        title_keywords: ["创业星", "女性创新创业", "女性创业大赛", "女大学生", "创·在上海", "创•在上海", "海聚英才", "海聚大赛", "中国创翼", "创赢未来", "创青春"]
         require_notice: true
+      - url: https://www.shpt.gov.cn/bm-ms/index.html
+        type: talent
+        title_keywords: ["创业星", "女性创新创业", "女性创业大赛", "创享菁英", "中国创翼", "创赢未来", "创青春", "海聚英才", "乐业普陀", "创业补贴", "创业扶持", "就业创业政策", "就业促进政策", "乐业基地"]
+        list_link: 'a[href^="/bm-ms/"][href$=".html"]:not([href*="/index"])'
+        numbered_pages: true
+      - url: https://www.shpt.gov.cn/rsj-zfbm/
+        type: talent
+        title_keywords: ["乐业普陀", "创业补贴", "创业扶持", "就业创业政策", "就业促进政策", "乐业基地"]
+        list_link: 'a[href*="/rsj-zfbm/"][href$=".html"]'
       # 5. JS 动态渲染补采渠道（需安装 playwright + chromium）
       - url: https://www.dipa.cn/tzgg/index.htm
         type: application
         render_js: true
-      - url: https://www.shpt.gov.cn/zhengwu/zdgz-kw/index.html
+        list_link: 'a[href$=".htm"]:not([href$="index.htm"])'
+      - url: https://www.shpt.gov.cn/zhengwu/kjcxnlts-kwzdgz/index.html
         type: application
         render_js: true
     selectors:
       list_link: 'a[href$="/page.htm"], a[href$="/page.psp"], a[href$=".html"]:not([href$="/index.html"]), a[href*="/ds/detail/"], a[href*="/ds/news.html"], a[href*="/article/"], a[href*="CompetitionNoticeDetail"], a[href$=".htm"]:not([href*="/"]):not([href="index.htm"])'
       next_page: '.wp_paging .page_nav a, .page a, .pagination a, a.next, a[rel="next"]'
-      title: '.title-info, h1.arti-title, .arti_title, .article-title, h1.title, .detail-title, .zwgk_title, .wz_title, .news_title, #ivs_title, .ds-title, .title, h1, h2'
-      article: '.wp_articlecontent, #ivs_content, #zoom, #Zoom, .zwgk_content, .article-content, .article_content, .detail-content, .detail_con, .news-content, .news_content, .newscontent, .news_con, .art_con, .main-content, .entries-con, .bgcolorfff.pb50, .content, .article, #content, main, article'
-      published: '.titles, .arti-update, .arti_update, .publish-time, .article-date, .time, .date'
-      attachment: 'a[href]'
+      title: '.title-info, h1.arti-title, .arti_title, .article-title, h1.title, .detail-title, .zwgk_title, .wz_title, .news_title, #ivs_title, .ds-title, .Article .Head, .news-details h4, .title, h1, h2'
+      article: '.wp_articlecontent, #ivs_content, #new_content, .news-details-write, #zoom, #Zoom, .zwgk_content, .article-content, .article_content, .detail-content, .detail_con, .news-content, .news_content, .newscontent, .news_con, .art_con, .main-content, .entries-con, .bgcolorfff.pb50, .content, .article, #content, main, article'
+      published: '.titles, .arti-update, .arti_update, .Article [id$="_lblDatePosted"], .news-details-type, .row_n_con .n_page_t, .publish-time, .article-date, .time, .date'
+      attachment: 'a[href], .wp_pdf_player[pdfsrc]'

@@ -9,8 +9,11 @@ from urllib.parse import urlsplit
 import yaml
 from bs4 import BeautifulSoup
 
+from app.collectors import startup_sh
+from app.collectors.js_browser import JSBrowser
 from app.collectors.policies import PolicyCollector, policy_type
 from app.db import CONFIG, Database
+from app.errors import Cancelled
 
 
 class PolicySources(TestCase):
@@ -29,7 +32,7 @@ class PolicySources(TestCase):
         return list(self.collector.listing_links(listing["url"], BeautifulSoup(html, "lxml"), listing))
 
     def articles(self, pages, listing=None):
-        self.collector.config = self.config | {"listings": [listing or self.listing()]}
+        self.collector.config = self.config | {"listings": [listing or self.listing()], "cqc_news": None, "startup_sh": False}
         with patch.object(self.collector, "html", side_effect=lambda url: BeautifulSoup(pages[url], "lxml")):
             return list(self.collector.articles())
 
@@ -41,6 +44,174 @@ class PolicySources(TestCase):
                 self.assertNotIn("gaoxiao.tiaozhanbei.net/d18", listing["url"])
                 self.assertNotIn("chuangt.sjtu.edu.cn", listing["url"])
         self.assertIn("https://www.tiaozhanbei.net/tzb/notice", [x["url"] for x in self.config["listings"]])
+
+    def dipa_detail(self):
+        return ('<meta charset="utf-8"><title>赛事官网 - 通知公告</title>'
+                '<div class="gp-article"><div id="shareTitle" class="gp-title">全国颠覆性技术创新大赛征集通知</div>'
+                '<div class="gp-info"><span>发布时间：2026-06-01</span></div>'
+                '<div class="gp-content"><section><p>赛事介绍</p></section>'
+                '<p>参赛条件：项目团队须提交技术方案和可验证的样机说明，并提供核心技术来源、试验数据和项目成员分工。</p>'
+                '<p>项目申报截止时间：2026年6月20日。</p>'
+                '<a href="/files/form.docx">参赛申报表</a>'
+                '<div class="adjacent"><a href="/files/unrelated.pdf">上一篇的资料</a></div>'
+                '<div class="article-bt"><button>转发</button></div></div></div>').encode()
+
+    def test_dipa_detail_preserves_full_text_date_and_attachments(self):
+        url = "https://www.dipa.cn/qgdfxjscxds/dstzgg/notice.htm"
+        raw = self.dipa_detail()
+        self.collector._js_urls = {url}
+        with patch.object(self.collector, "fetch", return_value=raw) as fetch, \
+             patch.object(self.collector, "_js_browser", side_effect=AssertionError("详情页正文已在 HTTP 响应中")):
+            entry, = self.collector.entries(url, self.collector.article_html(url), "")
+        fetch.assert_called_once_with(url, follow_redirects=False)
+        self.assertEqual(entry.values["政策名称"], "全国颠覆性技术创新大赛征集通知")
+        self.assertEqual(entry.values["政策发布时间"], "2026-06-01")
+        self.assertEqual(entry.values["申报截止时间"], "2026-06-20")
+        self.assertIn("可验证的样机说明", entry.values["政策摘要"])
+        self.assertNotIn("上一篇", entry.values["政策摘要"])
+        self.assertEqual([(a.role, a.filename) for a in entry.attachments], [
+            ("page_html", "全国颠覆性技术创新大赛征集通知.html"), ("policy_attachment", "参赛申报表.docx"),
+        ])
+        with self.assertRaisesRegex(ValueError, "未命中有标题和正文"):
+            list(self.collector.entries("https://example.com/notice.htm", raw, ""))
+
+    def test_dipa_detail_replays_from_cached_http_response(self):
+        folder = self.enterContext(TemporaryDirectory())
+        db = Database(Path(folder) / "dipa.sqlite3")
+        self.addCleanup(db.engine.dispose)
+        db.initialize()
+        self.ctx.db = db
+        url = "https://www.dipa.cn/tzgg/notice.htm"
+        with patch.object(self.collector, "cached", side_effect=lambda mime, **_: [(url, url, self.dipa_detail())] if mime == "text/html" else []), \
+             patch.object(self.collector, "fetch", side_effect=AssertionError("回放应保持离线")):
+            self.collector.replay()
+        entry, = [call.args[0] for call in self.ctx.emit.call_args_list]
+        self.assertEqual(entry.values["政策发布时间"], "2026-06-01")
+        self.assertFalse(entry.attachments[1].fetchable)
+        self.ctx.failure.assert_not_called()
+
+    def test_startup_official_discovery_preserves_edition_and_filters_result_notice(self):
+        event = {"name": "类脑智能专业赛", "type": "professional", "extend": json.dumps({"href": "/competition/brain"})}
+        notice = {"id": "100", "title": "2040年创·在上海大赛征集通知", "publishDate": "2040-05-02", "linkType": 0}
+        result = notice | {"id": "101", "title": "创·在上海大赛入围名单公示"}
+        venue = notice | {"id": "102", "title": "关于征集创·在上海国际创新创业大赛复赛分赛点的通知"}
+        feeds = {
+            startup_sh.ANNOUNCEMENTS: {"list": [notice, result, venue], "total": 3},
+            startup_sh.PROFESSIONAL: [event | {"year": 2040}, event | {"year": 2041},
+                                      event | {"year": 2042, "extend": '{"href":"https://example.com/"}'}],
+        }
+        with patch.object(self.collector, "fetch", side_effect=lambda url, **_: json.dumps({"code": 0, "data": feeds[url]})):
+            articles = list(self.collector.startup_articles())
+        self.assertEqual(articles, [(startup_sh.SITE + "/cyds/article?id=100", "2040-05-02"),
+                                    (startup_sh.SITE + "/cyds/competition/brain?year=2041", "")])
+        self.ctx.failure.assert_not_called()
+
+    def test_browser_checks_each_redirect_destination(self):
+        browser = JSBrowser({"max_response_bytes": 4096})
+        url = "https://example.com/policy"
+        session = Mock()
+        initial = {"requestId": "1", "resourceType": "Document", "request": {"url": url, "method": "GET"}}
+        redirected = initial | {"requestId": "2", "redirectedRequestId": "1",
+                                "request": {"url": "https://example.org/other", "method": "GET"}}
+        with patch("app.collectors.js_browser.checked_addresses", return_value=["93.184.216.34"]) as check_dns:
+            browser.check_request(session, initial, urlsplit(url))
+            browser.check_request(session, redirected, urlsplit(url))
+        self.assertEqual([call.args for call in session.send.call_args_list], [
+            ("Fetch.continueRequest", {"requestId": "1"}),
+            ("Fetch.failRequest", {"requestId": "2", "errorReason": "BlockedByClient"}),
+        ])
+        check_dns.assert_called_once_with("example.com", 443, ())
+
+    def test_browser_rejects_error_html_before_rendered_snapshot(self):
+        browser = JSBrowser({"max_response_bytes": 4096})
+        page = Mock()
+        page.goto.return_value = SimpleNamespace(ok=False, status=404)
+        browser._context = Mock(new_page=Mock(return_value=page))
+        with patch.object(browser, "_ensure_open"), self.assertRaisesRegex(ValueError, "404"):
+            browser.fetch_html("https://example.com/policy")
+        session = browser._context.new_cdp_session.return_value
+        session.on.assert_called_once()
+        session.send.assert_called_once_with("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        page.content.assert_not_called()
+
+    def test_policy_listings_and_cloud_share_the_configured_cap(self):
+        self.collector.options["max_policies"] = 1
+        url = "https://kjy.ecnu.edu.cn/policy/page.htm"
+        raw = ('<meta charset="utf-8"><h1>扶持政策申报通知</h1><article>'
+               '<p>请符合本区注册条件的中小企业按规定提交申请材料，项目团队须提供申报书和佐证资料。</p></article>').encode()
+        with patch.object(self.collector, "articles", return_value=[(url, "2040-02-01")]), \
+             patch.object(self.collector, "article_html", return_value=raw), \
+             patch.object(self.collector, "fetch", side_effect=AssertionError("网页入口已用完采集限额")):
+            self.collector.collect()
+        self.ctx.emit.assert_called_once()
+        self.assertTrue(self.ctx.partial)
+
+    def test_cancelled_policy_discovery_does_not_count_a_source_failure(self):
+        self.collector.config = self.config | {"listings": [self.listing()], "cqc_news": None, "startup_sh": False}
+        with patch.object(self.collector, "html", side_effect=Cancelled), self.assertRaises(Cancelled):
+            list(self.collector.articles())
+        self.ctx.failure.assert_not_called()
+
+    def test_cancelled_cloud_request_does_not_count_a_source_failure(self):
+        with patch.object(self.collector, "fetch", side_effect=Cancelled), self.assertRaises(Cancelled):
+            self.collector.collect_ssme_cloud(self.config["ssme_cloud"])
+        self.ctx.failure.assert_not_called()
+
+    def test_cancelled_cloud_emission_does_not_count_a_source_failure(self):
+        body = json.dumps({"data": {"respData": {"dataList": [{"name": "创业政策"}]}}})
+        with patch.object(self.collector, "fetch", return_value=body), \
+             patch.object(self.collector, "cloud_entries", side_effect=Cancelled), self.assertRaises(Cancelled):
+            self.collector.collect_ssme_cloud(self.config["ssme_cloud"])
+        self.ctx.failure.assert_not_called()
+
+    def test_startup_professional_uses_posted_registration_and_archives_template(self):
+        url = startup_sh.SITE + "/cyds/competition/brain?year=2040"
+        pdf = "https://content.westartglobal.com/2040/template.pdf"
+        title = "创在上海国际创新创业大赛类脑智能专业赛"
+        self.collector.startup_events[url] = (title, "2040", {"registrationTime": "2040.5.24-7.20",
+                                                                "templateUrl": {"promise": {"team": pdf}}})
+        html = ('<title>创在上海国际创新创业大赛官网</title><div><div id="intro"><h2>赛题设置（5+1）</h2>'
+                '<p>1个综合应用赛道，面向智慧城市和具身智能等领域开展项目征集。</p></div>'
+                '<div id="participants"><h2>参赛对象</h2><p>申报人须为境内依法注册的企业并提交完整的项目资料。</p></div>'
+                '<div id="policy"><h2>奖项设置</h2><p>获一等奖的团队给予10万元奖励。</p></div></div>').encode()
+        entry, = self.collector.entries(url, html, "")
+        self.assertEqual(entry.values["政策名称"], title)
+        self.assertEqual(entry.values["政策类型"], "大赛政策")
+        self.assertEqual(entry.values["政策发布时间"], "")
+        self.assertEqual(entry.values["申报开始时间"], "2040-05-24")
+        self.assertEqual(entry.values["申报截止时间"], "2040-07-20")
+        self.assertIn("赛道与组别", entry.values["政策摘要"])
+        self.assertEqual(entry.attachments[0].content, html)
+        self.assertEqual(entry.attachments[1].url, pdf)
+        self.collector.startup_events[url][2]["registrationTime"] = "2040年5月24日-7月初"
+        fuzzy, = self.collector.entries(url, html, "")
+        self.assertEqual(fuzzy.values["申报截止时间"], "")
+        self.collector.startup_events[url][2]["registrationTime"] = "2040.5.24-7.20"
+        layout = '<div><span>报名日期</span><span>2040年5月-6月</span></div><div class="lg:col-span-9"><div>'
+        variant = html.decode().replace('<div><div id="intro">', layout).replace("赛题设置（5+1）", "（2）赛道安排 — 两大赛道")
+        detail, = self.collector.entries(url, variant.encode(), "")
+        self.assertIn("赛道与组别", detail.values["政策摘要"])
+        self.assertEqual(detail.values["申报截止时间"], "")
+
+    def test_leye_putuo_validates_public_link_author_and_policy_content(self):
+        url = "https://mp.weixin.qq.com/s/example"
+        self.collector.config = self.config | {"listings": [], "cqc_news": None, "startup_sh": False,
+                                             "leye_putuo_articles": [url + "?from=timeline", url, "https://example.com/login"]}
+        self.assertEqual(list(self.collector.articles()), [(url, "")])
+        self.ctx.failure.assert_called_once()
+        raw = ('<meta charset="utf-8"><h1 id="activity-name">普陀区创业场地补贴申请通知</h1>'
+               '<a id="js_name">乐业普陀</a><em id="publish_time">2040年4月1日 17:15</em>'
+               '<div id="js_content"><p>申请条件：申请企业须在普陀区注册并实际经营满两年。</p>'
+               '<p>申请截止时间：2040年4月30日。</p><a href="/forms/template.pdf">申报表</a></div>')
+        entry, = self.collector.entries(url, raw.encode(), "")
+        self.assertEqual(entry.values["来源"], "乐业普陀微信公众号")
+        self.assertEqual(entry.values["政策发布时间"], "2040-04-01")
+        self.assertEqual(entry.values["申报截止时间"], "2040-04-30")
+        self.assertEqual(entry.attachments[1].filename, "申报表.pdf")
+        with self.assertRaisesRegex(ValueError, "其他公众号"):
+            list(self.collector.entries(url, raw.replace("乐业普陀", "另一个账号").encode(), ""))
+        result = raw.replace("普陀区创业场地补贴申请通知", "喜报｜上海市级重点创业孵化载体名单出炉")
+        self.assertEqual(list(self.collector.entries(url, result.encode(), "")), [])
 
     def test_government_articles_from_2030_and_later_are_discovered(self):
         html = ('<ul><li><a href="/20300301/policy.html">2030年科技项目申报通知</a><span>2030-03-01</span></li>'
@@ -71,6 +242,14 @@ class PolicySources(TestCase):
         result = self.articles({url: '<a href="/article/2030/">挑战杯报名通知</a><a rel="next" href="?page=2"><svg></svg></a>',
                                url + "?page=2": '<a href="/article/2031/">下一届挑战杯报名通知</a>'})
         self.assertEqual(len(result), 2)
+
+    def test_government_numbered_pages_continue_without_next_anchor(self):
+        url = "https://www.shpt.gov.cn/bm-ms/index.html"
+        listing = self.listing(numbered_pages=True) | {"url": url}
+        page = '<script>$(".pagination").pagination({totalPage: 2});</script>'
+        result = self.articles({url: '<a href="/bm-ms/a.html">创业星报名通知</a>' + page,
+                               url.replace("index.html", "index_2.html"): '<a href="/bm-ms/b.html">女性创新创业大赛报名通知</a>' + page}, listing)
+        self.assertEqual([target for target, _ in result], ["https://www.shpt.gov.cn/bm-ms/a.html", "https://www.shpt.gov.cn/bm-ms/b.html"])
 
     def test_accessible_next_page_label_is_supported(self):
         listing = self.listing(next_page="a[aria-label]")
@@ -122,6 +301,25 @@ class PolicySources(TestCase):
         for title in ("2030年汽车补贴申报通知", "普陀区举行女性创新创业大赛决赛", "女大学生创新创业大赛获奖名单发布"):
             self.assertFalse(self.collector.matches(title, listing), title)
 
+    def test_requested_competitions_have_rolling_discovery_paths(self):
+        cases = (
+            ("/kyjhxm/xmsb/", "2040年创・在上海国际创新创业大赛征集通知", "/zwgk/kyjhxm/xmsb/20400304/notice.html"),
+            ("matchDynamic.do", "创客上海2040赛事及权益说明", "/public/news!loadNewsDetail.do?id=2040"),
+            ("/tzb/notice", "第四十届挑战杯中国大学生创业计划竞赛报名通知", "/article/40/"),
+            ("/Article/Search.aspx", "2040年海聚英才全球创新创业大赛正式开启报名", "/Article/204004/204004080001.shtml"),
+            ("/tgwyrsb_17088/", "第四十届中国创翼创业创新大赛上海选拔赛报名通知", "/tgwyrsb_17088/20400409/t0035_2000000.html"),
+            ("/nw17239/", "创青春上海青年创新创业大赛普陀赛区开启报名", "/nw17239/20400409/notice.html"),
+            ("dipa.cn", "2040全国颠覆性技术创新大赛征集通知", "/tzgg/4c2f02a9c5d441efac88.htm"),
+            ("fwh.shnu.edu.cn", "关于开展2040年上海市女大学生创新创业大赛的通知", "/0c/e6/c16613a855270/page.htm"),
+            ("/bm-ms/", "普陀区创业星选拔计划正式报名啦！", "/bm-ms/20400409/000001.html"),
+            ("/bm-ms/", "普陀区女性创业大赛开启，欢迎来赛！", "/bm-ms/20400409/000002.html"),
+            ("/bm-ms/", "乐业普陀来解惑！初创企业如何申请创业补贴？", "/bm-ms/20400409/000003.html"),
+        )
+        for source, title, href in cases:
+            with self.subTest(source=source, title=title):
+                listing = next(item for item in self.config["listings"] if source in item["url"])
+                self.assertEqual(len(self.links(f'<li><a href="{href}">{title}</a>2040-04-09</li>', listing)), 1)
+
     def test_official_challenge_notices_accept_new_event_branding(self):
         listing = next(item for item in self.config["listings"] if "/tzb/notice" in item["url"])
         self.assertTrue(self.collector.matches("2030年度中国青年科技创新揭榜挂帅擂台赛重磅启幕", listing))
@@ -145,6 +343,32 @@ class PolicySources(TestCase):
         self.assertIsNone(body["name"])
         self.assertFalse(any("year" in key.lower() or "date" in key.lower() for key in body))
 
+    def test_cqc_public_announcements_discover_details_and_replay_offline(self):
+        cfg = self.config["cqc_news"]
+        title = "第二十九届中国青年创青春大赛报名通知"
+        listing = json.dumps({"code": 1, "data": [{"id": 40, "title": title},
+                             {"id": 41, "title": "中国青年创青春大赛获奖名单"}]}).encode()
+        data = json.dumps({"code": 1, "data": {"title": title, "publish_time": 1787980436,
+            "content": "<p>一、赛道设置</p><p>数字经济赛道。</p><p>二、参赛要求</p><p>团队人数须不超过5人。</p>"}}).encode()
+        url = cfg["detail_url"] + "?id=40"
+        with patch.object(self.collector, "fetch", return_value=listing):
+            self.assertEqual(list(self.collector.cqc_articles(cfg)), [(url, "")])
+        notice, = self.collector.entries(url, data, "")
+        self.assertEqual(notice.values["政策发布时间"], "2026-08-29")
+        self.assertIn("数字经济赛道", notice.values["政策摘要"])
+        directory = self.enterContext(TemporaryDirectory())
+        db = Database(Path(directory) / "cqc.sqlite3")
+        self.addCleanup(db.engine.dispose)
+        db.initialize()
+        self.ctx.db = db
+        cache = [(cfg["list_url"] + "?search=", listing), (url, data)]
+        with patch.object(self.collector, "cached", side_effect=lambda mime, **_: cache if mime == "application/json" else []), \
+             patch.object(self.collector, "fetch", side_effect=AssertionError("快照重解析应保持离线")):
+            self.collector.replay()
+        self.ctx.failure.assert_not_called()
+        recovered, = [call.args[0] for call in self.ctx.emit.call_args_list]
+        self.assertEqual(recovered.values, notice.values)
+
     def test_replay_recognizes_extensionless_column_and_preserves_listing_date(self):
         directory = self.enterContext(TemporaryDirectory())
         db = Database(Path(directory) / "replay.sqlite3")
@@ -157,7 +381,7 @@ class PolicySources(TestCase):
         html = ('<meta charset="utf-8"><h1>挑战杯竞赛报名通知</h1><article>'
                 '<p>本次大赛面向符合条件的大学生创新创业团队，具体申报要求以通知正文为准。</p></article>').encode()
         cache = [(listing["url"], '<li><a href="/article/100/">挑战杯竞赛报名通知</a>2030-05-23</li>'.encode()), (url, html)]
-        with patch.object(self.collector, "cached", side_effect=lambda mime: cache if mime == "text/html" else []), \
+        with patch.object(self.collector, "cached", side_effect=lambda mime, **_: [(u, u, raw) for u, raw in cache] if mime == "text/html" else []), \
              patch.object(self.collector, "fetch", side_effect=AssertionError("不应请求网络")):
             self.collector.replay()
         self.ctx.emit.assert_called_once()

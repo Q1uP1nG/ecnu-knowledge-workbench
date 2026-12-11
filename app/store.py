@@ -40,6 +40,7 @@ class Entry:
     checked_profile_keys: tuple[str, ...] = ()
     faculty_roster: bool = False
     policy_document_update: bool = False
+    policy_reprint: bool = False
 
 
 FACULTY_DETAIL_FIELDS = ("职称", "研究方向详述", "研究方向关键词", "代表性成果", "联系邮箱")
@@ -341,14 +342,18 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         values["状态"] = previous.get("状态") or "有效"
     if entry.kind == "policies":
         previous = found["values"] if found else {}
-        preserve_policy_original = bool(found and urlsplit(entry.url).hostname == "shpolicy.ssme.sh.gov.cn"
-                                        and found["source_url"] and urlsplit(found["source_url"]).hostname != "shpolicy.ssme.sh.gov.cn")
+        previous_is_reprint = bool(found and (urlsplit(found["source_url"]).hostname == "shpolicy.ssme.sh.gov.cn"
+                                   or (previous.get("来源") or "").startswith("企业服务云转载")))
+        preserve_policy_original = bool(
+            found and (entry.policy_reprint or urlsplit(entry.url).hostname == "shpolicy.ssme.sh.gov.cn")
+            and found["source_url"] and not previous_is_reprint
+        )
         if preserve_policy_original:
             values = {key: value for key, value in values.items() if not previous.get(key)}
             deadline = previous.get("申报截止时间") or ""
             if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", deadline) and deadline < local_date():
                 values["政策有效性"] = "结束"
-        elif found and entry.url != found["source_url"]:
+        elif found and entry.url != found["source_url"] and not (previous_is_reprint and not entry.policy_reprint):
             values = {key: value for key, value in values.items() if value or not previous.get(key)}
         values["上传时间"] = previous.get("上传时间") or (found["created_at"][:10] if found else local_date())
     source_url, org_id, evidence_date = entry.url, entry.org_id, entry.evidence_date

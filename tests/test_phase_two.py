@@ -302,6 +302,52 @@ class PhaseTwo(unittest.TestCase):
         saved = self.api("GET", f"records/policies/{identifier}/attachments").json()
         self.assertEqual(len(saved), len(samples))
 
+    def test_bundle_labels_reprint_and_keeps_missing_attachment_reason(self):
+        url = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=copy"
+        with self.db.write() as conn:
+            _, identifier = upsert_entry(conn, "shanghai_policies", Entry("policies", url,
+                {"政策名称": "政策转载", "状态": "服务云转载，原文待核对", "来源": "企业服务云转载"}, url), return_id=True)
+            stored = store_content(self.db, [b"<p>Reprint</p>"], "text/html", html=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="old-copy",
+                role="page_html", filename="旧版.html", source_url=url, fetch_status="downloaded", **stored))
+            conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="copy",
+                role="policy_reprint", filename="转载.html", source_url=url, fetch_status="downloaded", **stored))
+            conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="missing",
+                role="policy_attachment", filename="旧附件.pdf", source_url="https://example.com/form.pdf", fetch_status="failed",
+                error_message="附件链接已失效（HTTP 404）"))
+        response = self.api("GET", "export/bundle?scope=policies")
+        self.assertEqual(response.status_code, 200)
+        with ZipFile(BytesIO(response.content)) as archive:
+            copy, missing = json.loads(archive.read("manifest.json"))["原件"]
+            self.assertEqual(copy["种类"], "policy_reprint")
+            self.assertEqual(archive.read(copy["包内"]), b"<p>Reprint</p>")
+            self.assertEqual((missing["状态"], missing["包内"], missing["原因"]), ("failed", "", "附件链接已失效（HTTP 404）"))
+            name, = (name for name in archive.namelist() if name.endswith(".xlsx"))
+            self.assertEqual(load_workbook(BytesIO(archive.read(name)))["政策原件与附件"]["D2"].value, "服务云转载")
+
+    def test_bundle_keeps_legacy_reprint_until_replacement_file_exists(self):
+        url = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=legacy"
+        legacy = b"<p>Archived reprint</p>"
+        with self.db.write() as conn:
+            _, identifier = upsert_entry(conn, "shanghai_policies", Entry(
+                "policies", url, {"政策名称": "旧版政策转载"}, url), return_id=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="old-copy",
+                role="page_html", filename="旧版.html", source_url=url, fetch_status="downloaded",
+                **store_content(self.db, [legacy], "text/html", html=True)))
+            conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="copy",
+                role="policy_reprint", filename="新版.html", source_url=url, fetch_status="link_only"))
+        for status, relative_path in (("link_only", None), ("downloaded", "missing.html")):
+            with self.subTest(status=status):
+                with self.db.write() as conn:
+                    conn.execute(attachments.update().where(attachments.c.identity == "copy").values(
+                        fetch_status=status, relative_path=relative_path))
+                response = self.api("GET", "export/bundle?scope=policies")
+                self.assertEqual(response.status_code, 200)
+                with ZipFile(BytesIO(response.content)) as archive:
+                    packaged, = [row for row in json.loads(archive.read("manifest.json"))["原件"] if row["包内"]]
+                    self.assertEqual(packaged["种类"], "policy_reprint")
+                    self.assertEqual(archive.read(packaged["包内"]), legacy)
+
     def test_prepared_zip_can_be_downloaded_once_without_generating_it_again(self):
         path = self.path.with_name("prepared.zip")
         payload = b"PK\x03\x04 test archive payload"

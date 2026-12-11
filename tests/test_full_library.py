@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, insert, select, update
 
 import cli
-from app.attachments import LinkOnly, Original, clean_filename, fetch_original, register_original
+from app.attachments import LinkOnly, Original, clean_filename, fetch_original, register_original, store_content
 from app.collectors import COLLECTORS
 from app.collectors.base import FetchError
 from app.collectors.faculty import FacultyCollector, ProfileBatch, person_name, profile_key, research_keywords, same_profile
@@ -638,7 +638,7 @@ class FullLibrary(unittest.TestCase):
 
     def test_unlimited_notices_pass_configured_page_limit_and_keep_guard(self):
         collector = self.collector(PolicyCollector, POLICY)
-        collector.config = collector.config | {"page_limit": 1, "full_page_limit": 100, "direct_urls": [], "listings": [
+        collector.config = collector.config | {"page_limit": 1, "full_page_limit": 100, "direct_urls": [], "cqc_news": None, "startup_sh": False, "listings": [
             {"url": "https://kjy.ecnu.edu.cn/list1.htm", "type": "application"},
         ]}
         collector.ctx.log = Mock()
@@ -762,6 +762,29 @@ class FullLibrary(unittest.TestCase):
             values = dict(conn.execute(select(table.c.id, table.c["values"])).all())
             self.assertEqual(values[saved_id][field], "work.pdf")
             self.assertIsNone(values[locked_id].get(field))
+
+    def test_policy_attachment_mirror_fills_the_same_archive_reference(self):
+        primary, mirror = next(iter(self.db.config["sources"][POLICY]["attachment_mirrors"].items()))
+        context = SimpleNamespace(active=Mock(), log=Mock(), source_id=POLICY, options={"download_attachments": False})
+        original = Original("policy_attachment", primary, "章程.pdf")
+        with self.db.write() as conn:
+            _, identifier = upsert_entry(conn, POLICY, Entry("policies", "mirror-policy", {"政策名称": "政策"}, ""), return_id=True)
+        register_original(self.db, "policies", identifier, original, context)
+        with self.db.engine.connect() as conn:
+            before = conn.scalar(select(attachments.c.id).where(attachments.c.record_id == identifier, attachments.c.kind == "policies"))
+        context.options["download_attachments"] = True
+        with patch("app.attachments.fetch_original", return_value=({"mime_type": "application/pdf"}, "章程.pdf")) as fetch:
+            register_original(self.db, "policies", identifier, original, context)
+        self.assertEqual(fetch.call_args.args[1].url, mirror["url"])
+        self.assertEqual(fetch.call_args.kwargs["expected_sha256"], mirror["sha256"])
+        with self.db.engine.connect() as conn:
+            row = conn.execute(select(attachments).where(attachments.c.record_id == identifier, attachments.c.kind == "policies")).one()
+        self.assertEqual((row.id, row.source_url, row.fetch_status), (before, mirror["url"], "downloaded"))
+
+    def test_policy_attachment_mirror_hash_is_checked_before_archiving(self):
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            store_content(self.db, [b"%PDF-1.4\n%%EOF\n"], "application/pdf", expected_sha256="0" * 64)
+        self.assertFalse((self.db.attachment_root / "blobs").exists())
 
     def test_faculty_research_keeps_source_paragraphs_and_punctuation(self):
         collector = self.collector(FacultyCollector, FACULTY)

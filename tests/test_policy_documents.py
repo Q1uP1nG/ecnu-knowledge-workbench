@@ -115,6 +115,17 @@ class PolicyDocuments(TestCase):
         self.assertEqual(values["政策有效性"], "有效")
         self.assertIn("沪科规〔2025〕6号", values["来源"])
 
+    def test_webplus_embedded_pdf_is_archived_and_used_as_notice_body(self):
+        raw = (f'<meta charset="utf-8"><div class="Article"><span class="Head">{self.title}</span>'
+               f'<div class="wp_articlecontent"><span class="wp_pdf_player" id="{self.title}.pdf" '
+               'pdfsrc="/_upload/files/policy.pdf"></span></div></div>').encode()
+        result = self.run_policy(raw=raw)
+        self.assertEqual(result["failed"], 0, result)
+        values = self.values()
+        self.assertEqual(values["政策附件"], self.title + ".pdf")
+        self.assertEqual(values["状态"], "已采集")
+        self.assertIn("沪科规〔2025〕6号", values["来源"])
+
     def test_cached_policy_link_is_recovered_and_packed_after_explicit_download(self):
         url = "https://kjy.ecnu.edu.cn/policy.htm"
         raw = self.page().replace(b'policy.pdf"', b'policy.pdf "')
@@ -124,8 +135,8 @@ class PolicyDocuments(TestCase):
             self.assertEqual(original.url, "https://kjy.ecnu.edu.cn/policy.pdf")
             return store_content(db, [self.pdf], "application/pdf"), filename
 
-        def cached(mime):
-            return [(url, raw)] if mime == "text/html" else []
+        def cached(mime, **_):
+            return [(url, url, raw)] if mime == "text/html" else []
 
         with patch.object(PolicyCollector, "cached", side_effect=cached), \
              patch.object(PolicyCollector, "fetch", side_effect=AssertionError("不应重采详情页")), \
@@ -187,8 +198,9 @@ class PolicyDocuments(TestCase):
 
     def test_replay_uses_archived_pdf_without_any_download(self):
         self.run_policy()
+        url = "https://kjy.ecnu.edu.cn/policy.htm"
         with patch.object(PolicyCollector, "fetch", side_effect=AssertionError("不应请求网络")), \
-             patch.object(PolicyCollector, "cached", side_effect=lambda mime: [("https://kjy.ecnu.edu.cn/policy.htm", self.page())] if mime == "text/html" else []), \
+             patch.object(PolicyCollector, "cached", side_effect=lambda mime, **_: [(url, url, self.page())] if mime == "text/html" else []), \
              patch("app.attachments.fetch_original", side_effect=AssertionError("不应下载原件")):
             result = RunManager(self.db).execute("shanghai_policies", overrides={"replay_cache": True})
         self.assertEqual(result["failed"], 0, result)
@@ -273,7 +285,7 @@ class PolicyDocuments(TestCase):
             self.assertEqual(len(rows), 2)
             current = next(r for r in rows if r["id"] != peer_id)
             peer = next(r for r in rows if r["id"] == peer_id)
-            self.assertEqual(current["values"]["状态"], "已采集")
+            self.assertEqual(current["values"]["状态"], "已采集 · 疑似重复待核对")
             self.assertIn("30万元", current["values"]["资助金额/力度"])
             self.assertEqual(peer["values"]["资助金额/力度"], "原记录人工确认")
             self.assertEqual(conn.scalar(select(policy_keys.c.record_id).where(
@@ -287,14 +299,15 @@ class PolicyDocuments(TestCase):
             row = conn.execute(select(table).where(table.c.unique_key == "https://kjy.ecnu.edu.cn/policy.htm")).mappings().one()
             conn.execute(update(table).where(table.c.id == row["id"]).values(
                 values=row["values"] | {"资助金额/力度": "本来源人工核定"}, locked_fields=["资助金额/力度"]))
-        with patch.object(PolicyCollector, "cached", side_effect=lambda mime: [("https://kjy.ecnu.edu.cn/policy.htm", self.page())] if mime == "text/html" else []), \
+        url = "https://kjy.ecnu.edu.cn/policy.htm"
+        with patch.object(PolicyCollector, "cached", side_effect=lambda mime, **_: [(url, url, self.page())] if mime == "text/html" else []), \
              patch.object(PolicyCollector, "fetch", side_effect=AssertionError("不应请求网络")), \
              patch("app.attachments.fetch_original", side_effect=AssertionError("不应下载原件")):
             result = RunManager(self.db).execute("shanghai_policies", overrides={"replay_cache": True})
         self.assertEqual(result["failed"], 0, result)
         with self.db.engine.connect() as conn:
             value = conn.scalar(select(table.c["values"]).where(table.c.id == row["id"]))
-            self.assertEqual(value["状态"], "已采集")
+            self.assertEqual(value["状态"], "已采集 · 疑似重复待核对")
             self.assertEqual(value["资助金额/力度"], "本来源人工核定")
 
     def test_document_update_requires_an_exact_existing_source(self):
