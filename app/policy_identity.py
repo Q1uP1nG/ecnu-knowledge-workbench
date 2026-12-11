@@ -6,9 +6,10 @@ from .db import digest
 
 
 def is_policy_navigation(text):
-    return (text in {"打印本页", "关闭窗口", "打印", "关闭", "分享：", "分享:", "政策解读"}
+    return (text in {"打印本页", "关闭窗口", "打印", "关闭", "分享：", "分享:", "政策解读", "新闻标签：", "新闻标签:"}
             or text.startswith(("图解：", "图解:"))
-            or text.startswith("《") and text.endswith("》政策解读"))
+            or text.startswith("《") and text.endswith("》政策解读")
+            or bool(re.fullmatch(r".{0,30}发表于\s*20\d{2}[./-]\d{1,2}[./-]\d{1,2}\s*[|｜]\s*点击数\s*\d+", text)))
 
 
 def canonical_policy_url(url):

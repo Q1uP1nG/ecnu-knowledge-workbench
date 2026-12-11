@@ -89,6 +89,8 @@ def professional_parts(url, raw, soup, event, attachment_selector):
             raise ValueError("专业赛详情页没有命中正文或海报")
         body = soup.new_tag("article")
         body.append(soup.new_tag("img", src=poster))
+    closed = any(text_of(button) == "报名已结束" for button in soup.select("button"))
+    body["data-registration-closed"] = "true" if closed else "false"
     # The event detail can publish a different window from the registration card in the overview.
     label = soup.find("span", string=re.compile(r"^\s*报名日期\s*$"))
     visible_dates = text_of(label.parent).removeprefix("报名日期").strip(" ：:") if label else ""

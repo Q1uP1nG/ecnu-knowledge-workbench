@@ -7,7 +7,7 @@ from urllib.parse import unquote, urlsplit
 from bs4 import BeautifulSoup
 from sqlalchemy import select
 
-from ..attachments import Original, clean_filename
+from ..attachments import DOCUMENT_SUFFIXES, Original, clean_filename
 from ..db import records
 from ..errors import Cancelled
 from ..store import local_date
@@ -15,6 +15,7 @@ from .base import BaseCollector, FetchError, clean, link, preferred, text_of
 from .js_browser import JSBrowser
 
 SKIP_TITLES = {"分享到", "分享", "打印", "关闭", "字号", "字体", "服务资源库"}
+GENERIC_FILE_LABEL = re.compile(r"(?:点击|文件)?(?:查看|下载)(?:\s*PDF)?", re.I)
 
 
 def notice_date(text):
@@ -66,23 +67,27 @@ def article_lines(article):
     return list(dict.fromkeys(lines)) or [text_of(article)]
 
 
-def archived_originals(url, title, article, raw, selector):
-    originals = [Original("page_html", url, clean_filename(f"{title}.html"), raw)]
-    for anchor in article.select(selector):
+def archived_originals(url, title, article, raw, selector, *, extra=()):
+    originals = {url: Original("page_html", url, clean_filename(f"{title}.html"), raw)}
+    links = [(anchor, "") for anchor in article.select(selector)]
+    links.extend((anchor, title) for anchor in extra)
+    host = urlsplit(url).hostname
+    for anchor, document_title in links:
         embedded_pdf = anchor.get("pdfsrc") if "wp_pdf_player" in anchor.get("class", ()) else ""
-        target = link(url, (anchor.get("href") or embedded_pdf or "").strip())
-        if not target:
+        target = link(url, (anchor.get("href") or embedded_pdf or "").strip(), host if document_title else None)
+        if not target or target in originals:
             continue
         path = PurePosixPath(unquote(urlsplit(target).path))
-        if path.suffix.lower() not in {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".zip"}:
+        if path.suffix.lower() not in DOCUMENT_SUFFIXES:
             continue
-        label = (text_of(anchor) or (anchor.get("id") if embedded_pdf else "") or "").strip("[]【】 ")
-        if not label or label in {"下载", "查看", "点击下载"}:
-            label = path.name
+        label = text_of(anchor).strip("[]【】 ")
+        if not label or GENERIC_FILE_LABEL.fullmatch(label):
+            hint = clean(anchor.get("title") or (anchor.get("id") if embedded_pdf else ""))
+            label = hint if hint and not GENERIC_FILE_LABEL.fullmatch(hint) else document_title or path.name
         if not label.lower().endswith(path.suffix.lower()):
             label += path.suffix
-        originals.append(Original("policy_attachment", target, clean_filename(label)))
-    return tuple({original.url: original for original in originals}.values())
+        originals[target] = Original("policy_attachment", target, clean_filename(label))
+    return tuple(originals.values())
 
 
 class NoticeCollector(BaseCollector):
@@ -101,7 +106,6 @@ class NoticeCollector(BaseCollector):
         if browser is not None:
             browser.close()
             self._pw_browser = None
-        super().close()
 
     def matches(self, title, listing):
         raise NotImplementedError
@@ -230,7 +234,8 @@ class NoticeCollector(BaseCollector):
             or listing_date
             or url_date(url)
         )
-        return title, article, published, archived_originals(url, title, article, raw, selectors["attachment"])
+        extra = soup.select(selectors["document_attachments"]) if "document_attachments" in selectors else ()
+        return title, article, published, archived_originals(url, title, article, raw, selectors["attachment"], extra=extra)
 
     def article_html(self, url):
         if url in getattr(self, "_js_urls", ()):
@@ -262,10 +267,7 @@ class NoticeCollector(BaseCollector):
                 except (ValueError, RuntimeError) as exc:
                     self.ctx.failure(f"公示页采集失败：{exc}", url)
         finally:
-            browser = getattr(self, "_pw_browser", None)
-            if browser is not None:
-                browser.close()
-                self._pw_browser = None
+            self.close()
         return attempted
 
     def replay(self, pages=None):

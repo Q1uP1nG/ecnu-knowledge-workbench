@@ -21,6 +21,7 @@ def fields(names):
 SERVICE = "园区服务知识库"
 POLICY = "扶持政策知识库"
 APPLICATION_STATUS = "申报状态"
+OFFICIAL_REGISTRATION_CLOSED = "官网报名已结束"
 COMPANY = "企业信息库"
 RESEARCH = "科研成果库"
 SPECS = {

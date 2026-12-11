@@ -16,7 +16,7 @@ from .errors import NotFound
 from .paper_authors import (AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates, linked_author_names,
                             remember_source_authors)
 from .patent_identity import patent_key, patent_lookup_keys
-from .schema import APPLICATION_STATUS, REVIEW, SPECS, clean_values
+from .schema import APPLICATION_STATUS, OFFICIAL_REGISTRATION_CLOSED, REVIEW, SPECS, clean_values
 
 
 class Conflict(ValueError):
@@ -155,7 +155,8 @@ def record_view(kind, row, *, as_of=None):
         elif deadline == "长期":
             status = "长期受理"
         elif not deadline:
-            status = "待确认"
+            collection_status = str(values.get("状态") or "").split(" · ")
+            status = "已截止" if OFFICIAL_REGISTRATION_CLOSED in collection_status else "待确认"
         elif today > deadline:
             status = "已截止"
         else:
@@ -343,7 +344,7 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
     if entry.kind == "policies":
         previous = found["values"] if found else {}
         previous_is_reprint = bool(found and (urlsplit(found["source_url"]).hostname == "shpolicy.ssme.sh.gov.cn"
-                                   or (previous.get("来源") or "").startswith("企业服务云转载")))
+                                   or (previous.get("来源") or "").startswith(("企业服务云转载", "赛事平台转载"))))
         preserve_policy_original = bool(
             found and (entry.policy_reprint or urlsplit(entry.url).hostname == "shpolicy.ssme.sh.gov.cn")
             and found["source_url"] and not previous_is_reprint

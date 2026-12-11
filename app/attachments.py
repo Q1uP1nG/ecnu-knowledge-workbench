@@ -18,10 +18,11 @@ from .network import NetworkBoundary, checked_addresses, host_allowed, private_n
 TYPES = {
     ".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".doc": "application/msword", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ".xls": "application/vnd.ms-excel", ".zip": "application/zip", ".png": "image/png",
+    ".xls": "application/vnd.ms-excel", ".zip": "application/zip", ".7z": "application/x-7z-compressed", ".png": "image/png",
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 }
 IMAGE_TYPES = frozenset(value for value in TYPES.values() if value.startswith("image/"))
+DOCUMENT_SUFFIXES = frozenset(suffix for suffix, mime in TYPES.items() if mime not in IMAGE_TYPES)
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,8 @@ def check_signature(mime, prefix):
         return b"%PDF-" in prefix[:1024]
     if mime in ("application/msword", "application/vnd.ms-excel"):
         return prefix.startswith(bytes.fromhex("D0CF11E0A1B11AE1"))
+    if mime == "application/x-7z-compressed":
+        return prefix.startswith(b"7z\xbc\xaf\x27\x1c")
     if mime == "image/png":
         return prefix.startswith(b"\x89PNG\r\n\x1a\n")
     if mime == "image/jpeg":
@@ -266,7 +269,8 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
                 raise ValueError("原件超过单文件大小上限")
             extension = next(ext for ext, value in TYPES.items() if value == mime)
             if expected != mime:
-                filename = clean_filename(filename + extension)
+                name = Path(filename).stem if expected else filename
+                filename = clean_filename(name + extension)
             return store_content(db, response.iter_bytes(), mime, expected_sha256=expected_sha256), filename
     raise ValueError("附件重定向次数过多")
 
@@ -282,7 +286,7 @@ def upload_original(db, kind, record_id, upload, expected_updated_at=None):
     filename = clean_filename(upload.filename or "")
     mime = TYPES.get(Path(filename).suffix.lower())
     if mime is None:
-        raise ValueError("支持 PDF、Word、Excel、ZIP、PNG、JPEG、GIF 和 WebP")
+        raise ValueError("支持 PDF、Word、Excel、ZIP、7z、PNG、JPEG、GIF 和 WebP")
     table = records[kind]
     with db.write() as conn:
         row = conn.execute(select(table.c["values"], table.c.locked_fields, table.c.updated_at)

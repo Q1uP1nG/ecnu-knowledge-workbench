@@ -13,6 +13,14 @@ PUBLIC_ASSETS = {
 SITE_ALIASES = {"dipa.cn", "shpt.gov.cn", "startup-sh.cn"}
 PAGE_TYPES = {"document", "stylesheet", "script", "xhr", "fetch"}
 READ_POST = "https://www.startup-sh.cn/wic-pub/cms/pub/article/page"
+STARTUP_SIGN_IN_PATHS = {
+    "/wic-pub/oauth2/authorization/sso", "/sso/pub/oauth/authorize",
+    "/wic-pub/login/oauth2/code/sso", "/cyds/sso-callback",
+}
+
+
+class StartupReturnError(ValueError):
+    """The startup site did not return from its sign-in redirect."""
 
 
 def _require_playwright():
@@ -90,11 +98,22 @@ class JSBrowser:
         origin = urlsplit(url)
         self._ensure_open()
         page = self._context.new_page()
+        closing = False
 
         try:
             # Playwright routes see only the first URL in a redirect chain.
             session = self._context.new_cdp_session(page)
-            session.on("Fetch.requestPaused", lambda event: self.check_request(session, event, origin))
+
+            def route_request(event):
+                if closing:
+                    return
+                try:
+                    self.check_request(session, event, origin)
+                except Exception:
+                    if not closing:
+                        raise
+
+            session.on("Fetch.requestPaused", route_request)
             session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
             try:
                 response = page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
@@ -109,10 +128,23 @@ class JSBrowser:
                 pass
             if self.wait_ms:
                 page.wait_for_timeout(self.wait_ms)
-            final = urlsplit(page.url)
             sites, _ = page_hosts(origin)
-            if (not allowed_url(page.url, origin, sites) or final.path.rstrip("/") != origin.path.rstrip("/")
-                    or final.query != origin.query):
+
+            def requested_page(target):
+                if not allowed_url(target, origin, sites):
+                    return False
+                final = urlsplit(target)
+                return final.path.rstrip("/") == origin.path.rstrip("/") and final.query == origin.query
+
+            current = page.url
+            if (origin.hostname in {"startup-sh.cn", "www.startup-sh.cn"} and origin.path.startswith("/cyds/")
+                    and allowed_url(current, origin, sites) and urlsplit(current).path in STARTUP_SIGN_IN_PATHS):
+                # For anonymous visits, the public site briefly navigates away before restoring the detail URL.
+                try:
+                    page.wait_for_url(requested_page, wait_until="domcontentloaded", timeout=min(self.timeout_ms, 8000))
+                except Exception as exc:
+                    raise StartupReturnError("浏览器等待赛事官网返回原详情页失败") from exc
+            if not requested_page(page.url):
                 raise ValueError("浏览器详情页返回了其他地址")
             try:
                 html = page.content()
@@ -122,6 +154,7 @@ class JSBrowser:
                 raise ValueError("渲染后的浏览器页面超出大小上限")
             return html
         finally:
+            closing = True
             page.close()
 
     def close(self):

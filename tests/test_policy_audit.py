@@ -63,6 +63,57 @@ class PolicyAudit(TestCase):
         self.assertEqual(entry.attachments[0].content, official)
         self.assertEqual(entry.attachments[1].filename, "项目申请表.docx")
 
+    def test_same_official_policy_ignores_portal_footers_and_preserves_the_joint_signature_date(self):
+        body = ("<p>各单位请按本通知办理，并对照正文列明的支持措施和办理要求开展相关工作。</p>"
+                "<p>上海市经济和信息化委员会</p><p>上海市发展和改革委员会</p><p>2026年10月21日</p>"
+                "<p>产业行动方案</p><p>加快科技成果转化，支持符合条件的中小企业开展研发创新并提升核心竞争力。</p>"
+                "<p>加强重点企业服务，完善产业链对接和项目管理，提升申报流程透明度和服务保障质量。</p>"
+                "<p>各有关单位应按职责分工组织实施，重大情况及时报告，推动形成协同创新机制。</p>")
+        city = (f'<meta charset="utf-8"><h1>{self.title}</h1><article>{body}</article>').encode()
+        agency = (f'<meta charset="utf-8"><div class="secondary-wrap"><div class="text-tit">'
+                  f'<span class="flex-tit">{self.title}</span></div><div class="text-main">{body}'
+                  '<div class="Message-consultation"><p>只接收对该政策性文件的相关咨询。</p></div>'
+                  '<div class="tac"><a class="back" href="/">[返回]</a></div></div></div>').encode()
+        first, = self.collector.entries("https://jrj.sh.gov.cn/notice.html", city, "2026-10-28")
+        second, = self.collector.entries("https://www.sheitc.sh.gov.cn/notice.html", agency, "2026-10-26")
+        self.assertEqual(first.evidence_date, "2026-10-21")
+        self.assertEqual(second.evidence_date, first.evidence_date)
+        self.assertTrue(any(x.startswith("policy-body:") and x in second.aliases for x in first.aliases))
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", first)
+            upsert_entry(conn, "shanghai_policies", second)
+            self.assertEqual(len(conn.execute(select(records["policies"])).all()), 1)
+
+    def test_policy_downloads_outside_body_use_document_boxes_only(self):
+        link = '<a href="/cmsres/document.pdf" title="政策原件.pdf">点击查看</a>'
+        layouts = {
+            "rsj.sh.gov.cn": ('<div id="main"><div class="col-md-3">{}</div></div>', link),
+            "www.sheitc.sh.gov.cn": ('<div class="secondary-wrap"><div class="pdf-cover"><div class="wjxz">{}</div></div></div>', link),
+            "fgw.sh.gov.cn": ('<div class="pdf-box"><div class="pdf-content">{}</div></div>',
+                               link.replace("<a ", '<a class="Gover-file0301" ')),
+            "www.shpt.gov.cn": ('<div class="pdf-box"><div class="pdf-content">{}</div></div>',
+                                 link.replace("<a ", '<a class="Gover-file0301" ')),
+            "jrj.sh.gov.cn": ('<ul id="xgfj"><li>{}</li></ul>', link),
+            "jtw.sh.gov.cn": ('<div class="xgfj-upload"><div class="xgfj-upload-btn">{}</div></div>', link),
+        }
+        for host, (box, document) in layouts.items():
+            with self.subTest(host=host):
+                url = f"https://{host}/notice.html"
+                outside = '<aside><a href="/different-policy.pdf">关联政策</a></aside>'
+                foreign = document.replace("/cmsres/document.pdf", "https://example.org/unrelated.pdf")
+                raw = self.raw + (outside + box.format(document + document + foreign)).encode()
+                entry, = self.collector.entries(url, raw, "2030-11-02")
+                page, attachment = entry.attachments
+                self.assertEqual(page.role, "page_html")
+                self.assertEqual(attachment.url, f"https://{host}/cmsres/document.pdf")
+                self.assertIn("政策原件.pdf", attachment.filename)
+
+    def test_an_archived_file_does_not_hide_the_qr_attachment_hint(self):
+        raw = self.raw.replace(b"</article>",
+            '<p>请扫码下载附件。</p><a href="/document.pdf">政策原件.pdf</a></article>'.encode())
+        entry, = self.collector.entries(self.url, raw, "2030-11-02")
+        self.assertEqual(entry.values["政策附件"], "政策原件.pdf、见原文附件清单（二维码）")
+
     def test_official_probe_saves_a_replayable_snapshot(self):
         with patch.object(self.collector, "fetch", return_value=self.raw) as fetch:
             list(self.collector.cloud_entries(self.item, "application"))
@@ -117,6 +168,24 @@ class PolicyAudit(TestCase):
             entries = dict(conn.execute(select(table.c.source_url, table.c["values"])).all())
         self.assertEqual(entries[official.url]["状态"], "已采集")
         self.assertEqual(entries[mismatched.url]["状态"], REPRINT_STATUS)
+
+    def test_identical_disputed_reprints_share_only_a_copy_key_for_the_same_document(self):
+        original_id = "ca10d092176d4e85a6c7ff181701513d"
+        office = f"https://www.shanghai.gov.cn/nw12344/20301102/{original_id}.html"
+        search = f"https://www.shanghai.gov.cn/gwk/search/content/{original_id}"
+        raw = self.raw.replace(self.title.encode(), "另一份完全不同的政策通知".encode())
+        content = "<p>申报企业须在上海市注册并提供完整的研发项目材料及真实经营数据。</p>" * 5
+        first, = self.cloud(raw=raw, originalURL=office, code="first", content=content)
+        second, = self.cloud(raw=raw, originalURL=search, code="second", content=content)
+        revised, = self.cloud(raw=raw, originalURL=search, code="third", content=content.replace("上海市", "普陀区"))
+        self.assertEqual(first.aliases, second.aliases)
+        self.assertTrue(first.aliases[0].startswith("policy-reprint-copy:"))
+        self.assertNotEqual(first.aliases, revised.aliases)
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", first)
+            upsert_entry(conn, "shanghai_policies", second)
+            self.assertEqual(len(conn.execute(select(records["policies"])).all()), 1)
+            self.assertEqual(upsert_entry(conn, "shanghai_policies", revised), "inserted")
 
     def test_newly_verified_official_content_clears_unsupported_reprint_fields(self):
         reprint, = self.collector.cloud_entries(self.item, "application", replay_urls=set())

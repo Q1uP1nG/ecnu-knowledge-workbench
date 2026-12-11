@@ -851,7 +851,7 @@
             <label v-if="recordMode === 'edit'" class="file-drop" :class="{ dragging: dragOriginal }"
                    @dragenter.prevent="dragOriginal = true" @dragover.prevent="dragOriginal = true"
                    @dragleave.prevent="dragOriginal = false" @drop.prevent="uploadFiles">
-              <input type="file" multiple :disabled="uploading" accept=".pdf,.doc,.docx,.xls,.xlsx,.zip,.png,.jpg,.jpeg,.gif,.webp" @change="uploadFiles">
+              <input type="file" multiple :disabled="uploading" accept=".pdf,.doc,.docx,.xls,.xlsx,.zip,.7z,.png,.jpg,.jpeg,.gif,.webp" @change="uploadFiles">
               <span>{{ uploading ? '正在上传原件…' : '选择或拖入 PDF / Office / 图片原件' }}</span>
             </label>
             <ul class="original-list" v-if="originals.length">

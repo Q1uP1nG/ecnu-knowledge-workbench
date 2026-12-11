@@ -39,7 +39,7 @@ POLICY_FILES = "政策原件与附件"
 POLICY_FILE_COLUMNS = ("记录编号", "政策名称", "文件名称", "用途", "状态", "包内文件", "原始入口", "说明")
 POLICY_FILE_ROLES = {
     "page_html": "政策原文", "policy_attachment": "政策附件",
-    "policy_reprint": "服务云转载",
+    "policy_reprint": "服务云转载", "contest_reprint": "赛事转载",
     "manual_upload": "手动归档", "attachment_hint": "附件线索",
 }
 POLICY_FILE_STATUSES = {"downloaded": "已打包", "manual": "已打包", "failed": "未取得",
@@ -135,7 +135,7 @@ def policy_file_index(workbook, manifest):
         index.setdefault(item["编号"], target)
         url = item["来源"] or ""
         has_url = url.startswith(("https://", "http://"))
-        source_label = "查看转载入口" if item["种类"] == "policy_reprint" else "查看原始入口"
+        source_label = "查看转载入口" if item["种类"] in {"policy_reprint", "contest_reprint"} else "查看原始入口"
         write_row(sheet, target, (item["编号"], item["标题"], item["文件名"],
                   POLICY_FILE_ROLES.get(item["种类"], item["种类"]), POLICY_FILE_STATUSES.get(item["状态"], item["状态"]),
                   "打开包内文件" if item["包内"] else None, source_label if has_url else None, item["原因"]), widths=widths)
@@ -182,7 +182,8 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
             write_row(sheet, row_index, fields + extra if paired else fields, header=True)
             if kind == "policies" and not template:
                 sheet.cell(row_index, fields.index(APPLICATION_STATUS) + 1).comment = Comment(
-                    "按导出当天的上海日期计算。截止当天仍计入申报期，具体截止时刻以原文为准。", "知识库工作台"
+                    "按导出当天的上海日期计算。截止当天仍计入申报期，具体时刻以原文为准。"
+                    "部分赛事无具体日期时，参考官网明确的报名结束状态。", "知识库工作台"
                 )
             if template:
                 spec = SPECS[kind]
@@ -326,7 +327,8 @@ def bundle_file(db, review, strict=False, *, scope="all", as_of=None):
                 totals = dict(Counter(item["状态"] for item in manifest))
                 archive.writestr("manifest.json", json.dumps({
                     "范围": scope, "审核条件": review or "all", "截断记录数": truncated,
-                    "取得状态汇总": totals, "原件": manifest,
+                    "取得状态汇总": totals, "包内归档文件数": len({item["包内"] for item in manifest if item["包内"]}),
+                    "原件": manifest,
                 }, ensure_ascii=False, indent=2))
         return output, truncated
     except BaseException:
@@ -370,26 +372,45 @@ def archive_originals(db, conn, archive, review, *, kinds, as_of):
             base = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",
                     "包内": "", "来源": row["source_url"], "原因": "", "sha256": "", "类型": "", "字节": "", "文件名": ""}
             files = by_record.get(row["id"], ())
-            copies = {file["source_url"] for file in files if file["role"] == "policy_reprint"
-                      and file["fetch_status"] in {"downloaded", "manual"} and original_path(db, file["relative_path"])}
+            reprints = [file for file in files if file["role"] in {"policy_reprint", "contest_reprint"}]
+            copy_roles = {file["source_url"]: file["role"] for file in reprints}
+            archived_copies = {file["source_url"] for file in reprints
+                               if file["fetch_status"] in {"downloaded", "manual"} and original_path(db, file["relative_path"])}
+            hints = {file["source_url"] for file in files if file["role"] == "attachment_hint"}
+            archived_pages = {file["source_url"] for file in files if file["source_url"] in hints and file["role"] == "page_html"
+                              and file["fetch_status"] == "downloaded" and original_path(db, file["relative_path"])}
+            packed_attachments = {}
             for file in files or [None]:
                 item = base.copy()
                 if file:
                     role = file["role"]
-                    if (kind == "policies" and role == "page_html"
-                            and file["source_url"].startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=")):
-                        if file["source_url"] in copies:
+                    if role == "attachment_hint" and file["source_url"] in archived_pages:
+                        continue
+                    if kind == "policies" and role == "page_html":
+                        if file["source_url"] in archived_copies:
                             continue
-                        role = "policy_reprint"
+                        if file["source_url"] in copy_roles:
+                            role = copy_roles[file["source_url"]]
+                        elif file["source_url"].startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="):
+                            role = "policy_reprint"
                     item.update({"种类": role, "状态": file["fetch_status"], "来源": file["source_url"],
                                  "原因": file["error_message"] or "", "sha256": file["sha256"] or "",
                                  "类型": file["mime_type"] or "", "字节": file["size_bytes"] or "", "文件名": file["filename"]})
+                    if role == "attachment_hint" and not item["原因"]:
+                        item["原因"] = "附件由原发布页提供，请打开原始入口查看。"
                     if file["fetch_status"] in {"downloaded", "manual"}:
                         path = original_path(db, file["relative_path"])
                         if path:
-                            label = clean_filename(code if kind == "policies" else f"{code}_{title}")
-                            arc = archive_member_path(group, label, file["id"], file["filename"])
-                            archive.write(path, arc)
+                            key = None
+                            if kind == "policies" and role == "policy_attachment" and file["sha256"]:
+                                key = (file["sha256"], file["mime_type"], Path(file["filename"]).suffix.lower())
+                            arc = packed_attachments.get(key)
+                            if arc is None:
+                                label = clean_filename(code if kind == "policies" else f"{code}_{title}")
+                                arc = archive_member_path(group, label, file["id"], file["filename"])
+                                archive.write(path, arc)
+                                if key is not None:
+                                    packed_attachments[key] = arc
                             item["包内"] = arc
                         else:
                             item.update({"状态": "failed", "原因": "本地原件文件缺失"})

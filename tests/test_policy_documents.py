@@ -2,15 +2,17 @@ import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import httpx
 from pypdf import PdfWriter
 from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject, TextStringObject
 from sqlalchemy import select, update
 
-from app.attachments import store_content
+from app.attachments import Original, fetch_original, store_content
 from app.collectors.policies import PolicyCollector, cutoff, extract_fund_tags, extract_support_tags, policy_validity, publisher
 from app.db import Database, policy_keys, records, tombstones
 from app.export import bundle_file
@@ -85,6 +87,38 @@ class PolicyDocuments(TestCase):
         self.assertIn("不低于3%", values["政策摘要"])
         self.assertEqual(values["申报截止时间"], "2025-12-20")
         self.assertFalse(values["资助金额/力度"])
+
+    def test_7z_policy_attachment_is_recognized_and_signature_is_checked(self):
+        url = "https://www.tiaozhanbei.net/article/15774/"
+        raw = ('<meta charset="utf-8"><h1>挑战杯榜单选题参赛通知</h1><article>'
+               '<p>参赛团队应按要求准备项目资料，在指定时间内提交申报材料和项目说明。</p>'
+               '<a href="/media/plan.7z">榜单选题比赛方案</a></article>').encode()
+        archive = b"7z\xbc\xaf\x27\x1c\x00\x04"
+        response = httpx.Response(200, headers={"Content-Type": "application/x-7z-compressed"}, content=archive)
+        with patch.object(PolicyCollector, "articles", return_value=[(url, "2025-05-17")]), \
+             patch.object(PolicyCollector, "fetch", return_value=raw), \
+             patch("app.attachments.open_original_response", return_value=response):
+            result = RunManager(self.db).execute("shanghai_policies", overrides={"download_attachments": True})
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(self.values()["政策附件"], "榜单选题比赛方案.7z")
+        path, _ = bundle_file(self.db, "", scope="policies")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with ZipFile(path) as bundle:
+            item, = [r for r in json.loads(bundle.read("manifest.json"))["原件"] if r["种类"] == "policy_attachment"]
+            self.assertEqual((item["状态"], item["文件名"]), ("downloaded", "榜单选题比赛方案.7z"))
+            self.assertEqual(bundle.read(item["包内"]), archive)
+        with self.assertRaises(ValueError):
+            store_content(self.db, [b"not a 7z"], "application/x-7z-compressed")
+
+    def test_download_uses_actual_format_when_the_source_suffix_is_wrong(self):
+        original = Original("policy_attachment", "https://rsj.sh.gov.cn/cmsres/notice.pdf", "政策原件.pdf")
+        word = bytes.fromhex("D0CF11E0A1B11AE1") + b"word archive"
+        response = httpx.Response(200, headers={"Content-Type": "application/msword"}, content=word)
+        context = SimpleNamespace(source_id="shanghai_policies", asset_wait=lambda: None)
+        with patch("app.attachments.open_original_response", return_value=response):
+            meta, filename = fetch_original(self.db, original, original.filename, context)
+        self.assertEqual(filename, "政策原件.doc")
+        self.assertEqual(meta["size_bytes"], len(word))
 
     def run_policy(self, raw=None, data=None, dry_run=False, published="2025-08-11", **options):
         raw = self.page() if raw is None else raw

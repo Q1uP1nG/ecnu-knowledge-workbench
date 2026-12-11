@@ -231,6 +231,41 @@ class PhaseTwo(unittest.TestCase):
             self.assertIsNone(missing[5].hyperlink)
             self.assertEqual(missing[6].hyperlink.target, "https://kjy.ecnu.edu.cn/form.docx")
 
+    def test_policy_bundle_shares_identical_files_within_each_record_and_keeps_sources(self):
+        contents = b"%PDF-1.4\n%%EOF\n"
+        other = b"%PDF-1.4\n%Other version\n%%EOF\n"
+        files = [(0, "guide-a.pdf", contents), (0, "guide-b.pdf", contents),
+                 (0, "guide-c.pdf", other), (1, "guide-b.pdf", contents)]
+        with self.db.write() as conn:
+            ids = []
+            for i in (1, 2):
+                url = f"https://kjy.ecnu.edu.cn/policies/{i}.htm"
+                _, ident = upsert_entry(conn, "shanghai_policies", Entry("policies", url, {"政策名称": f"申报通知{i}"}, url),
+                                        return_id=True)
+                ids.append(ident)
+            for index, name, data in files:
+                url = f"https://kjy.ecnu.edu.cn/{name}"
+                conn.execute(attachments.insert().values(
+                    kind="policies", record_id=ids[index], identity=f"policy_attachment:{url}", role="policy_attachment",
+                    filename="申报指南.pdf", source_url=url, fetch_status="downloaded",
+                    **store_content(self.db, [data], "application/pdf")))
+
+        response = self.api("GET", "export/bundle?scope=policies")
+        self.assertEqual(response.status_code, 200)
+        with ZipFile(BytesIO(response.content)) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            first, second, distinct, other_record = manifest["原件"]
+            self.assertNotEqual(first["来源"], second["来源"])
+            self.assertEqual(first["包内"], second["包内"])
+            self.assertNotEqual(first["包内"], distinct["包内"])
+            self.assertNotEqual(first["包内"], other_record["包内"])
+            self.assertEqual(manifest["包内归档文件数"], 3)
+            self.assertEqual(len([path for path in bundle.namelist() if path.startswith("attachments/")]), 3)
+            name, = (name for name in bundle.namelist() if name.endswith(".xlsx"))
+            index = load_workbook(BytesIO(bundle.read(name)))["政策原件与附件"]
+            self.assertEqual(unquote(index["F2"].hyperlink.target), unquote(index["F3"].hyperlink.target))
+            self.assertNotEqual(index["G2"].hyperlink.target, index["G3"].hyperlink.target)
+
     def test_bundle_releases_zip_when_download_disconnects(self):
         endpoint = next(route.endpoint for route in self.app.routes if route.path == "/api/export/bundle")
 
@@ -326,16 +361,20 @@ class PhaseTwo(unittest.TestCase):
             self.assertEqual(load_workbook(BytesIO(archive.read(name)))["政策原件与附件"]["D2"].value, "服务云转载")
 
     def test_bundle_keeps_legacy_reprint_until_replacement_file_exists(self):
-        url = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=legacy"
+        examples = {
+            "policy_reprint": "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=legacy",
+            "contest_reprint": "https://www.dipa.cn/tzgg/notice.htm",
+        }
         legacy = b"<p>Archived reprint</p>"
         with self.db.write() as conn:
-            _, identifier = upsert_entry(conn, "shanghai_policies", Entry(
-                "policies", url, {"政策名称": "旧版政策转载"}, url), return_id=True)
-            conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="old-copy",
-                role="page_html", filename="旧版.html", source_url=url, fetch_status="downloaded",
-                **store_content(self.db, [legacy], "text/html", html=True)))
-            conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="copy",
-                role="policy_reprint", filename="新版.html", source_url=url, fetch_status="link_only"))
+            for role, url in examples.items():
+                _, identifier = upsert_entry(conn, "shanghai_policies", Entry(
+                    "policies", url, {"政策名称": f"旧版政策转载 {role}"}, url), return_id=True)
+                conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="old-copy",
+                    role="page_html", filename="旧版.html", source_url=url, fetch_status="downloaded",
+                    **store_content(self.db, [legacy], "text/html", html=True)))
+                conn.execute(attachments.insert().values(kind="policies", record_id=identifier, identity="copy",
+                    role=role, filename="新版.html", source_url=url, fetch_status="link_only"))
         for status, relative_path in (("link_only", None), ("downloaded", "missing.html")):
             with self.subTest(status=status):
                 with self.db.write() as conn:
@@ -344,9 +383,9 @@ class PhaseTwo(unittest.TestCase):
                 response = self.api("GET", "export/bundle?scope=policies")
                 self.assertEqual(response.status_code, 200)
                 with ZipFile(BytesIO(response.content)) as archive:
-                    packaged, = [row for row in json.loads(archive.read("manifest.json"))["原件"] if row["包内"]]
-                    self.assertEqual(packaged["种类"], "policy_reprint")
-                    self.assertEqual(archive.read(packaged["包内"]), legacy)
+                    packaged = [row for row in json.loads(archive.read("manifest.json"))["原件"] if row["包内"]]
+                    self.assertEqual({row["种类"]: row["来源"] for row in packaged}, examples)
+                    self.assertEqual([archive.read(row["包内"]) for row in packaged], [legacy, legacy])
 
     def test_prepared_zip_can_be_downloaded_once_without_generating_it_again(self):
         path = self.path.with_name("prepared.zip")

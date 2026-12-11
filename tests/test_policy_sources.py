@@ -8,12 +8,14 @@ from urllib.parse import urlsplit
 
 import yaml
 from bs4 import BeautifulSoup
+from sqlalchemy import select
 
 from app.collectors import startup_sh
 from app.collectors.js_browser import JSBrowser
 from app.collectors.policies import PolicyCollector, policy_type
-from app.db import CONFIG, Database
+from app.db import CONFIG, Database, records
 from app.errors import Cancelled
+from app.store import record_view, upsert_entry
 
 
 class PolicySources(TestCase):
@@ -26,6 +28,25 @@ class PolicySources(TestCase):
 
     def listing(self, **extra):
         return {"url": "https://www.tiaozhanbei.net/tzb/notice", "type": "application", **extra}
+
+    def test_hai_ju_uses_detail_headline_and_excludes_launch_coverage(self):
+        url = "https://www.sh-italent.com/Article/202604/202604150004.shtml"
+        listing = next(item for item in self.config["listings"] if "sh-italent.com" in item["url"])
+        signup = '闵行 | 第六届“海聚英才”全球创新创业大赛闵行区选拔赛报名正式启动！'
+
+        def raw(title):
+            return (f'<meta charset="utf-8"><title>{title}_上海国际人才网</title>'
+                    f'<div class="news-details-title">{title}</div>'
+                    '<div class="news-details-write"><img src="/poster.png"></div>').encode()
+
+        entry, = self.collector.entries(url, raw(signup), "2026-04-15")
+        self.assertEqual(entry.values["政策名称"], signup)
+        self.assertEqual(entry.values["政策类型"], "大赛政策")
+        for title in ('闵行 | 第六届“海聚英才”全球创新创业大赛深圳分赛区正式启动',
+                      '第六届“海聚英才”全球创新创业大会专业观众报名开启'):
+            with self.subTest(title=title):
+                self.assertFalse(self.collector.matches(title, listing))
+                self.assertEqual(list(self.collector.entries(url, raw(title), "2026-04-15")), [])
 
     def links(self, html, listing=None):
         listing = listing or self.listing()
@@ -74,6 +95,58 @@ class PolicySources(TestCase):
         ])
         with self.assertRaisesRegex(ValueError, "未命中有标题和正文"):
             list(self.collector.entries("https://example.com/notice.htm", raw, ""))
+
+    def test_attachment_referrals_preserve_the_public_source_page(self):
+        url = "https://www.dipa.cn/tzgg/notice.htm"
+        target = "https://kjj.hefei.gov.cn/zwgk/tzgg/15158029.html"
+        other = "https://kjj.hefei.gov.cn/other.html"
+        raw = self.dipa_detail().replace(b'<section>', '<p>本文转载自合肥市科学技术局官网</p><section>'.encode()).replace(b'<div class="adjacent">', (
+            f'<p>更多赛事详情及附件下载请关注：</p><p>合肥市科学技术局官网：</p><p><a href="{target}">{target}</a></p>'
+            f'<p><a href="{other}">活动报道</a></p><div class="adjacent">').encode())
+        item, = self.collector.entries(url, raw, "")
+        hint, = (a for a in item.attachments if a.role == "attachment_hint")
+        self.assertEqual(hint.url, target)
+        self.assertFalse(hint.fetchable)
+        self.assertIn("见原发布页附件", item.values["政策附件"])
+        self.assertEqual(item.values["状态"], "赛事转载，原文待核对")
+        self.assertIn("请核对原发布页", item.values["政策摘要"])
+
+    def test_dipa_uses_title_matched_government_original_and_keeps_the_repost(self):
+        url = "https://www.dipa.cn/tzgg/notice.htm"
+        official = "https://kjj.wuhan.gov.cn/wmfw/tzgg/202406/t20240619_2418215.html"
+        title = "关于征集2024年全国颠覆性技术创新大赛参赛项目的通知"
+        repost = (f'<meta charset="utf-8"><div class="gp-article"><div class="gp-title">【武汉】{title}</div>'
+                  '<div class="gp-content"><p>本文转载自武汉市科学技术创新局官网。</p>'
+                  '<p>报名截止时间：2024年6月26日。</p>'
+                  f'<p>更多赛事详情及附件下载请关注：</p><p>{official}</p></div></div>').encode()
+        government = (f'<meta charset="utf-8"><div class="news_point"><div class="art_title"><h4>{title}</h4>'
+                      '<div class="info">2024-06-19</div></div><div class="art_content">'
+                      '<p>报名截止时间：2024年6月28日。</p><a href="./form.docx">参赛材料.docx</a></div></div>').encode()
+        entries = []
+        for matches in (True, False):
+            with self.subTest(matches=matches):
+                raw = government if matches else government.replace(title.encode(), "其他项目申报通知".encode())
+                with patch.object(self.collector, "fetch", side_effect=lambda target, **_: {url: repost, official: raw}[target]) as fetch:
+                    item, = self.collector.entries(url, self.collector.article_html(url), "2024-06-19")
+                self.assertEqual([c.args[0] for c in fetch.call_args_list], [url, official])
+                self.assertEqual(item.key, url)
+                self.assertEqual(item.values["申报截止时间"], "2024-06-28" if matches else "2024-06-26")
+                self.assertEqual(item.url, official if matches else url)
+                self.assertEqual([f.role for f in item.attachments],
+                                 ["page_html", "policy_attachment", "contest_reprint"] if matches else ["contest_reprint", "attachment_hint"])
+                if matches:
+                    self.assertEqual(item.attachments[1].url, "https://kjj.wuhan.gov.cn/wmfw/tzgg/202406/form.docx")
+                    self.assertIn(official, item.aliases)
+                entries.append(item)
+        db = Database(Path(self.enterContext(TemporaryDirectory())) / "dipa.sqlite3")
+        self.addCleanup(db.engine.dispose)
+        db.initialize()
+        with db.write() as conn:
+            for item in entries:
+                upsert_entry(conn, "shanghai_policies", item)
+            row = conn.execute(select(records["policies"])).mappings().one()
+        self.assertEqual(row["source_url"], official)
+        self.assertEqual(row["values"]["申报截止时间"], "2024-06-28")
 
     def test_dipa_detail_replays_from_cached_http_response(self):
         folder = self.enterContext(TemporaryDirectory())
@@ -134,6 +207,89 @@ class PolicySources(TestCase):
         session.send.assert_called_once_with("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
         page.content.assert_not_called()
 
+    def test_browser_ignores_queued_request_events_when_closing_the_page(self):
+        browser = JSBrowser({"max_response_bytes": 4096}, wait_ms=0)
+        url = "https://example.com/policy"
+        page = Mock(url=url, content=Mock(return_value="<article>公开通知</article>"))
+        page.goto.return_value = SimpleNamespace(ok=True)
+        browser._context = Mock(new_page=Mock(return_value=page))
+        session = browser._context.new_cdp_session.return_value
+        request = {"requestId": "queued", "resourceType": "Script", "request": {"url": url, "method": "GET"}}
+        page.close.side_effect = lambda: session.on.call_args.args[1](request)
+        with patch.object(browser, "_ensure_open"), patch.object(browser, "check_request") as check:
+            self.assertEqual(browser.fetch_html(url), page.content.return_value)
+        check.assert_not_called()
+
+    def test_startup_browser_waits_for_public_details_after_login_callback(self):
+        browser = JSBrowser({"max_response_bytes": 4096}, wait_ms=0)
+        url = startup_sh.SITE + "/cyds/competition/zhangjiang-cup-silicon-photonics?year=2026"
+        page = Mock(url=startup_sh.SITE + "/cyds/sso-callback?error=login_required")
+        page.goto.return_value = SimpleNamespace(ok=True)
+        page.content.return_value = "<article>张江杯硅光创新创业大赛</article>"
+        browser._context = Mock(new_page=Mock(return_value=page))
+
+        def return_to_details(match, **_):
+            self.assertFalse(match(page.url))
+            self.assertFalse(match(url.replace("2026", "2025")))
+            self.assertFalse(match(url.replace("zhangjiang-cup-silicon-photonics", "ai-instrument-innovation")))
+            self.assertTrue(match(url))
+            page.url = url
+
+        page.wait_for_url.side_effect = return_to_details
+        with patch.object(browser, "_ensure_open"):
+            self.assertEqual(browser.fetch_html(url), page.content.return_value)
+        page.wait_for_url.assert_called_once()
+
+    def test_startup_browser_keeps_rejecting_a_different_final_page(self):
+        browser = JSBrowser({"max_response_bytes": 4096}, wait_ms=0)
+        url = startup_sh.SITE + "/cyds/competition/zhangjiang-cup-silicon-photonics?year=2026"
+        for address in (startup_sh.SITE + "/cyds/home", url.replace("2026", "2025"),
+                        url.replace("www.startup-sh.cn", "example.org")):
+            with self.subTest(address=address):
+                page = Mock(url=address)
+                page.goto.return_value = SimpleNamespace(ok=True)
+                browser._context = Mock(new_page=Mock(return_value=page))
+                with patch.object(browser, "_ensure_open"), self.assertRaisesRegex(ValueError, "返回了其他地址"):
+                    browser.fetch_html(url)
+                page.wait_for_url.assert_not_called()
+                page.content.assert_not_called()
+
+    def test_startup_callback_timeout_retries_once_in_a_fresh_browser_session(self):
+        url = startup_sh.SITE + "/cyds/competition/guangming-cup-agri-food?year=2026"
+        callback = startup_sh.SITE + "/cyds/sso-callback?error=login_required"
+        rendered = "<article>光明杯智汇农业食创未来创新创业大赛</article>"
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered):
+                browser = JSBrowser({"max_response_bytes": 4096}, wait_ms=0)
+                first = Mock(url=callback)
+                second = Mock(url=url if recovered else callback)
+                for page in (first, second):
+                    page.goto.return_value = SimpleNamespace(ok=True)
+                    page.wait_for_url.side_effect = TimeoutError("赛事回调未返回")
+                second.content.return_value = rendered
+                contexts = [Mock(new_page=Mock(return_value=p)) for p in (first, second)]
+
+                def ensure_open():
+                    browser._context = contexts[browser._ensure_open.call_count - 1]
+
+                with patch.object(browser, "_ensure_open", side_effect=ensure_open), \
+                     patch.object(self.collector, "_js_browser", return_value=browser), \
+                     patch.object(self.collector, "snapshot") as snapshot:
+                    if recovered:
+                        self.assertEqual(self.collector.article_html(url), rendered.encode())
+                        snapshot.assert_called_once()
+                        self.assertEqual(snapshot.call_args.args[2], rendered.encode())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "等待赛事官网返回原详情页失败"):
+                            self.collector.article_html(url)
+                        snapshot.assert_not_called()
+                for page in (first, second):
+                    page.goto.assert_called_once_with(url, wait_until="domcontentloaded", timeout=browser.timeout_ms)
+                    page.close.assert_called_once()
+                contexts[0].close.assert_called_once()
+                contexts[1].close.assert_not_called()
+                first.content.assert_not_called()
+
     def test_policy_listings_and_cloud_share_the_configured_cap(self):
         self.collector.options["max_policies"] = 1
         url = "https://kjy.ecnu.edu.cn/policy/page.htm"
@@ -145,6 +301,19 @@ class PolicySources(TestCase):
             self.collector.collect()
         self.ctx.emit.assert_called_once()
         self.assertTrue(self.ctx.partial)
+
+    def test_startup_recognizes_closed_signup_without_inventing_a_date(self):
+        url = startup_sh.SITE + "/cyds/competition/sinan-4th-semiconductor?year=2026"
+        title = "司南杯第四代半导体创新创业大赛"
+        self.collector.startup_events[url] = (title, "2026", {"registrationTime": "2026年5月中旬-7月初"})
+        html = ("<meta charset='utf-8'><button>报名已结束</button><div><div id='intro'>"
+                "<p>参赛团队须提交完整的技术方案和项目说明，报名时间以官网显示为准。</p></div></div>").encode()
+        entry, = self.collector.entries(url, html, "")
+        values = record_view("policies", {"values": entry.values}, as_of="2026-12-11")["values"]
+        self.assertFalse(values["申报开始时间"])
+        self.assertFalse(values["申报截止时间"])
+        self.assertEqual(values["申报状态"], "已截止")
+        self.assertIn("官网报名已结束", values["状态"])
 
     def test_cancelled_policy_discovery_does_not_count_a_source_failure(self):
         self.collector.config = self.config | {"listings": [self.listing()], "cqc_news": None, "startup_sh": False}

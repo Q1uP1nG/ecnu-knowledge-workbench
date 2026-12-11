@@ -58,6 +58,67 @@ class PolicyExtraction(unittest.TestCase):
                 self.assertEqual(row.values["申报开始时间"] or "", start)
                 self.assertEqual(row.values["申报截止时间"], end)
 
+    def test_challenge_registration_window_does_not_use_later_review_dates(self):
+        body = ("<p>组委会 发表于 2026.04.27 | 点击数123838</p><p>新闻标签：</p>"
+                "<p>面向高校学生和青年科技工作者征集符合榜单方向的创新项目。</p>"
+                "<p>时间安排</p><p>揭榜报名：5月30日—6月30日</p>"
+                "<p>榜题初审：9月1日—10月30日</p><p>终审擂台赛：11月1日—12月20日</p>")
+        row, = self.entries("2026年度挑战杯揭榜挂帅擂台赛", body, today="2026-12-11", published="2026-04-27")
+        self.assertEqual(row.values["申报开始时间"], "2026-05-30")
+        self.assertEqual(row.values["申报截止时间"], "2026-06-30")
+        self.assertEqual(row.values["政策有效性"], "结束")
+        self.assertNotIn("点击数", row.values["政策摘要"])
+
+    def test_parenthesized_contest_submission_window_excludes_review_and_mail_deadlines(self):
+        title = "关于开展第十七届挑战杯全国大学生课外学术科技作品竞赛作品申报工作的函"
+        body = (f"<p>{title}</p><p>各省、自治区、直辖市团委学校部：</p>"
+                "<p>本届赛事以网上申报为主，现就主体赛参赛作品申报有关事宜说明如下。</p>"
+                "<p>2. 作品申报（5月24日8:00至5月31日17：00）</p>"
+                "<p>3. 学校审核（6月1日8:00至6月4日17：00）</p>"
+                "<p>4. 省级审核（6月5日8:00至6月8日17：00）</p>"
+                "<p>各省级组委会须于2021年6月30日前将作品寄送至全国组委会秘书处。</p>")
+        row, = self.entries(title, body, published="2021-05-24")
+        self.assertEqual(row.values["申报开始时间"], "2021-05-24")
+        self.assertEqual(row.values["申报截止时间"], "2021-05-31")
+        self.assertEqual(row.values["政策有效性"], "结束")
+        self.assertIn("网上申报为主", row.values["政策摘要"])
+
+    def test_submission_deadline_recognizes_weekdays_and_sending_materials(self):
+        for text, end in (
+            ("请各单位于2024年4月3日中午16:00之前将有关申报材料电子版发至上海科学技术交流中心。", "2024-04-03"),
+            ("请各单位于2024年3月1日（周五）下午17:00之前将书面申报材料发至国际合作交流处。", "2024-03-01"),
+            ("请于2024年5月24日（星期五）前，将申请材料报送至区人才工作局。", "2024-05-24"),
+        ):
+            with self.subTest(text=text):
+                row, = self.entries("关于组织项目申报的通知", f"<p>{text}</p>", published="2024-01-01")
+                self.assertEqual(row.values["申报截止时间"], end)
+
+    def test_submission_interval_before_the_separate_forwarding_clause(self):
+        body = ('<p>各申报企业于2026年9月10日—9月24日间将申报材料递交至所在地区投促中心，'
+                '各投促中心于2026年9月28日—9月30日将材料转报区商务委。</p>')
+        row, = self.entries("关于开展2026年度数智健康产业政策申报的通知", body, published="2026-09-10")
+        self.assertEqual(row.values["申报开始时间"], "2026-09-10")
+        self.assertEqual(row.values["申报截止时间"], "2026-09-24")
+
+    def test_registration_time_heading_provides_context_for_a_short_submission_line(self):
+        body = "<p>三、申报时间</p><p>请于2024年7月30日下午17:30之前提交</p>"
+        row, = self.entries("关于组织上海市创新型企业总部申报的通知", body, published="2024-07-17")
+        self.assertEqual(row.values["申报截止时间"], "2024-07-30")
+
+
+    def test_condition_standards_heading_preserves_every_eligibility_clause(self):
+        body = ("<p>一、条件标准</p><p>（一）应在上海市登记注册、具有独立法人资格；</p>"
+                "<p>（二）符合《中小企业划型标准规定》；</p>"
+                "<p>（三）企业未被列入经营异常名录或严重失信主体名单；</p>"
+                "<p>（四）满足所申报类型的企业评价认定标准。</p>"
+                "<p>二、组织实施</p><p>请登录申报系统提交材料。</p>")
+        row, = self.entries("普陀区创新型中小企业申报推荐工作的通知", body)
+        details = row.values["政策摘要"].split("申报条件指标要求：\n", 1)[1]
+        for term in ("独立法人资格", "中小企业划型标准", "严重失信主体名单", "企业评价认定标准"):
+            self.assertIn(term, details)
+        self.assertIn("独立法人资格", row.values["支持对象"])
+        self.assertNotIn("提交材料", details)
+
     def test_contest_summary_includes_all_tracks_conditions_and_non_cash_awards(self):
         body = ("<h2>一、赛制安排</h2><p>企业组可选择人工智能赛道。</p><p>创业组可选择数字经济赛道。</p>"
                 "<h2>二、参赛条件及要求</h2><p>企业须在本市登记满12个月。</p><p>同一项目只能参赛一次。</p>"
@@ -204,7 +265,8 @@ class PolicyExtraction(unittest.TestCase):
         for text, published, expected in (
                 ("项目征集时间为2024年12月-2025年3月底。", "2025-03-17", "2025-03-31"),
                 ("报名截止至2024年2月底。", "2024-01-01", "2024-02-29"),
-                ("申报时间：2026年12月20日至1月10日。", "2026-12-01", "2027-01-10")):
+                ("申报时间：2026年12月20日至1月10日。", "2026-12-01", "2027-01-10"),
+                ("申报单位于2026年12月20日至1月10日前提交申报材料。", "2026-12-01", "2027-01-10")):
             with self.subTest(text=text):
                 self.assertEqual(cutoff([text], published), expected)
 
