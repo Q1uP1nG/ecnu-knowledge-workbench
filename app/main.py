@@ -1,5 +1,6 @@
+import logging
 import re
-from asyncio import to_thread
+from asyncio import get_running_loop, to_thread
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from os import getenv
@@ -13,10 +14,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import distinct, func, insert, select, update
-from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.formparsers import MultiPartException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .attachments import IMAGE_TYPES, list_attachments, original_path, upload_original
 from .collectors import COLLECTORS
@@ -30,17 +31,45 @@ from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enable
 from .paper_faculty import (change_relation, clear_relation_override, mark_related_candidates, related_records,
                             relation_evidence)
 from .paper_enrichment import PaperEnrichmentTask
+from .policy_identity import WECHAT_PASTE_LIMIT
 from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
 from .store import (Conflict, batch_review, delete_record, descendants, list_records, list_tombstones, local_date,
-                    paper_core_problem_conditions, research_platform_units, restore_tombstone, save_record, unit_links,
+                    paper_core_problem_conditions, policy_archive_status, record_view, research_platform_units, restore_tombstone, save_record, unit_links,
                     unit_record_counts, units)
 
 STATIC = ROOT / "app" / "static"
 UNIT_TYPES = ("学校", "学部", "书院", "学院", "系", "研究机构", "直属单位")
 MULTIPART_OVERHEAD = 64 * 1024
 ATTACHMENT_UPLOAD = re.compile(r"/api/records/[^/]+/[^/]+/attachments/?")
+logger = logging.getLogger(__name__)
+
+
+def delete_bundle(path):
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        logger.warning("临时 ZIP 仍被占用，无法删除 %s", path.name)
+
+
+class BundleDownload(StreamingResponse):
+    def __init__(self, path, headers):
+        self.path = path
+        super().__init__(self.read_zip(), media_type="application/zip",
+                         headers=headers | {"Content-Length": str(path.stat().st_size)})
+
+    async def read_zip(self):
+        with self.path.open("rb") as stream:
+            while chunk := await run_in_threadpool(stream.read, 1024 * 1024):
+                yield chunk
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.body_iterator.aclose()
+            delete_bundle(self.path)
 
 
 class UploadBodyLimit:
@@ -118,6 +147,7 @@ class RunForm(BaseModel):
     unlimited: bool = False
     unit_ids: list[int] = Field(default_factory=list)
     replay_cache: bool = False
+    wechat_links: str | None = Field(default=None, max_length=WECHAT_PASTE_LIMIT)
 
 
 class BulkReviewForm(BaseModel):
@@ -205,6 +235,14 @@ def web_origin(url):
 
 
 def create_app(db_path=None):
+    pending_bundles = {}
+
+    def discard_bundle(token):
+        if prepared := pending_bundles.pop(token, None):
+            path, _, timeout = prepared
+            timeout.cancel()
+            delete_bundle(path)
+
     @asynccontextmanager
     async def lifespan(application):
         db = Database(db_path)
@@ -217,6 +255,8 @@ def create_app(db_path=None):
         try:
             yield
         finally:
+            for token in tuple(pending_bundles):
+                discard_bundle(token)
             await to_thread(app.state.paper_enrichment.close)
             scheduler.close()
             db.engine.dispose()
@@ -246,7 +286,7 @@ def create_app(db_path=None):
 
     @app.get("/", include_in_schema=False)
     def index():
-        return FileResponse(STATIC / "index.html")
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/schema")
     def schema():
@@ -401,6 +441,10 @@ def create_app(db_path=None):
             raise NotFound("采集源不存在")
         if form.mode not in {"incremental", "full"}:
             raise ValueError("采集模式无效")
+        if form.wechat_links is not None:
+            if source_id != "shanghai_policies" or form.replay_cache or form.unit_ids or form.unlimited or form.mode != "incremental":
+                raise ValueError("微信链接须通过扶持政策的批量导入单独提交")
+            return {"id": app.state.scheduler.enqueue(source_id, "wechat", overrides={"wechat_links": form.wechat_links})}
         options = {"unit_ids": form.unit_ids} if form.unit_ids else {}
         nodes = units(app.state.db)
         known = {row["id"] for row in nodes}
@@ -480,17 +524,20 @@ def create_app(db_path=None):
     def edit_record(kind: str, form: RecordForm, record_id: int | None = None):
         ensure_kind(kind)
         ensure_url(form.source_url)
-        return save_record(app.state.db, kind, record_id, form)
+        return record_view(kind, save_record(app.state.db, kind, record_id, form))
 
     @app.get("/api/records/{kind}/{record_id}")
     def record_detail(kind: str, record_id: int):
         ensure_kind(kind)
         table = records[kind]
         with app.state.db.engine.connect() as conn:
-            row = conn.execute(select(table).where(table.c.id == record_id)).mappings().one_or_none()
+            query = select(table).where(table.c.id == record_id)
+            if kind == "policies":
+                query = policy_archive_status(query)
+            row = conn.execute(query).mappings().one_or_none()
             if row is None:
                 raise NotFound("记录不存在")
-            return unit_links(conn, [dict(row)])[0] if kind == "papers" else dict(row)
+            return unit_links(conn, [dict(row)])[0] if kind == "papers" else record_view(kind, row)
 
     @app.get("/api/records/{kind}/{record_id}/related")
     def record_relations(kind: str, record_id: int, limit: int = Query(10, ge=1, le=100),
@@ -640,23 +687,35 @@ def create_app(db_path=None):
         return Response(payload, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers=attachment(filename) | {"X-Truncated-Records": str(count)})
 
+    def build_bundle(review, strict, scope):
+        school = school_scope(scope) if scope != "policies" else False
+        as_of = local_date()
+        path, count = bundle_file(app.state.db, filter_review(review), strict, scope=scope, as_of=as_of)
+        label = "华东师大扶持政策" if scope == "policies" else "华东师大学校侧知识库" if school else "华东师大科技园知识库"
+        filename = f"{label}交付包_{as_of.replace('-', '')}.zip"
+        return path, attachment(filename) | {"X-Truncated-Records": str(count)}, count
+
     @app.get("/api/export/bundle")
     def export_bundle(review: str | None = None, strict: bool = False, scope: str = "all"):
-        school = school_scope(scope)
-        path, count = bundle_file(app.state.db, filter_review(review), strict, school=school)
+        path, headers, _ = build_bundle(review, strict, scope)
+        return BundleDownload(path, headers)
 
-        def read_zip():
-            try:
-                with path.open("rb") as stream:
-                    yield from iter(lambda: stream.read(1024 * 1024), b"")
-            finally:
-                path.unlink(missing_ok=True)
+    @app.post("/api/export/bundle/prepare")
+    async def prepare_bundle(review: str | None = None, strict: bool = False, scope: str = "all"):
+        path, headers, count = await run_in_threadpool(build_bundle, review, strict, scope)
+        token = uuid4().hex
+        timeout = get_running_loop().call_later(300, discard_bundle, token)
+        pending_bundles[token] = (path, headers, timeout)
+        return {"download_url": f"/api/export/bundle/download/{token}", "truncated": count}
 
-        label = "华东师大学校侧" if school else "华东师大科技园"
-        filename = f"{label}知识库交付包_{local_date().replace('-', '')}.zip"
-        return StreamingResponse(read_zip(), media_type="application/zip",
-            headers=attachment(filename) | {"Content-Length": str(path.stat().st_size), "X-Truncated-Records": str(count)},
-            background=BackgroundTask(path.unlink, missing_ok=True))
+    @app.get("/api/export/bundle/download/{token}")
+    async def download_prepared_bundle(token: str):
+        prepared = pending_bundles.pop(token, None)
+        if prepared is None:
+            raise NotFound("ZIP 下载链接已过期或已使用，请重新导出")
+        path, headers, timeout = prepared
+        timeout.cancel()
+        return BundleDownload(path, headers | {"Cache-Control": "no-store"})
 
     @app.get("/api/export/jsonl/{kind}")
     def export_jsonl(kind: str, review: str | None = None):

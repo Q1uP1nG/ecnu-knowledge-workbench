@@ -31,3 +31,19 @@ export async function downloadFile(endpoint, params) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   return Number(response.headers.get("X-Truncated-Records") || 0);
 }
+
+export async function downloadBundle(params) {
+  const query = new URLSearchParams(params);
+  let response;
+  try {
+    response = await fetch("/api/export/bundle/prepare?" + query, { method: "POST" });
+  } catch (error) {
+    throw new Error("无法连接工作台的导出服务，请确认工作台仍在运行后重试。", { cause: error });
+  }
+  const prepared = await jsonResponse(response, "ZIP 生成失败");
+  const link = document.createElement("a");
+  link.href = prepared.download_url;
+  link.download = "";
+  link.click();
+  return prepared.truncated;
+}

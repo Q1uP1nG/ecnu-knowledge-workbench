@@ -232,6 +232,10 @@ patent_keys = Table("patent_keys", metadata,
     Column("key", String, primary_key=True),
     Column("record_id", ForeignKey("kb_patents.id", ondelete="CASCADE"), nullable=False, index=True),
 )
+policy_keys = Table("policy_keys", metadata,
+    Column("key", String, primary_key=True),
+    Column("record_id", ForeignKey("kb_policies.id", ondelete="CASCADE"), nullable=False, index=True),
+)
 patent_revoked_keys = Table("patent_revoked_keys", metadata,
     Column("record_id", ForeignKey("kb_patents.id", ondelete="CASCADE"), primary_key=True),
     Column("key", String, primary_key=True),

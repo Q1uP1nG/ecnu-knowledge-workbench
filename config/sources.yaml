@@ -4,7 +4,7 @@ attachments:
   private_dns_hosts: [ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, sheitc.sh.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, ssme.sh.gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, yeeol.com, dhu.edu.cn]
   source_hosts:
     ecnu_kjc_transfer: [ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, sh-italent.com, shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, mmbiz.qpic.cn]
   park_hosts: [kjy.ecnu.edu.cn, ecnu.edu.cn]
   paper_hosts: [arxiv.org, nih.gov, europepmc.org, hal.science, biorxiv.org, medrxiv.org, nature.com, springer.com, springernature.com, wiley.com, mdpi.com, frontiersin.org, plos.org, openreview.net, acm.org, ieee.org, science.org, sciencedirect.com, elsevier.com, taylorandfrancis.com, tandfonline.com, oup.com, cambridge.org, iop.org, ecnu.edu.cn, osf.io, zenodo.org, doi.org]
 http:
@@ -23,7 +23,7 @@ http:
     ecnu_lens_scholar: [api.lens.org]
     ecnu_science_park: [kjy.ecnu.edu.cn, ecnu.edu.cn]
     ecnu_kjc_transfer: [kjc.ecnu.edu.cn, ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, mp.weixin.qq.com]
 sources:
   ecnu_lens_patents:
     label: 华东师大专利 · Lens
@@ -442,6 +442,94 @@ sources:
       download_attachments: true
     page_limit: 5
     full_page_limit: 10
+    stale_after_days: 730
+    ocr:
+      enabled: true
+      max_images: 20
+      max_pdf_pages: 20
+      min_confidence: 0.8
+    verified_attachments:
+      https://kjy.ecnu.edu.cn/58/eb/c47068a678123/page.htm:
+        title: 关于开展2025年普陀区“互联网+”企业发展扶持专项工作的通知
+        landing: https://h.qr61.cn/olosOX/qxbEoyO
+        files:
+        - filename: 附件1：申请政府专项资金项目信用承诺书.docx
+          url: https://ncstatic.clewm.net/rsrc/2025/0311/14/6fc40fa33a561d5163bedb08aca1385e.docx
+          sha256: c207cea12d201a9ef3763c9f161c9d8012dac3ce34f612a4f9e754ea416d6d91
+        - filename: 附件2：2025年普陀区“互联网+”企业发展扶持专项申请书.doc
+          url: https://ncstatic.clewm.net/rsrc/2025/0311/15/8ef6ecc5b57de6bb757986ba0d201886.doc
+          sha256: 5bef179b8cb5f906fa6a67d54e65515e23412efb81ecc44f998742cbe28ba8de
+        - filename: 附件3：2025年普陀区“互联网+”企业申请简表.doc
+          url: https://ncstatic.clewm.net/rsrc/2025/0311/14/3bcb28c7266ae8f2949f1c21a937e51f.doc
+          sha256: d48583d2200354a7ac9a2a5c739b8aa767797da3ba785ae898b6cc72f550933a
+        - filename: 附件4：2025年普陀区“互联网+”企业专项申报情况一览表.xlsx
+          url: https://ncstatic.clewm.net/rsrc/2025/0311/14/6582ab0feb3f24ce8bdbab14fd37bd48.xlsx
+          sha256: 3a82068cedb10de4351b3e6e4f279e3b10e03d2ac07b7d928823d5ed90f252b2
+      https://kjy.ecnu.edu.cn/51/99/c47068a676249/page.htm:
+        title: 2025年度上海市促进文化创意产业发展专项资金项目申报指南
+        landing: https://wcxxgl.sheitc.sh.gov.cn/
+        files:
+        - filename: 2025文创资金申报指南（附件1-在建扶持类与产业研究类项目申报细则）.pdf
+          url: https://wcxxgl.sheitc.sh.gov.cn/file/swc_zjxm/files/fujian/2025文创资金申报指南（附件1-在建扶持类与产业研究类项目申报细则）.pdf
+          sha256: 2725d3509af64b327c68f5bae950b4ce26d9109cb6ec4d3bec87d0f99e96eeaf
+        - filename: 2025文创资金申报指南（附件2-成果资助类项目申报细则）.pdf
+          url: https://wcxxgl.sheitc.sh.gov.cn/file/swc_zjxm/files/fujian/2025文创资金申报指南（附件2-成果资助类项目申报细则）.pdf
+          sha256: 34a799935e041feb8b8186acfa08b0935ee7cd1b83cfe622028e5997674615a8
+      https://kjy.ecnu.edu.cn/51/89/c47068a676233/page.htm:
+        title: 普陀区关于组织开展2025年（第一批）创新型、专精特新中小企业申报推荐工作的通知
+        landing: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957.html
+        files:
+        - filename: 附件4-创新型中小企业评价标准.docx
+          url: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957/0aa2291dd38c493d9bd2a93a80d82e30.docx
+          sha256: e8deed3be71552a722d2d3ccc49ff0a6aa2d45894d2313338abf4c560d496837
+        - filename: 附件7-企业服务云运行监测操作手册.docx
+          url: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957/0d6a7981daeb4afea3566c8618c02ecc.docx
+          sha256: 095f2a16607906fe3f6a47e9df76786de0beafbd7e064aa9fc1d629c0ff4e10c
+        - filename: 附件5-专精特新中小企业认定标准.docx
+          url: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957/1d6865662e12416cbf8829ec6724c93c.docx
+          sha256: d0ab9045149bbba8ad649d76220a47da2bbf0917d48ea5b4ab3c729b5d4bcb3c
+        - filename: 附件8-2025年第一批复核专精特新企业名单.docx
+          url: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957/3777429864574672a8a78423f61e14a2.docx
+          sha256: 428b76c6c0a1aac5edb63c0fba60016ddebda5baddef5d13c177d2e459109a30
+        - filename: 附件2-2025年度上海市专精特新中小企业申请（复核）表（含佐证材料清单）.docx
+          url: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957/5b365236dd2442e8b3522671cfe1c9e8.docx
+          sha256: 4b471cf337ca360cbac763006d6469fecb8d9bd50ed93da3b3be7be19f025fd4
+        - filename: 附件3-真实性声明和合规经营承诺（模板）.docx
+          url: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957/6b69fb817adc422ca2d3202b787ac76c.docx
+          sha256: d4753b4e21202e29f9886aaa1f4c48c76573d6e5c2ea0aa89952b8ab8dea0ca9
+        - filename: 附件6-部分指标和要求说明.docx
+          url: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957/ad7d7e3b00324983a277e10a2785c0d1.docx
+          sha256: 839dd5d34d454f3208cd09eb14d0950407182a8469f5eda22ce8c9c3c76bfcc2
+        - filename: 附件1-2025年度上海市创新型中小企业申请（复核）表（含佐证材料清单）.docx
+          url: https://www.shpt.gov.cn/zhengwu/tzgg-swwzhzw/2025/63/194957/cce2906c763c40e69bb27249ab2959fb.docx
+          sha256: 54d3bd7a8d67b938bcd75596cb25d023c334ccf0c2ddba8cb6c07002e5e77f01
+      https://www.dipa.cn/qgdfxjscxds/dstzgg/f6f0546b4e0544d2a6d8ea73a2c1600e.htm:
+        title: 【南京】关于征集2024年全国颠覆性技术创新大赛参赛项目的通知
+        landing: https://kjj.nanjing.gov.cn/njskxjswyh/202406/t20240614_4690776.html
+        files:
+        - filename: 2024年全国颠覆性技术创新大赛工作方案.docx
+          url: https://kjj.nanjing.gov.cn/njskxjswyh/202406/P020240614422554638690.docx
+          sha256: 250d09c779a7e33e1e5e3844b2211b27c1940294375d908863d9e0be7c60c23e
+      https://www.dipa.cn/qgdfxjscxds/dstzgg/92548a79923146898595b8642a878604.htm:
+        title: 【北京通州】关于征集2024年全国颠覆性技术创新大赛参赛项目的通知
+        landing: https://www.bjtzh.gov.cn/bjtz/tspd/kjcx/kjjh/2026071316114254054/index.shtml
+        files:
+        - filename: 附件1：2024年全国颠覆性技术创新大赛工作要求.doc
+          url: https://www.bjtzh.gov.cn/bjtz/fileDir/resource/cms/2025/12/2025121000525121097.doc
+          sha256: 1e850e17b9fe1b5b99adac9733f1116ca00cf5dfeab84e15ad2aa8f9bfe05db4
+        - filename: 附件2：参赛项目推荐表.doc
+          url: https://www.bjtzh.gov.cn/bjtz/fileDir/resource/cms/2025/12/2025121000525226505.doc
+          sha256: 616f00d5239579c09f5bf8bcd40b77d678ac6efe5ee75d5edee30b2a03e2d05f
+        - filename: 附件3：参赛项目参赛材料.doc
+          url: https://www.bjtzh.gov.cn/bjtz/fileDir/resource/cms/2025/12/2025121000525334560.doc
+          sha256: b7f4a0958a9f42a64a81bc5f15c65891941ed2d6356df351bd3f0a9c0f662843
+        - filename: 附件4：参赛承诺书.doc
+          url: https://www.bjtzh.gov.cn/bjtz/fileDir/resource/cms/2025/12/2025121000525599955.doc
+          sha256: 55ea21ffeac18c1146046f4e7573b6a63a7385f649be748c9bd2c36aa6dd13a6
+    attachment_mirrors:
+      https://wzq.ecnu.edu.cn/_upload/article/files/b1/94/2bb0c2164026853ec335228aae00/2cf8ec25-4765-48d9-94b0-2efe767fada7.pdf:
+        url: https://kjy.ecnu.edu.cn/_upload/article/files/b1/94/2bb0c2164026853ec335228aae00/2cf8ec25-4765-48d9-94b0-2efe767fada7.pdf
+        sha256: c2b918fcd18afb413f9bdb0a440c264836d22e69265eb841c5aa42bc375ce174
     ssme_cloud:
       enabled: true
       url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc
@@ -449,35 +537,41 @@ sources:
       max_pages: 5
       areas: ["上海市", "普陀区"]
       categories: ["申报通知", "政策法规"]
-    direct_urls:
-      # “创·在上海”国际创新创业大赛（2026 官方征集通知）
-      - url: https://stcsm.sh.gov.cn/zwgk/tzgs/zhtz/20260324/fd6101e7ad1f4f4099e8dc69866c6935.html
-        keep_expired: true
-      # 普陀区“创业星”选拔计划大赛（2026）
-      - url: https://www.shanghai.gov.cn/nw17239/20260409/11409f8b318b4ba9a942bca8c592cd80.html
-        keep_expired: true
-      # 普陀区女性创新创业大赛（2026 第十一届）
-      - url: https://www.shpt.gov.cn/yaowen/20260928/973330.html
-        keep_expired: true
-      # 上海市女大学生创新创业大赛
-      - url: https://jw.dhu.edu.cn/2024/0709/c9979a348443/page.htm
-        keep_expired: true
+    cqc_news:
+      list_url: https://cqc-admin.yeeol.com/api/content/newsList
+      detail_url: https://cqc-admin.yeeol.com/api/News/newsDetail
+      author_group: "861,862"
+    startup_sh: true
+    leye_putuo_articles: []
     listings:
       # 1. 华东师大科技园 & 校科技处（全量主要栏目）
       - url: https://kjy.ecnu.edu.cn/47074/list.htm
         type: guidance
       - url: https://kjy.ecnu.edu.cn/47068/list.htm
         type: application
+        include_learning: true
       - url: https://kjy.ecnu.edu.cn/yqdt/list.htm
         type: application
+        include_learning: true
       - url: https://kjc.ecnu.edu.cn/kjcgxgzc/list.htm
         type: guidance
       - url: https://kjc.ecnu.edu.cn/cgzyzh/list.htm
         type: guidance
+        include_learning: true
       # 2. 上海市科委（修正分类 type，并加入“沪科指南文件”与“通知告示”总栏）
       - url: https://stcsm.sh.gov.cn/zwgk/zcwj/hkwj/index.html
         type: application
       - url: https://stcsm.sh.gov.cn/zwgk/tzgg/
+        type: application
+        include_learning: true
+      - url: https://stcsm.sh.gov.cn/zwgk/kyjhxm/xmsb/
+        type: application
+        title_keywords: ["创·在上海", "创•在上海", "创・在上海", "创在上海"]
+        list_link: 'a[href^="/zwgk/kyjhxm/xmsb/"][href$=".html"]:not([href$="/index.html"])'
+        numbered_pages: true
+      - url: https://stcsm.sh.gov.cn/zwgk/tzgs/gsgg/index.html
+        type: application
+      - url: https://stcsm.sh.gov.cn/zwgk/zcwj/hkznwj/index.html
         type: application
       - url: https://stcsm.sh.gov.cn/zwgk/zcwj/aztfl/gfxwj/
         type: guidance
@@ -490,22 +584,69 @@ sources:
       # 3. 上海市人社局
       - url: https://rsj.sh.gov.cn/trsrc_17739/index.html
         type: talent
+        include_learning: true
+      - url: https://rsj.sh.gov.cn/tgwyrsb_17088/index.html
+        type: application
+        title_keywords: ["中国创翼", "创赢未来"]
+        require_notice: true
+        numbered_pages: true
       # 4. 创业大赛官方通知栏目
-      - url: https://gaoxiao.tiaozhanbei.net/d18/tongzhi
+      - url: https://www.tiaozhanbei.net/tzb/notice
         type: application
-      - url: https://chuangt.sjtu.edu.cn/Index/CompetitionNoticePageList
+        require_notice: true
+        list_link: 'a[href^="/article/"]'
+      - url: https://jw.dhu.edu.cn/tzggwxszl/list.htm
         type: application
+        title_keywords: ["女大学生", "女性创新创业", "挑战杯", "创业计划", "创新创业大赛"]
+        require_notice: true
+      - url: https://fwh.shnu.edu.cn/16613/list.htm
+        type: application
+        title_keywords: ["上海市女大学生创新创业大赛"]
+        require_notice: true
+      - url: https://www.ssme.sh.gov.cn/contest/match!matchDynamic.do
+        type: application
+        title_keywords: ["创客中国", "创客上海"]
+        require_notice: true
+        list_link: 'a[href*="news!loadNewsDetail.do?id="]'
+      - url: https://www.sheitc.sh.gov.cn/cyfz/index.html
+        type: application
+        title_keywords: ["创客中国", "创客上海"]
+        require_notice: true
+        list_link: 'a[href^="/cyfz/"][href$=".html"]:has(h2)'
+      - url: https://www.sh-italent.com/Article/Search.aspx?Key=%E6%B5%B7%E8%81%9A%E8%8B%B1%E6%89%8D
+        type: application
+        title_keywords: ["海聚英才", "海聚大赛"]
+        require_notice: true
+        list_link: 'a[href*="/Article/"][href$=".shtml"]'
+        next_page: 'a.next[href*="Search.aspx"]'
+      - url: https://www.shanghai.gov.cn/nw17239/index.html
+        type: application
+        include_learning: true
+        title_keywords: ["创业星", "女性创新创业", "女性创业大赛", "女大学生", "创·在上海", "创•在上海", "海聚英才", "海聚大赛", "中国创翼", "创赢未来", "创青春"]
+        require_notice: true
+      - url: https://www.shpt.gov.cn/bm-ms/index.html
+        type: talent
+        include_learning: true
+        title_keywords: ["创业星", "女性创新创业", "女性创业大赛", "创享菁英", "中国创翼", "创赢未来", "创青春", "海聚英才", "乐业普陀", "创业补贴", "创业扶持", "就业创业政策", "就业促进政策", "乐业基地"]
+        list_link: 'a[href^="/bm-ms/"][href$=".html"]:not([href*="/index"])'
+        numbered_pages: true
+      - url: https://www.shpt.gov.cn/rsj-zfbm/
+        type: talent
+        include_learning: true
+        title_keywords: ["乐业普陀", "创业补贴", "创业扶持", "就业创业政策", "就业促进政策", "乐业基地"]
+        list_link: 'a[href*="/rsj-zfbm/"][href$=".html"]'
       # 5. JS 动态渲染补采渠道（需安装 playwright + chromium）
       - url: https://www.dipa.cn/tzgg/index.htm
         type: application
         render_js: true
-      - url: https://www.shpt.gov.cn/zhengwu/zdgz-kw/index.html
+        list_link: 'a[href$=".htm"]:not([href$="index.htm"])'
+      - url: https://www.shpt.gov.cn/zhengwu/kjcxnlts-kwzdgz/index.html
         type: application
         render_js: true
     selectors:
-      list_link: '.news-title a[href*="/page.htm"], .lby_bt a[href*="/page.htm"], a[href*="/202"][href$=".html"], a[href*="/201"][href$=".html"], a[href*="/ds/detail/"], a[href*="/ds/news.html"], a[href*="/article/"], a[href*="CompetitionNoticeDetail"], a[href$=".htm"]:not([href*="/"]):not([href="index.htm"])'
-      next_page: '.wp_paging .page_nav a, .page a, .pagination a, a.next'
-      title: '.title-info, h1.arti-title, .arti_title, .article-title, h1.title, .detail-title, .zwgk_title, .wz_title, .news_title, #ivs_title, .ds-title, .title, h1, h2'
-      article: '.wp_articlecontent, #ivs_content, #zoom, #Zoom, .zwgk_content, .article-content, .article_content, .detail-content, .detail_con, .news-content, .news_content, .newscontent, .news_con, .art_con, .main-content, .entries-con, .bgcolorfff.pb50, .content, .article, #content, main, article'
-      published: '.titles, .arti-update, .arti_update, .publish-time, .article-date, .time, .date'
-      attachment: 'a[href]'
+      list_link: 'a[href$="/page.htm"], a[href$="/page.psp"], a[href$=".html"]:not([href$="/index.html"]), a[href*="/ds/detail/"], a[href*="/ds/news.html"], a[href*="/article/"], a[href*="CompetitionNoticeDetail"], a[href$=".htm"]:not([href*="/"]):not([href="index.htm"])'
+      next_page: '.wp_paging .page_nav a, .page a, .pagination a, a.next, a[rel="next"]'
+      title: '.title-info, h1.arti-title, .arti_title, .article-title, h1.title, .detail-title, .zwgk_title, .wz_title, .news_title, #ivs_title, .ds-title, .Article .Head, .news-details h4, .title, h1, h2'
+      article: '.wp_articlecontent, #ivs_content, #new_content, .news-details-write, #zoom, #Zoom, .zwgk_content, .article-content, .article_content, .detail-content, .detail_con, .news-content, .news_content, .newscontent, .news_con, .art_con, .main-content, .entries-con, .bgcolorfff.pb50, .content, .article, #content, main, article'
+      published: '.titles, .arti-update, .arti_update, .Article [id$="_lblDatePosted"], .news-details-type, .row_n_con .n_page_t, .publish-time, .article-date, .time, .date'
+      attachment: 'a[href], .wp_pdf_player[pdfsrc]'

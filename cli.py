@@ -79,6 +79,8 @@ def parser():
     run.add_argument("--sync-strategy", choices=("publication", "updated"))
     run.add_argument("--sort-order", choices=("asc", "desc"))
     run.add_argument("--replay-cache", action="store_true", default=None, help="使用已有原始快照重解析")
+    run.add_argument("--download-cached-attachments", action="store_true", default=None,
+                     help="扶持政策重解析时联网补下载尚未归档的公开文件附件")
     run.add_argument("--supplement-only", action="store_true", default=None, help="师资仅补采已验证的院系独立官网")
     run.add_argument("--download-attachments", action=argparse.BooleanOptionalAction, default=None)
     batch = commands.add_parser("run-all", help="依次执行多个采集源的增量任务")
