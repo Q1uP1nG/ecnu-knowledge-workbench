@@ -1,6 +1,8 @@
 import json
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from struct import pack, pack_into
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -8,17 +10,19 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import httpx
+from openpyxl import load_workbook
 from pypdf import PdfWriter
 from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject, TextStringObject
 from sqlalchemy import select, update
 
 from app.attachments import Original, fetch_original, store_content
-from app.collectors.policies import PolicyCollector, cutoff, extract_fund_tags, extract_support_tags, policy_validity, publisher
-from app.db import Database, policy_keys, records, tombstones
+from app.collectors.policies import PolicyCollector, cutoff, extraction_evidence, extract_fund_tags, extract_support_tags, policy_validity, publisher
+from app.db import Database, attachments, policy_keys, records, tombstones
 from app.export import bundle_file
 from app.policy_documents import document_lines, is_policy_document, reflow_pdf
+from app.policy_ocr import OCRNoText, OCRResult
 from app.runner import RunManager
-from app.store import Conflict, Entry, upsert_entry
+from app.store import Conflict, Entry, record_view, upsert_entry
 
 
 def policy_pdf(lines):
@@ -88,6 +92,99 @@ class PolicyDocuments(TestCase):
         self.assertEqual(values["申报截止时间"], "2025-12-20")
         self.assertFalse(values["资助金额/力度"])
 
+    def test_unnamed_pdf_requires_a_matching_document_title(self):
+        filename = "70be8ef4-c27e-49f1-8f89-d3df4b519488.pdf"
+        for index, (title, expected) in enumerate((("其他赛事报名通知", ""),
+                                                   ("关于开展2026年大学生创业大赛的通知", "2026-08-31"))):
+            with self.subTest(title=title):
+                lines = [title, "符合条件的参赛团队可以按照通知和参赛规则要求提交有关材料，组委会按照流程开展后续工作。",
+                         "报名截止时间：2026年8月31日。"]
+                raw = self.page(filename).replace(self.title.encode(), "关于开展2026年大学生创业大赛的通知".encode())
+                raw = raw.replace(b"/policy.pdf", f"/notice-{index}.pdf".encode())
+                result = self.run_policy(raw=raw, data=policy_pdf(lines), published="2026-03-31")
+                self.assertEqual(result["failed"], 0, result)
+                self.assertEqual(self.values()["申报截止时间"] or "", expected)
+
+    def test_eligibility_supplement_preserves_dates_from_a_separate_guide(self):
+        subject = "2026年上海市高新视听内容产业发展经费项目"
+        title = f"关于组织{subject}申报的通知"
+        raw = (f'<meta charset="utf-8"><h1>{title}</h1><article class="wp_articlecontent">'
+               '<p>请各单位按照本通知要求组织申报，申报条件详见附件1，并及时提交所需材料。</p>'
+               f'<a href="/guide.pdf">{subject}申报指南.pdf</a><a href="/conditions.pdf">附件1.pdf</a></article>').encode()
+        body = "各单位请按照本年度项目申报要求提交完整材料。" * 4
+        documents = {"附件1.pdf": policy_pdf(["基本条件", "企业上一年度研究开发人员不低于25人。", body]),
+                     subject + "申报指南.pdf": policy_pdf(["网上申报时间：2026年11月2日至2026年11月8日。", body])}
+        outcome = self.run_policy(raw=raw, data=documents, published="2026-11-02")
+        self.assertEqual(outcome["failed"], 0)
+        values = self.values()
+        self.assertIn("不低于25人", values["政策摘要"])
+        self.assertEqual((values["申报开始时间"], values["申报截止时间"]), ("2026-11-02", "2026-11-08"))
+        quote = values["_policy_evidence"]["申报截止时间"]
+        self.assertIn("申报指南.pdf 第1页", quote["来源"])
+        self.assertIn("11月8日", quote["原句"])
+
+    def test_numbered_legacy_word_conditions_are_used(self):
+        raw = (f'<meta charset="utf-8"><h1>{self.title}</h1><article class="wp_articlecontent">'
+               '<p>请各单位按照本通知要求组织申报，申报条件详见附件1，并及时提交所需材料。</p>'
+               '<a href="/conditions.doc">附件1.doc</a></article>').encode()
+        with patch("app.policy_documents.word_binary_text", return_value="基本条件\r" + "企业须在本市依法注册。" * 8):
+            outcome = self.run_policy(raw=raw)
+        self.assertEqual(outcome["failed"], 0)
+        self.assertIn("企业须在本市依法注册", self.values()["政策摘要"])
+
+    def test_a_scanned_attachment_can_fill_dates_without_replacing_html(self):
+        title = "关于开展2025年优秀项目奖评选工作的通知"
+        raw = (f'<meta charset="utf-8"><h1>{title}</h1><article class="wp_articlecontent">'
+               '<p>本校是推荐单位，请校内企业和科研机构查看主办方正式通知并按要求准备申报材料。</p>'
+               f'<a href="/notice.pdf">{title}.pdf</a></article>').encode()
+        result = OCRResult(("网络申报截止时间：2025年6月30日18时。", "噪声"), 0.97, 0.34, (0.999, 0.34))
+        def scan(path, filename, ocr, **kwargs):
+            return (*ocr(path, 0), *ocr(path, 1))
+
+        with patch("app.collectors.policies.document_lines", side_effect=scan):
+            with patch("app.collectors.policies.recognize_pdf_page", side_effect=[OCRNoText("封面无文字"), result]):
+                outcome = self.run_policy(raw=raw, published="2025-06-09")
+        self.assertEqual(outcome["failed"], 0, outcome)
+        self.assertEqual(self.values()["申报截止时间"], "2025-06-30")
+        self.assertIn("本校是推荐单位", self.values()["政策摘要"])
+
+    def test_word_binary_reads_only_the_indexed_main_document(self):
+        paragraph = "（二）网上申报时间\r8月25日10:00- 9月8日16:00；\r" + "请按照申报要求备齐材料。" * 6 + "\r"
+        extra_story = "报名截止时间：2020年1月1日。\r"
+        text = (paragraph + extra_story).encode("utf-16-le")
+        word = bytearray(1024) + text
+        pack_into("<HH", word, 0, 0xA5EC, 0x00C1)
+        pack_into("<H", word, 10, 0x0200)
+        pack_into("<H", word, 32, 14)
+        pack_into("<H", word, 62, 22)
+        pack_into("<I", word, 76, len(paragraph))
+        pack_into("<H", word, 152, 93)
+        piece_table = pack("<IIIHIHHIH", 0, len(paragraph), len(paragraph + extra_story),
+                           0, 1024, 0, 0, 1024 + len(paragraph) * 2, 0)
+        table = b"\x02" + pack("<I", len(piece_table)) + piece_table
+        pack_into("<II", word, 418, 0, len(table))
+        path = self.directory / "guide.doc"
+        path.write_bytes(b"placeholder")
+        with patch("app.policy_documents.OleFileIO") as ole:
+            opened = ole.return_value.__enter__.return_value
+            opened.openstream.side_effect = lambda name: BytesIO({"WordDocument": word, "1Table": table}[name])
+            lines = document_lines(path, path.name)
+        self.assertEqual(cutoff(lines, "2025-09-03"), "2025-09-08")
+
+    def test_date_only_supplement_prefers_the_guide_to_the_notice_cover(self):
+        subject = "2026年上海市高新视听内容产业发展经费项目"
+        title = f"关于组织{subject}申报的通知"
+        raw = (f'<meta charset="utf-8"><h1>{title}</h1><article class="wp_articlecontent">'
+               '<p>现印发申报指南，请各单位按照本通知的要求组织符合条件的企业开展项目申报工作。</p>'
+               f'<a href="/guide.doc">{subject}申报指南.doc</a><a href="/cover.pdf">{title}.pdf</a></article>').encode()
+        lines = ["（二）网上申报时间", "11月2日10:00-11月8日24:00；"]
+        with patch("app.collectors.policies.document_lines", return_value=lines) as read:
+            result = self.run_policy(raw=raw, published="2026-11-02")
+        self.assertEqual(result["failed"], 0, result)
+        self.assertEqual(read.call_count, 1)
+        self.assertTrue(read.call_args.args[1].endswith("申报指南.doc"))
+        self.assertEqual(self.values()["申报截止时间"], "2026-11-08")
+
     def test_7z_policy_attachment_is_recognized_and_signature_is_checked(self):
         url = "https://www.tiaozhanbei.net/article/15774/"
         raw = ('<meta charset="utf-8"><h1>挑战杯榜单选题参赛通知</h1><article>'
@@ -125,7 +222,8 @@ class PolicyDocuments(TestCase):
         data = self.pdf if data is None else data
 
         def download(db, original, filename, context):
-            return store_content(db, [data], "application/pdf"), filename
+            content = data[filename] if isinstance(data, dict) else data
+            return store_content(db, [content], "application/pdf"), filename
 
         with patch.object(PolicyCollector, "articles", return_value=[("https://kjy.ecnu.edu.cn/policy.htm", published)]), \
              patch.object(PolicyCollector, "fetch", return_value=raw), patch("app.attachments.fetch_original", side_effect=download):
@@ -148,6 +246,89 @@ class PolicyDocuments(TestCase):
             self.assertIn(amount, values["资助金额/力度"])
         self.assertEqual(values["政策有效性"], "有效")
         self.assertIn("沪科规〔2025〕6号", values["来源"])
+
+    def test_document_cache_survives_recollection_and_quotes_follow_manual_values(self):
+        with patch("app.collectors.policies.document_lines", wraps=document_lines) as parse:
+            for _ in range(2):
+                self.assertEqual(self.run_policy()["failed"], 0)
+            self.assertEqual(parse.call_count, 1)
+            raw = self.page().replace(b"/policy.pdf", b"/revised-policy.pdf")
+            self.assertEqual(self.run_policy(raw=raw, data=policy_pdf([*self.lines, "补充说明。"]))["failed"], 0)
+            self.assertEqual(parse.call_count, 2)
+            with patch("app.collectors.policies.DOCUMENT_CACHE_VERSION", "next-test-version"):
+                self.assertEqual(self.run_policy(raw=raw)["failed"], 0)
+            self.assertEqual(parse.call_count, 3)
+        values = self.values()
+        quote = record_view("policies", {"values": values})["values"]["关键字段提取依据"]
+        self.assertIn("资助金额/力度", quote)
+        self.assertIn("第1页", quote)
+        self.assertIn("有效期至2030年8月31日", quote)
+        path, _ = bundle_file(self.db, None, scope="policies")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with ZipFile(path) as archive:
+            book = load_workbook(BytesIO(archive.read("华东师大扶持政策.xlsx")), read_only=True)
+            try:
+                header, row = book.worksheets[0].values
+                self.assertEqual(row[header.index("关键字段提取依据")], quote)
+            finally:
+                book.close()
+        changed = values | {"资助金额/力度": "由人工核定"}
+        self.assertNotIn("资助金额/力度", record_view("policies", {"values": changed})["values"]["关键字段提取依据"])
+        self.assertNotIn("_policy_evidence", record_view("policies", {"values": values})["values"])
+
+    def test_deadline_quote_crosses_pdf_pages_without_including_other_sentences(self):
+        pages = [["说明事项。网上申报截止时间：2026年"], ["12月8日。审核另行安排。"]]
+        lines = ["说明事项。网上申报截止时间：2026年12月8日。审核另行安排。"]
+        evidence = extraction_evidence(lines, {"申报截止时间": "2026-12-08"}, "2026-10-01", "指南.pdf", pages)
+        self.assertEqual(evidence["申报截止时间"]["来源"], "指南.pdf 第1、2页")
+        self.assertEqual(evidence["申报截止时间"]["原句"], "网上申报截止时间：2026年12月8日。")
+
+    def test_verified_public_files_only_attach_to_the_reviewed_url_and_title(self):
+        cfg = self.db.config["sources"]["shanghai_policies"]
+        url, case = next((u, row) for u, row in cfg["verified_attachments"].items() if len(row["files"]) == 8)
+        ctx = SimpleNamespace(db=self.db, config=cfg, options={})
+        collector = PolicyCollector(ctx)
+        for target, title, count in ((url, case["title"], 8), (url, "其他批次的专精特新申报通知", 0),
+                                    (url + "?different", case["title"], 0)):
+            raw = (f'<meta charset="utf-8"><h1>{title}</h1><article class="wp_articlecontent">'
+                   '<p>申报单位请按照通知要求准备材料并按时提交。</p><p>扫码下载附件</p></article>').encode()
+            entry, = collector.entries(target, raw, "2025-02-28")
+            files = [a for a in entry.attachments if a.role == "policy_attachment"]
+            self.assertEqual(len(files), count)
+            if count:
+                self.assertEqual({(a.url, a.expected_sha256) for a in files},
+                                 {(f["url"], f["sha256"]) for f in case["files"]})
+                self.assertNotIn("二维码", entry.values["政策附件"])
+                self.assertIn(case["landing"], [a.url for a in entry.attachments if a.role == "attachment_hint"])
+            else:
+                self.assertIn("二维码", entry.values["政策附件"])
+
+    def test_unverified_legacy_attachment_is_kept_out_of_replay_and_zip(self):
+        cfg = self.db.config["sources"]["shanghai_policies"]
+        url = "https://kjy.ecnu.edu.cn/notice.htm"
+        guide_url = "https://kjy.ecnu.edu.cn/guide.pdf"
+        landing = "https://kjy.ecnu.edu.cn/downloads.htm"
+        expected = sha256(self.pdf).hexdigest()
+        cfg["verified_attachments"][url] = {"title": self.title, "landing": landing, "files": [
+            {"url": guide_url, "filename": "指南.pdf", "sha256": expected},
+        ]}
+        entry = Entry("policies", url, {"政策名称": self.title}, url)
+        with self.db.write() as conn:
+            _, identifier = upsert_entry(conn, "shanghai_policies", entry, return_id=True)
+            stored = store_content(self.db, [b"%PDF-1.4\n% Old version\n%%EOF\n"], "application/pdf")
+            conn.execute(attachments.insert().values(kind="policies", record_id=identifier, role="policy_attachment",
+                identity=f"policy_attachment:{guide_url}", source_url=guide_url, filename="指南.pdf",
+                fetch_status="downloaded", **stored))
+        collector = PolicyCollector(SimpleNamespace(db=self.db, config=cfg, options={}))
+        original = Original("policy_attachment", guide_url, "指南.pdf", expected_sha256=expected)
+        self.assertIsNone(collector.archived_document(entry, original))
+        path, _ = bundle_file(self.db, None, scope="policies")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with ZipFile(path) as bundle:
+            attachment, hint = json.loads(bundle.read("manifest.json"))["原件"]
+            self.assertEqual((attachment["状态"], attachment["包内"]), ("failed", ""))
+            self.assertEqual((hint["种类"], hint["来源"]), ("attachment_hint", landing))
+        self.assertTrue((self.db.attachment_root / stored["relative_path"]).is_file())
 
     def test_webplus_embedded_pdf_is_archived_and_used_as_notice_body(self):
         raw = (f'<meta charset="utf-8"><div class="Article"><span class="Head">{self.title}</span>'
@@ -245,7 +426,8 @@ class PolicyDocuments(TestCase):
     def test_document_name_requires_specific_title_and_rejects_supporting_materials(self):
         self.assertTrue(is_policy_document(self.title + ".pdf", self.title))
         self.assertTrue(is_policy_document("附件1：" + self.title + ".docx", "关于印发《" + self.title + "》的通知"))
-        for filename in ("管理办法.pdf", "附件.pdf", self.title + "名单.pdf", self.title + "申报书.pdf", self.title + ".doc"):
+        self.assertTrue(is_policy_document(self.title + ".doc", self.title))
+        for filename in ("管理办法.pdf", "附件.pdf", self.title + "名单.pdf", self.title + "申报书.pdf"):
             self.assertFalse(is_policy_document(filename, self.title), filename)
 
     def test_reflow_joins_amount_across_page_break_and_keeps_article_boundary(self):
@@ -263,6 +445,19 @@ class PolicyDocuments(TestCase):
         with ZipFile(path, "w") as archive:
             archive.writestr("word/document.xml", xml)
         self.assertEqual(document_lines(path, "policy.docx"), self.lines)
+
+    def test_docx_uses_current_text_excluding_deleted_dates_and_field_instructions(self):
+        path = self.directory / "revised.docx"
+        xml = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+               '<w:p><w:del><w:r><w:delText>申报截止时间：2025年1月1日。</w:delText></w:r></w:del></w:p>'
+               '<w:p><w:moveFrom><w:r><w:t>申报截止时间：2025年2月1日。</w:t></w:r></w:moveFrom></w:p>'
+               '<w:p><w:r><w:instrText>旧字段指令</w:instrText></w:r>'
+               '<w:ins><w:r><w:t>申报截止时间：2026年3月1日。</w:t></w:r></w:ins></w:p>'
+               + '<w:p><w:r><w:t>' + "申报单位须按照要求提交完整资料。" * 6 + '</w:t></w:r></w:p></w:body></w:document>')
+        with ZipFile(path, "w") as archive:
+            archive.writestr("word/document.xml", xml)
+        lines = document_lines(path, path.name)
+        self.assertEqual(lines, ["申报截止时间：2026年3月1日。", "申报单位须按照要求提交完整资料。" * 6])
 
     def test_explicit_document_header_identifies_issuer_but_citation_does_not(self):
         self.assertEqual(publisher(["上海市人民政府办公厅文件", "沪府办发〔2024〕17号"]), "上海市人民政府办公厅")

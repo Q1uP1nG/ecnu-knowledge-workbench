@@ -2,7 +2,7 @@ import { api } from "./api.js";
 import { readRoute, writeRoute } from "./route.js?v=relation-review";
 import dashboard from "./modules/dashboard.js?v=workbench-modules";
 import units from "./modules/units.js?v=workbench-modules";
-import sources from "./modules/sources.js?v=audit-fixes";
+import sources from "./modules/sources.js?v=wechat-import";
 import library from "./modules/library.js?v=application-status";
 import drawer from "./modules/drawer.js?v=application-status";
 import drawerRelations from "./modules/drawer-relations.js?v=audit-fixes";

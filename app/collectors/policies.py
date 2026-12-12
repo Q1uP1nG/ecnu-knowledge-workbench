@@ -2,30 +2,36 @@ import gzip
 import json
 import re
 import unicodedata
+from pathlib import Path
 from calendar import monthrange
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from html import escape
-from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlsplit
+from urllib.parse import quote, urlencode, urlparse, urlsplit
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
 from sqlalchemy import select
 
-from ..attachments import Original, clean_filename, original_path
+from ..attachments import Original, archive_matches, clean_filename, original_path
 from ..db import attachments, digest, policy_keys, records, snapshots
 from ..errors import Cancelled
 from ..network import host_allowed
-from ..policy_documents import document_lines, is_policy_document, reflow_pdf
-from ..policy_identity import is_policy_navigation, own_document_number, policy_aliases
+from ..policy_documents import document_lines, has_policy_title, is_policy_document, reflow_pdf
+from ..policy_identity import (LEARNING_FORMAT, LEARNING_RECAP, WECHAT_ACCOUNT_SUFFIX, is_learning_activity,
+                               is_policy_navigation, learning_title_candidate, own_document_number, policy_aliases,
+                               wechat_article_url, wechat_batch, wechat_non_policy)
 from ..policy_ocr import OCRNoText, OCRResult, recognize_image, recognize_pdf_page
-from ..schema import OFFICIAL_REGISTRATION_CLOSED
+from ..schema import LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED
 from ..store import Entry, local_date
 from . import startup_sh
 from .base import FetchError, clean, link, text_of
-from .js_browser import StartupReturnError
+from .js_browser import DetailAddressMismatch, StartupReturnError
 from .notices import NoticeCollector, notice_date
 
+DOCUMENT_CACHE_VERSION = "policy-document-v1"
+WECHAT_IMPORT_TYPE = "text/html; workbench=wechat-import"
+WECHAT_CREATE_TIME = re.compile(r"""\bvar\s+create_time\s*=\s*["']([1-9]\d{9})["']\s*\*\s*1\s*;""")
 AMOUNT = re.compile(r"\d[\d,]*(?:\.\d+)?(?:\s*[-~—至]\s*\d+(?:\.\d+)?)?\s*(?:亿元|万元|元|万(?![家名人个项户所次件])|[%％]|个月)")
 BENEFIT = re.compile(
     r"给予|可获|享受|扶持|资助|补助|补贴|奖励|奖金|贴息|免租|减免|报销|申领|"
@@ -47,9 +53,17 @@ DEADLINE = re.compile(
 APPLICATION_WINDOW_LABEL = re.compile(
     r"^(?:(?:线上|网上|在线|线下)?(?:申报|报名|申请|受理)|揭榜报名|作品申报|纸质(?:申报)?材料(?:提交|报送))\s*[：:（(]"
 )
-APPLICATION_TIME_HEADING = re.compile(r"(?:申报|申请|报名|受理)(?:时间|期限)\s*[：:]?")
+APPLICATION_TIME_HEADING = re.compile(
+    r"^(?:(?:[^，。；：:]{1,12}分赛区)?(?:初赛)?报名|(?:网上|线上|在线|线下)?(?:申报|申请|报名|受理)(?:受理)?|"
+    r"(?:申报材料|申请材料|资料)(?:提交|报送))(?:时间|时限|期限)\s*[：:]?"
+)
+PERSONAL_SUBMISSION = re.compile(r"^个人填(?:写|报)[、，,]单位审核推荐\s*[（(]")
+RELATIVE_APPLICATION_END = re.compile(r"(?:即日起|本(?:指南|通知)(?:发布|印发)日)\s*[至到]\s*$")
+APPLICATION_STAGE = re.compile(r"(?:项目征集|(?:项目|参赛)?报名(?:阶段)?)")
+DIRECT_APPLICATION_CUTOFF = re.compile(r"^(?:网络|网上|线上|在线)?(?:申报|报名|申请)(?:受理)?截止(?:时间|日期)?\s*(?:为|至|[：:])?\s*")
+OPAQUE_POLICY_DOCUMENT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.pdf", re.I)
 TIME_CUTOFF = re.compile(
-    r"(?<!\d)(?:(20\d{2})\s*[-./年]\s*)?(\d{1,2})\s*[-./月]\s*"
+    r"(?<!\d)(?<!\d[:：])(?:(20\d{2})\s*[-./年]\s*)?(\d{1,2})\s*[-./月]\s*"
     r"(?:(\d{1,2})(?!\d)(?:日|号)?|(底|末)(?!\d))"
 )
 ANNUAL_APPLICATION = re.compile(
@@ -63,7 +77,7 @@ REVIEW_DEADLINE_ACTOR = re.compile(
 SUBMISSION_SENTENCE_BREAK = re.compile(r"[。；;！？!?]|[，,](?=\s*(?:各(?:地区|区)?投促(?:分)?中心|推荐单位(?:应|须|请)))")
 NON_POLICY = re.compile(
     r"政策月报|入选名单|遴选结果|拟认定|拟入库|拟支持|拟立项|名单公示|公布.{0,30}(?:名单|结果)|"
-    r"火炬统计|专家招募|公开招聘|白名单|创始人研修班|年检|系统维护|维护公告|"
+    r"火炬统计|专家招募|公开招聘|白名单|年检|系统维护|维护公告|"
     r"征求意见稿|征求.{0,8}(?:公众|社会|意见)|关于废止|喜报|斩获佳绩|圆满落幕|圆满收官|晋级.{0,12}名单|"
     r"入选.{0,25}年度成长之星.{0,4}发布|"
     r"历届获奖.{0,20}跟踪回访|"
@@ -73,8 +87,16 @@ NON_POLICY = re.compile(
     r"(?:口号|会徽|吉祥物|主题歌|宣传内容).{0,16}征集|"
     r"征集.{0,40}(?:相关工作情况|工作开展情况)(?:的)?(?:通知|公告)$|"
     r"召开.{0,30}(?:大会|会议)|项目立项的通知|下达.{0,30}(?:经费|资金).{0,8}通知|"
-    r"政策专题培训|政策.{0,8}(?:宣讲会|培训会)|^样例新闻[-—:：]|^测试新闻"
+    r"^样例新闻[-—:：]|^测试新闻"
 )
+TRAINING_ONLY = re.compile(r"创始人研修班|政策专题培训|政策.{0,8}(?:宣讲会|培训会)")
+LEARNING_DETAILS = re.compile(
+    r"^(?:(?:活动|讲座|课程|上课|培训|开课)(?:时间|日期|地点|地址|对象|形式|内容|安排|主题)|"
+    r"(?:活动|讲座|课程|培训)?(?:报名|注册)(?:时间|时段|方式|入口|链接|截止(?:时间|日期)?)(?:为)?|"
+    r"时间|地点|招募对象|申请材料|师资团队|主讲(?:人|嘉宾)?|授课(?:教师|老师)|费用)"
+    r"\s*(?:[：:]\s*|(?=\d|$))"
+)
+LEARNING_REGISTRATION = re.compile(r"(?:报名|注册)(?:截止(?:时间|日期)?|时间|时段)")
 HAIJU_APPLICATION = re.compile(r"报名|申报|征集|招募参赛|参赛(?:指南|通知|邀请)|赛事(?:章程|规程)")
 HAIJU_AUDIENCE = re.compile(r"观众(?:报名|招募)|招募.{0,8}观众")
 POLICY_DOCUMENT_LINKS = {
@@ -108,7 +130,7 @@ PUBLISHER = re.compile(
     r"国家金融监督管理总局|上海金融监管局|上海海关|国家税务总局上海市税务局)"
 )
 SIGNED_PUBLISHER = re.compile(
-    r"(?:" + PUBLISHER.pattern + r"|(?:上海市?|普陀区)[\u4e00-\u9fff]{1,24}?"
+    r"(?:" + PUBLISHER.pattern + r"|(?:上海市)?普陀区就业促进中心|(?:上海市?|普陀区)[\u4e00-\u9fff]{1,24}?"
     r"(?:委员会|办公室|管理局|监管局|协会|基金会|促进会|政府|局))"
     r"(?=[、，,;；和及\s]|上海|普陀区|中共|国家|国务院|工业|科学技术部|科技部|教育部|共青团|$)"
 )
@@ -280,7 +302,12 @@ def submission_windows(line, published, *, under_application_heading=False):
                         yield stamps[0], stamps[1]
                         continue
             since_now = bool(re.search(r"即日起\s*[至到]\s*$", before))
-            if not since_now and not re.match(
+            latest_submission = bool(re.search(
+                r"(?:最迟(?:不得)?(?:晚于|迟于|于)|最晚(?:不得)?(?:晚于|迟于|于)|不得(?:晚于|迟于))\s*$", before
+            ) and (online or submit and (under_application_heading or re.search(
+                r"(?:申报|申请|报名|参赛)(?:材料|(?:汇总)?表|书)|征集表", after
+            ))))
+            if not since_now and not latest_submission and not re.match(
                 r"\s*(?:[（(](?:周|星期)[一二三四五六日天][）)])?\s*(?:上午|下午|中午)?\s*"
                 r"(?:\d{1,2}[:：]\d{2}|\d{1,2}[时点](?:\d{1,2}分?)?)?\s*(?:前|之前)", after
             ):
@@ -289,8 +316,79 @@ def submission_windows(line, published, *, under_application_heading=False):
                 yield "", stamps[0]
 
 
+def explicit_application_period(text, published):
+    text = text.strip(" ：:（(、")
+    matches = list(TIME_CUTOFF.finditer(text))
+    if not matches:
+        return "", ""
+    before = text[:matches[0].start()]
+    if len(matches) == 2 and not before and re.fullmatch(
+        r"\s*(?:\d{1,2}[:：]\d{2})?\s*(?:至|到|[-－—–~～])\s*", text[matches[0].end():matches[1].start()]
+    ):
+        stamps = dates_in(text, published)
+        if len(stamps) == 2 and stamps[0] <= stamps[1]:
+            return stamps[0], stamps[1]
+    if len(matches) == 1 and RELATIVE_APPLICATION_END.fullmatch(before.removeprefix("为").strip()):
+        stamps = dates_in(text, published)
+        if stamps and (matches[0][1] or not published or stamps[0] >= published):
+            return "", stamps[0]
+    return "", ""
+
+
+def labeled_application_windows(lines, published):
+    for index, line in enumerate(lines):
+        for part in re.split(r"[。；;]", line):
+            heading = policy_heading(part.strip())[1]
+            marker = APPLICATION_TIME_HEADING.match(heading) or PERSONAL_SUBMISSION.match(heading)
+            if not marker:
+                continue
+            window = heading[marker.end():].strip()
+            quote = part.strip()
+            if not window and index + 1 < len(lines):
+                window = lines[index + 1]
+                quote += "\n" + window
+            start, end = explicit_application_period(window, published)
+            if end:
+                yield start, end, quote
+
+
+def ocr_application_window(results, published, minimum, *, evidence=None):
+    windows = {}
+    for label, result in results:
+        # Preserve line breaks at uncertain words so a label cannot borrow a date across them.
+        lines = [line if score >= max(0.95, minimum) else "" for line, score in
+                 zip(result.lines, result.line_confidences)]
+        for start, end, quote in labeled_application_windows(lines, published):
+            windows.setdefault((start, end), (label, quote))
+        for index, line in enumerate(lines):
+            if marker := DIRECT_APPLICATION_CUTOFF.match(policy_heading(line)[1]):
+                value = policy_heading(line)[1][marker.end():]
+                if (stamp := TIME_CUTOFF.match(value)) and (dates := dates_in(stamp[0], published)):
+                    windows.setdefault(("", dates[0]), (label, line))
+            if not line or not (start_end := explicit_application_period(line, published))[1]:
+                continue
+            nearby = range(max(0, index - 2), min(len(lines), index + 3))
+            if any(APPLICATION_STAGE.fullmatch(lines[pos]) and all(lines[min(pos, index):max(pos, index) + 1])
+                   for pos in nearby) or (
+                index > 0 and re.fullmatch(r"报名方式[：:]?", lines[index - 1])
+                and re.search(r"完成报名|报名参赛|扫码报名", "".join(lines[index:index + 2]))
+            ):
+                windows.setdefault(start_end, (label, "\n".join(filter(None, lines[nearby.start:nearby.stop]))))
+    ends = {end for _, end in windows}
+    starts = {start for start, _ in windows if start}
+    if len(ends) == 1:
+        end = ends.pop()
+        if evidence is not None:
+            location, quote = next(iter(windows.values()))
+            evidence["申报截止时间"] = {"值": end, "来源": location, "原句": quote}
+        return next(iter(starts)) if len(starts) == 1 else "", end
+    if len(ends) > 1 and evidence is not None:
+        evidence["日期冲突"] = True
+    return "", ""
+
+
 def cutoff(lines, published, title=""):
-    dates = []
+    dates = [end for _, end, _ in labeled_application_windows(lines, published)]
     annual_deadlines = []
     today = local_date()
     long_term = False
@@ -311,6 +409,11 @@ def cutoff(lines, published, title=""):
                             annual_deadlines.append(stamp)
         line = ANNUAL_APPLICATION.sub("", line)
         dates.extend(end for _, end in submission_windows(line, published))
+        if ("榜题征集" in title and re.fullmatch(r"如何参与出题[？?]", line)
+                and index + 1 < len(lines) and "榜单选题申报表" in lines[index + 1]):
+            expression = re.split(r"[，,。]", lines[index + 1], maxsplit=1)[0]
+            if (end := explicit_application_period(expression, published)[1]):
+                dates.append(end)
         if index + 1 < len(lines) and APPLICATION_TIME_HEADING.fullmatch(policy_heading(line.strip())[1]):
             dates.extend(end for _, end in submission_windows(lines[index + 1], published, under_application_heading=True))
         for sentence in re.split(r"[。；;]", line):
@@ -321,7 +424,7 @@ def cutoff(lines, published, title=""):
                 dates.append(stamps[-1])
         for clause in re.split(r"[。；;，,]", line):
             if re.search(r"(?:申报|申请|报名|受理|申领|征集).{0,12}(?:长期|常年|全年常态化)|"
-                         r"(?:长期|常年|全年常态化).{0,8}(?:受理|申报|申请|报名)", clause):
+                         r"(?:长期|常年|全年常态化).{0,12}(?:受理|申报|申请|报名|项目征集)", clause):
                 long_term = True
             if re.search(r"验收|有效期|执行期限|项目建设|公示|复核|总结|转报|举报|拨付|参会|宣介会|宣讲会|培训|讲座|参赛资格确认", clause):
                 continue
@@ -334,7 +437,8 @@ def cutoff(lines, published, title=""):
                 and re.match(r"\s*(?:征集\s*)?(?:截止|截至)(?:时间|日期)?", clause)
             ):
                 continue
-            if not stamps and len(clause) <= 60 and index + 1 < len(lines):
+            if (not stamps and index + 1 < len(lines)
+                    and re.search(r"(?:时间|日期|期限|截止|截至)\s*[：:]?\s*$", clause)):
                 following = lines[index + 1]
                 if re.match(r"\s*(?:20\d{2}|\d{1,2}\s*月)", following):
                     stamps = dates_in(following, published)
@@ -347,7 +451,12 @@ def cutoff(lines, published, title=""):
     if annual_deadlines:
         eligible = [stamp for stamp in (*dates, *annual_deadlines) if stamp >= today]
         return min(eligible) if eligible else max((*dates, *annual_deadlines))
-    return min(dates, default="长期" if long_term else "")
+    if dates or long_term:
+        return min(dates, default="长期")
+    headline = re.search(r"(?:^|[|｜]\s*)即日起至\s*(.{1,20}?日)(?=\s*[，,：:]|.{0,70}报名)", title)
+    if headline and "大赛" in title and re.search(r"开始报名|开启报名|报名开启", title):
+        return explicit_application_period("即日起至" + headline[1], published)[1]
+    return ""
 
 
 def policy_heading(line):
@@ -361,7 +470,7 @@ def policy_heading(line):
 
 
 def application_start(lines, published, expiry):
-    starts = set()
+    starts = {start for start, end, _ in labeled_application_windows(lines, published) if start and end == expiry}
     for index, line in enumerate(lines):
         starts.update(start for start, end in submission_windows(line, published) if start and end == expiry)
         for sentence in re.split(r"[。；;！？!?]", line):
@@ -536,6 +645,63 @@ def extract_fund_tags(lines):
     return "；".join(found)
 
 
+def extraction_evidence(lines, values, published, source, pages=(), *, dates_only=False):
+    evidence = {}
+    title = values.get("政策名称") or ""
+    deadline = values.get("申报截止时间")
+    validity = values.get("政策有效性")
+    amounts = values.get("资助金额/力度")
+    page_ends = []
+    page_parts = []
+    for page in pages:
+        text = "".join("".join(page).split())
+        page_parts.append(text)
+        page_ends.append((page_ends[-1] if page_ends else 0) + len(text))
+    document = "".join(page_parts)
+
+    def save(field, quote, label):
+        location = source
+        if document:
+            positions = set()
+            for fragment in quote.splitlines():
+                text = "".join(fragment.split())
+                offset = document.find(text)
+                if text and offset >= 0:
+                    positions.update(i for i, (start, end) in enumerate(zip([0, *page_ends], page_ends), 1)
+                                     if offset < end and start < offset + len(text))
+            if positions:
+                location += " 第" + "、".join(map(str, sorted(positions))) + "页"
+        evidence[field] = {"值": values[field], "来源": location, "原句": label + quote}
+
+    for i, line in enumerate(lines):
+        if deadline and "申报截止时间" not in evidence and re.search(r"报名|申报|申请|截止|受理|征集|申领|提交", line):
+            sentences = [part.strip() for part in re.split(r"(?<=[。；;！？!?])", line) if part.strip()]
+            for sentence in sentences:
+                if cutoff([sentence], published) == deadline:
+                    save("申报截止时间", sentence, "")
+                    break
+            if ("申报截止时间" not in evidence and i + 1 < len(lines)
+                    and cutoff([lines[i + 1]], published) != deadline and cutoff(lines[i:i + 2], published) == deadline):
+                save("申报截止时间", "\n".join(lines[i:i + 2]), "")
+        if validity and "政策有效性" not in evidence and re.search(r"(?:本办法|本政策|本通知|实施期限|执行期限|有效期|长期有效)", line):
+            window = lines[i:i + 1]
+            if not policy_validity(window, published, ""):
+                window = lines[i:i + 2]
+            if policy_validity(window, published, "") == validity:
+                save("政策有效性", "\n".join(window), "")
+    if deadline and "申报截止时间" not in evidence and cutoff([], published, title) == deadline:
+        save("申报截止时间", title, "标题：")
+    if validity and "政策有效性" not in evidence and "申报截止时间" in evidence and policy_validity([], published, deadline) == validity:
+        date_quote = evidence["申报截止时间"]
+        evidence["政策有效性"] = {"值": validity, "来源": date_quote["来源"], "原句": "按申报截止日推定：" + date_quote["原句"]}
+    if amounts and not dates_only:
+        fragments = list(dict.fromkeys(part.strip() for line in lines for part in re.split(r"(?<=[。；;！？!?])", line)
+                                      if (found := extract_fund_tags([part])) and found in amounts))
+        if fragments:
+            save("资助金额/力度", "\n".join(fragments), "")
+    return evidence
+
+
 def policy_type(title):
     if re.search(CONTEST_KEYWORDS, title):
         return "大赛政策"
@@ -544,6 +710,26 @@ def policy_type(title):
     if re.search(r"资质|认定|科技型中小企业评价|创新型、专精特新|高新技术企业|小巨人|企业技术中心", title):
         return "资质认定"
     return "扶持政策"
+
+
+def learning_agenda(lines):
+    details = []
+    headings = [re.sub(r"^(时|地)\s+(间|点)(?=\s*[：:]|$)", r"\1\2", policy_heading(line)[1]) for line in lines]
+    for index, heading in enumerate(headings):
+        match = LEARNING_DETAILS.match(heading)
+        if not match:
+            continue
+        if match.end() == len(heading) and index + 1 < len(lines):
+            following = headings[index + 1]
+            if LEARNING_DETAILS.match(following):
+                continue
+            heading = heading.rstrip("：: ") + "：" + following
+        details.append(heading)
+    return list(dict.fromkeys(details))
+
+
+def learning_registration(agenda):
+    return [item[match.start():] for item in agenda if (match := LEARNING_REGISTRATION.search(item))]
 
 
 def is_selection_result(title, lines):
@@ -777,7 +963,7 @@ def referenced_requirements(lines, originals):
     number = numbers.pop()
     candidates = [item for item in originals if item.role == "policy_attachment"
                   and re.match(rf"^附件\s*{number}(?![0-9一二三四五六七八九十])", item.filename)
-                  and item.filename.lower().endswith((".pdf", ".docx"))]
+                  and item.filename.lower().endswith((".pdf", ".doc", ".docx"))]
     return (candidates[0] if len(candidates) == 1 else None), f"原文注明详见附件{number}。"
 
 
@@ -833,7 +1019,13 @@ DECORATIVE_IMAGE = re.compile(r"(?:报名|注册|联系|咨询|入群|关注|微
 
 def policy_images(url, article, title):
     images = {}
-    for node in article.select("img[src],img[data-src]"):
+    wechat = bool(wechat_article_url(url))
+    footer = False
+    for node in article.find_all(["img", "p"] if wechat else ["img"]):
+        if node.name == "p":
+            if images and re.fullmatch(r"(?:图文)?来源\s*[：:]\s*[^。；]{1,40}", text_of(node)):
+                footer = True
+            continue
         target = link(url, node.get("data-src") or node.get("src"))
         if not target or re.search(r"logo|icon|qrcode|qr_code|share|avatar", urlsplit(target).path, re.I):
             continue
@@ -841,6 +1033,13 @@ def policy_images(url, article, title):
         if node.find_parent("footer") or any(DECORATIVE_IMAGE.fullmatch(label) for label in labels if label):
             continue
         width, height = str(node.get("width") or ""), str(node.get("height") or "")
+        if wechat:
+            width = str(node.get("data-w") or width)
+            ratio = str(node.get("data-ratio") or "")
+            if width.isdigit() and re.fullmatch(r"\d+(?:\.\d+)?", ratio):
+                actual_height = int(width) * float(ratio)
+                if actual_height < 150 or (footer and float(ratio) < 2):
+                    continue
         if width.isdigit() and int(width) < 300 or height.isdigit() and int(height) < 150:
             continue
         extension = re.search(r"\.(?:png|jpe?g|gif|webp)$", urlsplit(target).path, re.I)
@@ -885,25 +1084,6 @@ def ocr_original(url, title, lines, results, minimum=0.8, notice=""):
 
 
 
-def leye_putuo_url(value):
-    if not isinstance(value, str):
-        return ""
-    try:
-        parsed = urlsplit(value.strip())
-    except ValueError:
-        return ""
-    if parsed.scheme != "https" or parsed.netloc != "mp.weixin.qq.com":
-        return ""
-    root = "https://mp.weixin.qq.com" + parsed.path
-    if re.fullmatch(r"/s/[\w-]+", parsed.path, re.ASCII):
-        return root
-    params = dict(parse_qsl(parsed.query))
-    required = ("__biz", "mid", "idx", "sn")
-    if parsed.path == "/s" and all(params.get(key) for key in required):
-        return root + "?" + urlencode([(key, params[key]) for key in (*required, "chksm") if key in params])
-    return ""
-
-
 class PolicyCollector(NoticeCollector):
     cap_option = "max_policies"
     record_kinds = ("policies",)
@@ -926,17 +1106,35 @@ class PolicyCollector(NoticeCollector):
                 except FetchError:
                     self.ctx.log("warning", "原发布页未能读取，保留赛事转载和附件入口", primary)
             return raw
-        if leye_putuo_url(url) or url.startswith(startup_sh.SITE + "/cyds/"):
+        wechat = wechat_article_url(url, include_checksum=False)
+        if wechat or url.startswith(startup_sh.SITE + "/cyds/"):
             browser = self._js_browser()
             try:
-                html = browser.fetch_html(url)
+                raw = browser.fetch_html(url).encode("utf-8")
             except StartupReturnError:
                 self.ctx.heartbeat()
                 self.ctx.log("warning", "赛事官网回调未返回原详情页，重新打开详情页一次", url)
                 browser.close()
-                html = browser.fetch_html(url)
-            raw = html.encode("utf-8")
-            self.snapshot(url, digest(["rendered", url]), raw, "text/html", 200)
+                raw = browser.fetch_html(url).encode("utf-8")
+            except DetailAddressMismatch:
+                if not wechat:
+                    raise
+                try:
+                    raw = self.fetch(url, follow_redirects=False, cache_response=False)
+                except FetchError as exc:
+                    raise ValueError(f"微信页面发生跳转，直接请求原文章失败（{exc}）") from exc
+                page = BeautifulSoup(raw, "lxml")
+                canonical = page.select_one('head meta[property="og:url"]') or page.select_one('head link[rel="canonical"]')
+                address = (canonical.get("content") or canonical.get("href")) if canonical else ""
+                if (wechat_article_url(self.response_url, include_checksum=False) != wechat
+                        or wechat_article_url(address, include_checksum=False) != wechat
+                        or not page.select_one("#activity-name")
+                        or not page.select_one("#js_content")
+                        or not text_of(page.select_one("#js_name"))):
+                    raise ValueError("微信页面发生跳转，直接请求后仍未核实原文章")
+                self.ctx.log("info", "微信页面发生跳转，已从原链接读取公开文章", url)
+            if "wechat_links" not in self.options:
+                self.snapshot(url, digest(["rendered", url]), raw, "text/html", 200)
             return raw
         return super().article_html(url)
 
@@ -971,10 +1169,16 @@ class PolicyCollector(NoticeCollector):
             return startup_sh.professional_parts(url, raw, soup, self.startup_events[url], selectors["attachment"])
         if url.startswith(startup_sh.SITE + "/cyds/article?"):
             return super().parts(url, raw, listing_date, selectors=selectors | {"title": "h1", "article": "article .prose, article"})
-        if leye_putuo_url(url):
-            return super().parts(url, raw, listing_date, selectors=selectors | {
+        if wechat_article_url(url):
+            title, article, published, originals = super().parts(url, raw, listing_date, selectors=selectors | {
                 "title": "#activity-name", "article": "#js_content", "published": "#publish_time",
             })
+            if not published and (document := article.find_parent("html")):
+                stamps = {match[1] for script in document.select("script:not([src])")
+                          for match in WECHAT_CREATE_TIME.finditer(script.string or "")}
+                if len(stamps) == 1:
+                    published = datetime.fromtimestamp(int(stamps.pop()), ZoneInfo("Asia/Shanghai")).date().isoformat()
+            return title, article, published, originals
         title, article, published, originals = super().parts(url, raw, listing_date)
         if urlsplit(url).hostname in DIPA_HOSTS and (primary := dipa_wuhan_reference(url, article)):
             target, content = self.dipa_primary_pages.get(primary, ("", None))
@@ -994,43 +1198,105 @@ class PolicyCollector(NoticeCollector):
     def collect(self):
         self._document_pages = {}
         self._requirement_pages = {}
+        if "wechat_links" in self.options:
+            self.collect_wechat(wechat_batch(self.options["wechat_links"]))
+            return
         attempted = super().collect()
         cloud_cfg = self.config.get("ssme_cloud") or {}
         if not self.options.get("replay_cache") and cloud_cfg.get("enabled"):
             self.collect_ssme_cloud(cloud_cfg, attempted=attempted)
+        self.supplement_documents()
+
+    def collect_wechat(self, candidates):
+        seen_urls, accepted = set(), set()
+        try:
+            for line, url in candidates:
+                self.ctx.heartbeat()
+                if not url:
+                    self.ctx.failure(f"第 {line} 行含无效链接，请使用公开的微信文章地址")
+                    continue
+                identity = wechat_article_url(url, include_checksum=False)
+                if url in seen_urls or identity in accepted:
+                    self.ctx.count("skipped")
+                    self.ctx.log("info", f"第 {line} 行重复链接，已跳过", url)
+                    continue
+                seen_urls.add(url)
+                try:
+                    raw = self.article_html(url)
+                    entry = next(self.entries(url, raw, "", metadata={"manual_wechat": True}), None)
+                    if entry is None:
+                        self.ctx.count("skipped")
+                        self.ctx.log("info", f"第 {line} 行未识别为扶持政策，已跳过", url)
+                        continue
+                    keys = {entry.key, *entry.aliases}
+                    if accepted & keys:
+                        self.ctx.count("skipped")
+                        self.ctx.log("info", f"第 {line} 行文章已在本批导入，已跳过", url)
+                        continue
+                    self.snapshot(url, digest([WECHAT_IMPORT_TYPE, identity]), raw, WECHAT_IMPORT_TYPE, 200)
+                    self.ctx.emit(entry)
+                    accepted.update(keys)
+                    self.supplement_documents()
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    self.ctx.failure(f"第 {line} 行微信文章导入失败：{exc}", url)
+                finally:
+                    self._document_pages.clear()
+                    self._requirement_pages.clear()
+        finally:
+            self.close()
+
+    def supplement_documents(self):
         self.reparse_documents()
         for url, (entry, attachment, note) in self._requirement_pages.items():
             self.ctx.heartbeat()
             archived = self.archived_document(entry, attachment)
             if archived is None:
                 continue
-            path, filename, _ = archived
+            path, filename, sha256 = archived
             try:
-                details = application_requirements(document_lines(path, filename))
+                lines, _ = self.read_document(url, path, filename, sha256)
+                details = application_requirements(lines)
             except ValueError as exc:
                 self.ctx.log("warning", f"申报条件附件无法解析：{exc}", url)
                 continue
             if details:
                 summary = entry.values["政策摘要"].replace(note, details, 1)
-                originals = tuple(replace(item, fetchable=False) for item in entry.attachments)
-                self.ctx.emit(replace(entry, values=entry.values | {"政策摘要": summary},
-                                      attachments=originals, policy_document_update=True))
+                self.ctx.emit(replace(entry, values={"政策名称": entry.values["政策名称"], "政策摘要": summary},
+                                      attachments=(), policy_document_update=True))
 
     def reparse_documents(self):
-        for url, (raw, published, metadata, draft) in tuple(self._document_pages.items()):
+        for url, (raw, published, metadata, draft, replace_body) in tuple(self._document_pages.items()):
             self.ctx.heartbeat()
             originals, title = draft.attachments, draft.values["政策名称"]
             candidates = [item for item in originals[1:] if is_policy_document(item.filename, title)]
+            if not replace_body and len(candidates) > 1:
+                guides = [item for item in candidates if re.search(r"申报指南\s*\.", item.filename)]
+                if len(guides) == 1:
+                    candidates = guides
+            if not candidates and replace_body:
+                candidates = [item for item in originals[1:] if item.role == "policy_attachment"
+                              and OPAQUE_POLICY_DOCUMENT.fullmatch(item.filename)]
             if len(candidates) > 1:
                 continue
             config = self.config.get("ocr") or {}
             enabled = config.get("enabled", True)
             minimum = float(config.get("min_confidence", 0.8))
             results = []
+            unreadable = ""
+            pages = []
 
             def scan_page(path, index):
+                nonlocal unreadable
                 label = f"第 {index + 1} 页"
-                result = self.cached_ocr(url, path, sha256, label, minimum, page=index)
+                try:
+                    result = self.cached_ocr(url, path, sha256, label, minimum, page=index)
+                except OCRNoText as exc:
+                    unreadable = str(exc)
+                    return ()
+                if result is None:
+                    return ()
                 results.append((label, result))
                 return result.lines
 
@@ -1041,8 +1307,10 @@ class PolicyCollector(NoticeCollector):
                     if archived is None:
                         continue
                     path, filename, sha256 = archived
-                    lines = document_lines(path, filename, ocr=scan_page if enabled else None,
-                                           max_ocr_pages=int(config.get("max_pdf_pages", 20)))
+                    lines, pages = self.read_document(url, path, filename, sha256, ocr=scan_page if enabled else None,
+                                                     max_ocr_pages=int(config.get("max_pdf_pages", 20)))
+                    if OPAQUE_POLICY_DOCUMENT.fullmatch(original.filename) and not has_policy_title(lines, title):
+                        continue
                 elif enabled:
                     images = [item for item in originals[1:] if item.role == "page_image"]
                     if not images:
@@ -1050,7 +1318,6 @@ class PolicyCollector(NoticeCollector):
                     if len(images) > int(config.get("max_images", 20)):
                         raise ValueError("正文图片超过 OCR 数量上限，保留待补全文")
                     seen_hashes = set()
-                    unreadable = ""
                     for image in images:
                         self.ctx.heartbeat()
                         archived = self.archived_document(draft, image)
@@ -1068,19 +1335,45 @@ class PolicyCollector(NoticeCollector):
                             continue
                         if result is not None:
                             results.append((image.filename, result))
-                    if unreadable:
-                        raise OCRNoText(unreadable)
                     if not results:
                         raise ValueError("正文图片未识别到足够文字，保留待补全文")
                     lines = ocr_document_lines(results)
                 else:
                     continue
+                if unreadable:
+                    raise OCRNoText(unreadable)
                 if warning := next((message for _, result in results if (message := result.warning(minimum))), ""):
                     raise ValueError(warning)
+                if not replace_body:
+                    context_date = draft.values["政策发布时间"] or published
+                    date_lines = learning_registration(learning_agenda(lines)) if draft.values["政策类型"] == LEARNING_ACTIVITY else lines
+                    deadline = cutoff(date_lines, context_date, title)
+                    if deadline:
+                        entry = self.with_document_window(draft, lines, application_start(date_lines, context_date, deadline), deadline)
+                        quotes = extraction_evidence(date_lines, entry.values, context_date, filename, pages, dates_only=True)
+                        if draft.values.get("政策有效性") and (draft.policy_evidence or {}).get("政策有效性"):
+                            quotes.pop("政策有效性", None)
+                        entry = replace(entry, policy_evidence=(draft.policy_evidence or {}) | quotes)
+                        self.ctx.emit(replace(entry, attachments=(), policy_document_update=True))
+                    continue
                 for entry in self.entries(url, raw, published, metadata=metadata, document_text=lines):
+                    location = filename if candidates else "正文图片 OCR"
+                    entry = replace(entry, policy_evidence=extraction_evidence(lines, entry.values,
+                                    entry.values["政策发布时间"] or published, location, pages))
                     archived = tuple(replace(item, fetchable=False) for item in entry.attachments)
                     if results:
                         archived = (*archived, ocr_original(url, title, lines, results, minimum))
+                        if not entry.values["申报截止时间"]:
+                            context_date = entry.values["政策发布时间"] or published
+                            quotes = {}
+                            start, deadline = ocr_application_window(results, context_date, minimum, evidence=quotes)
+                            if deadline:
+                                entry = self.with_document_window(entry, lines, start, deadline)
+                                if candidates:
+                                    quotes["申报截止时间"]["来源"] = filename + " " + quotes["申报截止时间"]["来源"]
+                                entry = replace(entry, policy_evidence=(entry.policy_evidence or {}) | quotes)
+                            elif quotes.get("日期冲突"):
+                                entry = replace(entry, values=entry.values | {"状态": entry.values["状态"] + " · OCR申报日期冲突"})
                         if not entry.policy_reprint:
                             tail = entry.values["状态"].partition(" · ")[2]
                             status = f"OCR待核对 · {tail}" if tail else "OCR待核对"
@@ -1099,7 +1392,57 @@ class PolicyCollector(NoticeCollector):
                 self.ctx.log("warning", str(exc), url)
                 if results:
                     review = ocr_original(url, title, (), results, minimum, str(exc))
+                    if wechat_article_url(url) and any(result.warning(minimum) for _, result in results):
+                        draft = replace(draft, values=draft.values | {"状态": draft.values["状态"] + " · OCR置信度不足"})
+                    context_date = draft.values["政策发布时间"] or published
+                    if not draft.values["申报截止时间"] and not (
+                        candidates and OPAQUE_POLICY_DOCUMENT.fullmatch(candidates[0].filename)
+                    ):
+                        quotes = {}
+                        start, deadline = ocr_application_window(results, context_date, minimum, evidence=quotes)
+                        if deadline:
+                            entry = self.with_document_window(draft, (), start, deadline)
+                            if candidates:
+                                quotes["申报截止时间"]["来源"] = filename + " " + quotes["申报截止时间"]["来源"]
+                            entry = replace(entry, policy_evidence=(draft.policy_evidence or {}) | quotes)
+                            self.ctx.emit(replace(entry, attachments=(review,), policy_document_update=True))
+                            continue
+                        if quotes.get("日期冲突"):
+                            draft = replace(draft, values=draft.values | {"状态": draft.values["状态"] + " · OCR申报日期冲突"})
                     self.ctx.emit(replace(draft, attachments=(review,), policy_document_update=True))
+
+    @staticmethod
+    def with_document_window(entry, lines, start, deadline):
+        start = start or entry.values["申报开始时间"] or ""
+        values = entry.values | {"申报开始时间": start if deadline == "长期" or start <= deadline else "", "申报截止时间": deadline,
+                                 "政策有效性": entry.values["政策有效性"] or
+                                 policy_validity(lines, entry.values["政策发布时间"], deadline)}
+        if values["政策类型"] == LEARNING_ACTIVITY:
+            values["政策有效性"] = None
+        return replace(entry, values=values)
+
+    def read_document(self, url, path, filename, sha256, *, ocr=None, max_ocr_pages=20):
+        mime = "application/x-workbench-policy-document+json"
+        native = digest([DOCUMENT_CACHE_VERSION, sha256, Path(filename).suffix.lower()])
+        text_only = digest([native, "without-ocr"])
+        keys = [native] if ocr else [native, text_only]
+        if sha256:
+            with self.ctx.db.engine.connect() as conn:
+                data = conn.scalar(select(snapshots.c.content_gzip).where(snapshots.c.source_id == self.ctx.source_id,
+                    snapshots.c.request_key.in_(keys), snapshots.c.content_type == mime).order_by(snapshots.c.id.desc()).limit(1))
+            if data is not None:
+                return json.loads(gzip.decompress(data))
+        pages = []
+        used_ocr = False
+        def scan(file, index):
+            nonlocal used_ocr
+            used_ocr = True
+            return ocr(file, index)
+        lines = document_lines(path, filename, ocr=scan if ocr else None, max_ocr_pages=max_ocr_pages, page_text=pages)
+        if sha256 and not used_ocr:
+            key = text_only if not ocr and Path(filename).suffix.lower() == ".pdf" else native
+            self.snapshot(url, key, json.dumps([lines, pages], ensure_ascii=False).encode(), mime, 200)
+        return lines, pages
 
     def cached_ocr(self, url, path, sha256, label, minimum, *, page=None):
         if not 0 < minimum <= 1:
@@ -1143,8 +1486,12 @@ class PolicyCollector(NoticeCollector):
                 .where(attachments.c.kind == "policies", attachments.c.record_id == record_id,
                        attachments.c.identity == f"{original.role}:{original.url}",
                        attachments.c.fetch_status == "downloaded")).one_or_none()
-        if row is not None and (path := original_path(self.ctx.db, row.relative_path)):
-            return path, row.filename, row.sha256
+        if row is not None:
+            path = original_path(self.ctx.db, row.relative_path)
+            mirror = (self.config.get("attachment_mirrors") or {}).get(original.url, {})
+            expected = original.expected_sha256 or mirror.get("sha256")
+            if (not expected or row.sha256 == expected) and archive_matches(path, expected):
+                return path, row.filename, row.sha256
         return None
 
     def _resolve_ssme_page(self, orig_url, fallback_url, allowed_hosts):
@@ -1250,7 +1597,7 @@ class PolicyCollector(NoticeCollector):
     def articles(self):
         seen_wechat = set()
         for value in self.leye_putuo_articles():
-            target = leye_putuo_url(value)
+            target = wechat_article_url(value)
             if not target:
                 self.ctx.failure("乐业普陀需要填写公开的微信文章链接")
             elif target not in seen_wechat:
@@ -1335,6 +1682,9 @@ class PolicyCollector(NoticeCollector):
         table = records["policies"]
         with self.ctx.db.engine.connect() as conn:
             known_urls = set(conn.scalars(select(table.c.source_url).where(table.c.source_id == self.ctx.source_id)))
+            manual_wechat = {wechat_article_url(url, include_checksum=False) for url in conn.scalars(
+                select(snapshots.c.url).where(snapshots.c.source_id == self.ctx.source_id,
+                                             snapshots.c.http_status == 200, snapshots.c.content_type == WECHAT_IMPORT_TYPE))} - {""}
         seen = set()
         cqc = self.config.get("cqc_news") or {}
         startup_dates = {}
@@ -1377,13 +1727,17 @@ class PolicyCollector(NoticeCollector):
                 except (ValueError, TypeError, AttributeError) as exc:
                     self.ctx.failure(f"企业服务云政策快照解析失败：{exc}", url)
         self.ctx.log("info", f"企业服务云快照重解析 · {len(seen)} 篇")
-        wechat_urls = {leye_putuo_url(url) for url in (*self.leye_putuo_articles(), *known_urls)} - {""}
+        wechat_urls = manual_wechat | ({wechat_article_url(url, include_checksum=False)
+                                       for url in (*self.leye_putuo_articles(), *known_urls)} - {""})
         for url, raw in pages.items():
-            if url not in startup_dates and url not in self.startup_events and url not in wechat_urls:
+            identity = wechat_article_url(url, include_checksum=False)
+            if url not in startup_dates and url not in self.startup_events and identity not in wechat_urls:
                 continue
             self.ctx.heartbeat()
             try:
-                for entry in self.entries(url, raw, startup_dates.get(url, "")):
+                metadata = {"manual_wechat": True} if identity in manual_wechat else None
+                wechat_urls.discard(identity)
+                for entry in self.entries(url, raw, startup_dates.get(url, ""), metadata=metadata):
                     self.ctx.emit(replace(entry, attachments=self.replay_attachments(entry.attachments)))
             except (ValueError, RuntimeError) as exc:
                 self.ctx.failure(f"赛事官网或公众号快照解析失败：{exc}", url)
@@ -1459,7 +1813,16 @@ class PolicyCollector(NoticeCollector):
             return False
         if EXCLUDE_TOPICS.search(title):
             return False
-        if listing.get("title_keywords") and not any(word in title for word in listing["title_keywords"]):
+        if LEARNING_FORMAT.search(title) and LEARNING_RECAP.search(title):
+            return False
+        learning_candidate = listing.get("include_learning") and learning_title_candidate(title)
+        if listing.get("title_keywords") and not any(word in title for word in listing["title_keywords"]) and not (
+            learning_candidate
+        ):
+            return False
+        if learning_candidate or is_learning_activity(title):
+            return True
+        if TRAINING_ONLY.search(title):
             return False
         if listing.get("require_notice") and not re.search(
             r"通知|申报|申请|征集|报名|申领|招募|发布|启幕|开启|来啦|来战|揭榜|赛事及权益说明|赛事章程|正式启动", title
@@ -1502,20 +1865,29 @@ class PolicyCollector(NoticeCollector):
         if metadata is None and urlsplit(url).hostname == "shpolicy.ssme.sh.gov.cn" and copy_marker:
             metadata = {"policy_reprint": True, "policy_title_conflict": copy_marker.get("content") == "disputed"}
         reprint = isinstance(metadata, dict) and metadata.get("policy_reprint") is True
-        wechat = bool(leye_putuo_url(url))
+        wechat = bool(wechat_article_url(url))
         if wechat:
-            if article.get("id") != "js_content" or document is None or text_of(document.select_one("#js_name")) != "乐业普陀":
+            manual_wechat = bool(metadata and metadata.get("manual_wechat"))
+            account = text_of(document.select_one("#js_name")) if document else ""
+            if article.get("id") != "js_content" or not account:
+                raise ValueError("未读到公开微信文章正文或公众号名称，页面可能要求验证")
+            if not manual_wechat and account != "乐业普陀":
                 raise ValueError("未读到乐业普陀公开原文，页面可能要求验证或属于其他公众号")
-            if not any(self.matches(title, {"type": kind, "require_relevance": True})
-                       for kind in ("guidance", "application", "talent")):
-                return
         article = article.select_one(".news_text") or article
         lines = document_text or policy_lines(article)
         images = () if document_text else policy_images(url, article, title)
         if not lines and not images and len(originals) == 1:
             return
         title = resolve_title(title, article, lines)
-        if title in GENERIC_TITLES or NON_POLICY.search(title) or EXCLUDE_TOPICS.search(title) or is_selection_result(title, lines):
+        learning = is_learning_activity(title, lines)
+        if (title in GENERIC_TITLES or NON_POLICY.search(title) or EXCLUDE_TOPICS.search(title)
+                or is_selection_result(title, lines) or wechat and wechat_non_policy(title, lines)
+                or LEARNING_FORMAT.search(title) and LEARNING_RECAP.search(title)):
+            return
+        if not learning and (learning_title_candidate(title) or TRAINING_ONLY.search(title)):
+            return
+        if wechat and not learning and not any(self.matches(title, {"type": kind, "require_relevance": not manual_wechat})
+                                             for kind in ("guidance", "application", "talent")):
             return
         if reprint:
             source = metadata.get("originalURL")
@@ -1538,21 +1910,29 @@ class PolicyCollector(NoticeCollector):
             originals = (copy, *originals[1:])
         if url.startswith(startup_sh.SITE + "/cyds/article?") and not self.matches_startup_notice(title):
             return
-        published = original_date(lines, published, include_cover=bool(document_text))
+        if not wechat or document_text or not published:
+            published = original_date(lines, published, include_cover=bool(document_text))
         event = self.startup_events.get(url)
         date_context = f"{event[1]}-01-01" if event else published
-        expiry = cutoff(lines, date_context, title)
-        start = application_start(lines, date_context, expiry)
+        agenda = learning_agenda(lines) if learning else []
+        date_lines = learning_registration(agenda) if learning else lines
+        expiry = cutoff(date_lines, date_context, title)
+        start = application_start(date_lines, date_context, expiry)
+        advertised_deadline = ""
         if event and (registration := article.select_one("[data-startup-registration]")):
             advertised = registration["data-startup-registration"]
             stamps = dates_in(advertised, date_context)
             if len(stamps) == 2 and stamps[0] <= stamps[1]:
                 start, expiry = stamps
+                advertised_deadline = advertised
             elif len(stamps) == 1 and re.search(r"(?:截止(?:时间)?\s*[：:]?|至|到|[-－—–~～])\s*$",
                                                   advertised[:TIME_CUTOFF.search(advertised).start()]):
                 start, expiry = "", stamps[0]
-        validity = policy_validity(lines, published, expiry)
+                advertised_deadline = advertised
+        validity = None if learning else policy_validity(lines, published, expiry)
         fallback_dept, fallback_region = source_fallback(url)
+        if wechat and account != "乐业普陀":
+            fallback_region = ""
         department = publisher(lines, title)
         hint = metadata.get("department") if isinstance(metadata, dict) else None
         document = article.find_parent("html")
@@ -1582,6 +1962,8 @@ class PolicyCollector(NoticeCollector):
         support_text = extract_support_tags(lines, title)
         fund_text = extract_fund_tags(lines)
         kind = "大赛政策" if url in self.startup_events else policy_type(title)
+        if learning:
+            kind = LEARNING_ACTIVITY
         outline_article = article
         if document_text:
             outline_article = BeautifulSoup("<div>" + "".join(f"<p>{escape(line)}</p>" for line in lines) + "</div>", "lxml").div
@@ -1615,6 +1997,16 @@ class PolicyCollector(NoticeCollector):
             if kind == "大赛政策":
                 for section in contest_sections(lines):
                     summary += f"\n\n{section}"
+            if wechat and not learning and expiry and expiry != "长期" and not cutoff(summary.splitlines(), date_context, title):
+                summary += f"\n\n申报截止日：{expiry}。"
+        if learning:
+            for anchor in article.select("a[href]"):
+                if re.fullmatch(r"(?:点击|点此|立即|在线)?(?:报名|注册)(?:入口|链接)?", text_of(anchor)):
+                    if target := link(url, anchor.get("href")):
+                        agenda.append("报名链接：" + target)
+                        break
+            if agenda:
+                summary += "\n\n课程与报名信息：\n" + "\n".join(agenda[:12])
         names = [x.filename for x in originals[1:] if x.role == "policy_attachment"]
         hints = tuple(attachment_page_hints(url, lines, originals))
         contest_repost = bool(hints) and urlsplit(url).hostname in DIPA_HOSTS and any(
@@ -1631,10 +2023,26 @@ class PolicyCollector(NoticeCollector):
                   for a in article.select("a[data-miniprogram-path]") if a.get_text(strip=True)]
         if any("扫码下载附件" in line for line in lines):
             names.append("见原文附件清单（二维码）")
+        verified = self.config.get("verified_attachments", {}).get(url)
+        if verified and verified["title"] == title:
+            files = {item.url: item for item in originals if item.role == "policy_attachment"}
+            for item in verified["files"]:
+                files[item["url"]] = Original("policy_attachment", item["url"], item["filename"],
+                                               expected_sha256=item["sha256"])
+            originals = (*[item for item in originals if item.role != "policy_attachment"],
+                         *files.values())
+            if (landing := verified.get("landing")) and not any(item.role == "attachment_hint" and item.url == landing
+                                                              for item in originals):
+                originals = (*originals, Original("attachment_hint", landing, "见附件发布页", fetchable=False))
+            names = [item.filename for item in files.values()]
 
         disputed = reprint and metadata.get("policy_title_conflict")
         key = f"policy-reprint-conflict:{url}" if disputed else url
         aliases = () if disputed else policy_aliases(url, title, lines, date_context)
+        if wechat and document and (canonical := document.select_one("head link[rel=canonical], head meta[property='og:url']")):
+            target = wechat_article_url(canonical.get("href") or canonical.get("content"), include_checksum=False)
+            if target and target not in aliases:
+                aliases = (*aliases, target)
         source_url = originals[0].url
         if source_url != url:
             aliases = (*aliases, source_url)
@@ -1651,7 +2059,8 @@ class PolicyCollector(NoticeCollector):
         elif contest_repost:
             source, state = "赛事平台转载 · " + source, "赛事转载，原文待核对"
         elif wechat:
-            source = "乐业普陀微信公众号"
+            source = account + WECHAT_ACCOUNT_SUFFIX
+            department = department or source
         if event and not expiry and article.get("data-registration-closed") == "true":
             state += " · " + OFFICIAL_REGISTRATION_CLOSED
         entry = Entry("policies", key, {
@@ -1665,8 +2074,17 @@ class PolicyCollector(NoticeCollector):
             "文件信息": f"{originals[0].filename}（HTML，{len(originals[0].content)} 字节）",
             "上传人": "公开来源采集", "状态": state,
         }, source_url, evidence_date=published, attachments=originals, aliases=aliases, policy_reprint=reprint or contest_repost)
-        if attachment_only and hasattr(self, "_document_pages"):
-            self._document_pages[url] = (raw, listing_date, metadata, entry)
+        date_attachment = (not document_text and not expiry and len(lines) <= 25
+                           and re.search(r"申报|评选|报名|参赛|征集", title)
+                           and any(is_policy_document(item.filename, title) for item in originals[1:]))
+        if not document_text:
+            entry = replace(entry, policy_evidence=extraction_evidence(date_lines if learning else lines,
+                            entry.values, date_context, "服务云转载" if reprint else originals[0].filename))
+            if advertised_deadline:
+                entry.policy_evidence["申报截止时间"] = {"值": expiry, "来源": originals[0].filename,
+                                                       "原句": "官网报名时间：" + advertised_deadline}
+        if (attachment_only or date_attachment) and hasattr(self, "_document_pages"):
+            self._document_pages[url] = (raw, listing_date, metadata, entry, attachment_only)
         if not document_text and not (attachment_only or pointer_only) and attachment and hasattr(self, "_requirement_pages"):
             self._requirement_pages[url] = (entry, attachment, note)
         yield entry

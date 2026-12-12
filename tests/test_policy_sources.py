@@ -220,6 +220,19 @@ class PolicySources(TestCase):
             self.assertEqual(browser.fetch_html(url), page.content.return_value)
         check.assert_not_called()
 
+    def test_wechat_browser_accepts_tracking_changes_and_rejects_other_articles(self):
+        browser = JSBrowser({"max_response_bytes": 4096}, wait_ms=0)
+        url = "https://mp.weixin.qq.com/s?__biz=account&mid=1234&idx=1&sn=check"
+        page = Mock(content=Mock(return_value="<article>公开通知</article>"))
+        page.goto.return_value = SimpleNamespace(ok=True)
+        browser._context = Mock(new_page=Mock(return_value=page))
+        with patch.object(browser, "_ensure_open"):
+            page.url = "https://mp.weixin.qq.com/s?mid=1234&sn=check&idx=1&__biz=account&chksm=token&from=timeline"
+            self.assertEqual(browser.fetch_html(url), page.content.return_value)
+            page.url = page.url.replace("mid=1234", "mid=5678")
+            with self.assertRaisesRegex(ValueError, "其他地址"):
+                browser.fetch_html(url)
+
     def test_startup_browser_waits_for_public_details_after_login_callback(self):
         browser = JSBrowser({"max_response_bytes": 4096}, wait_ms=0)
         url = startup_sh.SITE + "/cyds/competition/zhangjiang-cup-silicon-photonics?year=2026"
@@ -374,6 +387,7 @@ class PolicySources(TestCase):
                '<p>申请截止时间：2040年4月30日。</p><a href="/forms/template.pdf">申报表</a></div>')
         entry, = self.collector.entries(url, raw.encode(), "")
         self.assertEqual(entry.values["来源"], "乐业普陀微信公众号")
+        self.assertEqual(entry.values["发布部门"], "乐业普陀微信公众号")
         self.assertEqual(entry.values["政策发布时间"], "2040-04-01")
         self.assertEqual(entry.values["申报截止时间"], "2040-04-30")
         self.assertEqual(entry.attachments[1].filename, "申报表.pdf")
@@ -381,6 +395,90 @@ class PolicySources(TestCase):
             list(self.collector.entries(url, raw.replace("乐业普陀", "另一个账号").encode(), ""))
         result = raw.replace("普陀区创业场地补贴申请通知", "喜报｜上海市级重点创业孵化载体名单出炉")
         self.assertEqual(list(self.collector.entries(url, result.encode(), "")), [])
+
+    def test_wechat_notice_extracts_latest_submission_day_and_signed_issuer(self):
+        url = "https://mp.weixin.qq.com/s/subsidy-deadline"
+        title = "关于普陀区有关就业补贴申报截止时间的通知"
+        raw = (f'<meta charset="utf-8"><h1 id="activity-name">{title}</h1>'
+               '<a id="js_name">乐业普陀</a><em id="publish_time">2026年12月11日</em><div id="js_content">'
+               '<p>按照原有就业促进规定，现将本次补贴申报截止时间及办理事项通知如下。</p>'
+               '<p>三、上述补贴应在各项目规定的申报期限内提出申请，最迟不得晚于2026年12月31日（含当日）'
+               '提交完整、符合要求的申请材料并完成补正。</p>'
+               '<p>普陀区就业促进中心</p><p>2026年11月10日</p><p>咨询电话：12345</p></div>').encode()
+        entry, = self.collector.entries(url, raw, "", metadata={"manual_wechat": True})
+        self.assertEqual(entry.values["政策发布时间"], "2026-12-11")
+        self.assertEqual(entry.values["申报截止时间"], "2026-12-31")
+        self.assertEqual(entry.values["发布部门"], "普陀区就业促进中心")
+        self.assertEqual(entry.values["来源"], "乐业普陀微信公众号")
+        self.assertIn("最迟不得晚于", entry.policy_evidence["申报截止时间"]["原句"])
+        self.assertIn("2026-12-31", entry.values["政策摘要"])
+
+    def test_wechat_results_and_consultation_ads_are_skipped_before_archive(self):
+        cases = (("公示 | 普陀区高技能人才培训补贴", "经审核，现对补贴个人予以公示，接受社会监督。"),
+                 ("公示｜见习实践补贴公示名单", "现将补贴名单予以公示，接受社会监督。"),
+                 ("创业指导专家“面对面”诚邀各位创业者报名！", "将组织开展国际志愿者日活动，欢迎报名。"))
+        for title, body in cases:
+            with self.subTest(title=title):
+                raw = (f'<meta charset="utf-8"><h1 id="activity-name">{title}</h1><a id="js_name">乐业普陀</a>'
+                       f'<div id="js_content"><p>{body}</p></div>').encode()
+                self.assertEqual(list(self.collector.entries("https://mp.weixin.qq.com/s/article", raw, "",
+                                                            metadata={"manual_wechat": True})), [])
+
+    def test_learning_notice_links_are_discovered_in_configured_official_listings(self):
+        url = "https://www.shpt.gov.cn/bm-ms/index.html"
+        listing = next(item for item in self.config["listings"] if item["url"] == url)
+        page = BeautifulSoup(
+            '<a href="/bm-ms/202612/001.html">科技成果转化实务讲座</a>'
+            '<a href="/bm-ms/202612/002.html">第六期公益课开课通知</a>'
+            '<a href="/bm-ms/202612/003.html">活动回顾｜创业讲堂</a>'
+            '<a href="/bm-ms/202612/004.html">市级招聘会公告</a>'
+            '<a href="https://other.example/bm-ms/202612/006.html">创业公开课</a>', "lxml")
+        links = list(self.collector.listing_links(url, page, listing))
+        self.assertEqual([target for target, _ in links], [
+            "https://www.shpt.gov.cn/bm-ms/202612/001.html", "https://www.shpt.gov.cn/bm-ms/202612/002.html",
+        ])
+        course = ('<meta charset="utf-8"><h1>第六期公益课开课通知</h1><article>'
+                  '<p>本期公益课主题为科技创业与成果转化。欢迎有意创业的学生参加并与主讲人交流。</p>'
+                  '<p>课程安排</p><p>时 间</p><p>2026年12月23日。</p><p>地 点</p><p>科技园报告厅。</p></article>')
+        entry, = self.collector.entries(links[-1][0], course.encode(), "2026-12-01")
+        self.assertEqual(entry.values["政策类型"], "创业创新活动")
+        self.assertFalse(entry.values["申报截止时间"])
+        self.assertIn("科技园报告厅", entry.values["政策摘要"])
+        unrelated = course.replace("科技创业与成果转化。欢迎有意创业的学生参加", "日常运动与健康。欢迎学生参加")
+        self.assertEqual(list(self.collector.entries(links[-1][0], unrelated.encode(), "2026-12-01")), [])
+
+    def test_course_catalogs_and_past_training_reports_do_not_become_learning_activities(self):
+        url = "https://www.shpt.gov.cn/bm-ms/202612/011.html"
+        catalog = ("关于征集上海中青年工程师创新创业大赛专题讲座课程和专业指导基地的通知",
+                   "<p>请各单位推荐课程目录与指导基地，作为后续培育资源。</p>")
+        report = ("科技园举办创业实务专题培训", "<p>日前，科技园举办创业实务培训，活动共有多家企业参加。</p>")
+        for title, body in (catalog, report):
+            with self.subTest(title=title):
+                raw = f'<meta charset="utf-8"><h1>{title}</h1><article>{body}</article>'.encode()
+                entries = list(self.collector.entries(url, raw, "2026-12-01"))
+                self.assertFalse(any(row.values["政策类型"] == "创业创新活动" for row in entries))
+
+    def test_wechat_learning_uses_explicit_registration_and_preserves_the_original(self):
+        url = "https://mp.weixin.qq.com/s/venture-class"
+        title = "创业扶持政策宣讲会暨实战课程报名"
+        raw = (f'<meta charset="utf-8"><h1 id="activity-name">{title}</h1><a id="js_name">乐业普陀</a>'
+               '<div id="js_content"><p>本期活动面向在校大学生和早期创业团队，围绕市场验证及创业支持方案开展线下分享。</p>'
+               '<p>报名时间：</p><p>2026年12月10日至12月18日。</p><p>课程时间：2026年12月21日。</p>'
+               '<p>课程地点：大学科技园。</p><p>主讲人：李老师。</p>'
+               '<p><a href="https://[invalid">点击报名</a></p>'
+               '<p><a href="https://kjy.ecnu.edu.cn/registration">点击报名</a></p>'
+               '<a href="/courses/outline.pdf">课程大纲</a></div>').encode()
+        for metadata in (None, {"manual_wechat": True}):
+            with self.subTest(metadata=metadata):
+                entry, = self.collector.entries(url, raw, "2026-12-02", metadata=metadata)
+                self.assertEqual(entry.values["政策类型"], "创业创新活动")
+                self.assertEqual(entry.values["申报开始时间"], "2026-12-10")
+                self.assertEqual(entry.values["申报截止时间"], "2026-12-18")
+                self.assertIsNone(entry.values["政策有效性"])
+                for expected in ("2026年12月21日", "大学科技园", "李老师", "https://kjy.ecnu.edu.cn/registration"):
+                    self.assertIn(expected, entry.values["政策摘要"])
+                self.assertEqual(entry.attachments[0].content, raw)
+                self.assertEqual(entry.attachments[1].filename, "课程大纲.pdf")
 
     def test_government_articles_from_2030_and_later_are_discovered(self):
         html = ('<ul><li><a href="/20300301/policy.html">2030年科技项目申报通知</a><span>2030-03-01</span></li>'

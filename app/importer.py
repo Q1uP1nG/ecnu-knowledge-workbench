@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, records
 from .export import FACULTY_UNIT_COLUMN, GROUPS, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
-from .schema import APPLICATION_STATUS, DATES, RESEARCH, SPECS, clean_values
+from .schema import POLICY_CALCULATED, DATES, RESEARCH, SPECS, clean_values
 from .store import Conflict, doi_key, find_patent, unit_links, write_record
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -158,7 +158,7 @@ def parse_workbook(payload, errors, ignored_columns=None):
                 has_data = False
                 for index, cell in enumerate(cells):
                     field = headers[index] if index < len(headers) else ""
-                    if kind == "policies" and field == APPLICATION_STATUS:
+                    if kind == "policies" and field in POLICY_CALCULATED:
                         continue
                     if field is None or cell.value is None or isinstance(cell.value, str) and not cell.value.strip():
                         continue

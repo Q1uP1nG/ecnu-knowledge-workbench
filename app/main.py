@@ -31,11 +31,12 @@ from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enable
 from .paper_faculty import (change_relation, clear_relation_override, mark_related_candidates, related_records,
                             relation_evidence)
 from .paper_enrichment import PaperEnrichmentTask
+from .policy_identity import WECHAT_PASTE_LIMIT
 from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
 from .schema import REVIEW, SPECS, catalog
 from .store import (Conflict, batch_review, delete_record, descendants, list_records, list_tombstones, local_date,
-                    paper_core_problem_conditions, record_view, research_platform_units, restore_tombstone, save_record, unit_links,
+                    paper_core_problem_conditions, policy_archive_status, record_view, research_platform_units, restore_tombstone, save_record, unit_links,
                     unit_record_counts, units)
 
 STATIC = ROOT / "app" / "static"
@@ -146,6 +147,7 @@ class RunForm(BaseModel):
     unlimited: bool = False
     unit_ids: list[int] = Field(default_factory=list)
     replay_cache: bool = False
+    wechat_links: str | None = Field(default=None, max_length=WECHAT_PASTE_LIMIT)
 
 
 class BulkReviewForm(BaseModel):
@@ -439,6 +441,10 @@ def create_app(db_path=None):
             raise NotFound("采集源不存在")
         if form.mode not in {"incremental", "full"}:
             raise ValueError("采集模式无效")
+        if form.wechat_links is not None:
+            if source_id != "shanghai_policies" or form.replay_cache or form.unit_ids or form.unlimited or form.mode != "incremental":
+                raise ValueError("微信链接须通过扶持政策的批量导入单独提交")
+            return {"id": app.state.scheduler.enqueue(source_id, "wechat", overrides={"wechat_links": form.wechat_links})}
         options = {"unit_ids": form.unit_ids} if form.unit_ids else {}
         nodes = units(app.state.db)
         known = {row["id"] for row in nodes}
@@ -525,7 +531,10 @@ def create_app(db_path=None):
         ensure_kind(kind)
         table = records[kind]
         with app.state.db.engine.connect() as conn:
-            row = conn.execute(select(table).where(table.c.id == record_id)).mappings().one_or_none()
+            query = select(table).where(table.c.id == record_id)
+            if kind == "policies":
+                query = policy_archive_status(query)
+            row = conn.execute(query).mappings().one_or_none()
             if row is None:
                 raise NotFound("记录不存在")
             return unit_links(conn, [dict(row)])[0] if kind == "papers" else record_view(kind, row)

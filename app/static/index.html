@@ -6,7 +6,7 @@
   <title>华东师大科技园｜知识库工作台</title>
   <link rel="stylesheet" href="/static/style.css?v=audit-fixes">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=application-status"></script>
+  <script type="module" src="/static/workbench.js?v=wechat-import"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -310,6 +310,9 @@
                 <span v-else class="muted-dash">暂无运行记录</span>
                 <div class="plan-actions">
                   <button class="button plan-run" @click="startRun(source.id)" :disabled="isRunning(source.id)">{{ isRunning(source.id) ? '采集中' : '立即增量采集' }}</button>
+                  <button v-if="source.id === 'shanghai_policies'" type="button" class="text-button"
+                          :aria-expanded="showWechatImport" aria-controls="wechat-import"
+                          @click="showWechatImport = !showWechatImport">导入微信链接</button>
                   <button type="button" class="text-button plan-more-toggle" :aria-expanded="expandedSource === source.id"
                           :aria-controls="'plan-more-' + source.id" :aria-label="source.label + '高级设置与同步详情'"
                           @click="expandedSource = expandedSource === source.id ? null : source.id">
@@ -317,6 +320,18 @@
                   </button>
                 </div>
               </div>
+              <form v-if="source.id === 'shanghai_policies' && showWechatImport" id="wechat-import"
+                    class="plan-editor" @submit.prevent="importWechatLinks">
+                <label class="form-field" for="wechat-links">公开微信文章链接</label>
+                <p id="wechat-import-help">粘贴微信「复制链接」得到的地址，每行一条，一次最多 50 条。</p>
+                <div class="form-field">
+                  <textarea id="wechat-links" v-model="wechatLinks" rows="5" maxlength="60000" required
+                            aria-describedby="wechat-import-help" :disabled="isRunning(source.id)"></textarea>
+                </div>
+                <div class="actions">
+                  <button class="button primary" :disabled="isRunning(source.id) || !wechatLinks.trim()">导入并采集</button>
+                </div>
+              </form>
               <form v-if="sourceDrafts[source.id]" class="plan-editor" @submit.prevent="savePlan(source, source.enabled, true)">
                 <label class="inline-field">运行频率
                   <select v-model="sourceDrafts[source.id].frequency" :disabled="sourceSaving[source.id]">
@@ -360,7 +375,7 @@
           </section>
           <section class="panel log-panel">
             <div class="panel-head"><div><h2>任务日志 <span v-if="runInfo" class="run-id">#{{ runInfo.id }}</span></h2>
-              <p v-if="runInfo">{{ runInfo.mode === 'full' ? '全量' : '增量' }} · <span class="badge" :class="runStatus(runInfo).tone">{{ runStatus(runInfo).label }}</span><span v-if="runInfo.elapsed_ms != null"> · {{ (runInfo.elapsed_ms / 1000).toFixed(1) }} 秒</span></p>
+              <p v-if="runInfo">{{ runInfo.mode === 'wechat' ? '微信链接导入' : runInfo.mode === 'full' ? '全量' : '增量' }} · <span class="badge" :class="runStatus(runInfo).tone">{{ runStatus(runInfo).label }}</span><span v-if="runInfo.elapsed_ms != null"> · {{ (runInfo.elapsed_ms / 1000).toFixed(1) }} 秒</span></p>
             </div><button v-if="runInfo?.status === 'running'" class="button danger-outline" :disabled="runInfo.cancel_requested_at" @click="cancelRun">{{ runInfo.cancel_requested_at ? '正在中止…' : '中止任务' }}</button></div>
             <div v-if="runInfo" class="run-counts">
               <span class="count-chip">新增 <b class="tabular-nums">{{ runInfo.inserted }}</b></span>
@@ -678,6 +693,8 @@
             </div>
             <dl class="read-grid">
               <div v-if="editKind === 'policies'"><dt>申报状态</dt><dd>{{ original.values['申报状态'] }}</dd></div>
+              <div v-if="editKind === 'policies' && original.values['待确认原因']"><dt>待确认原因</dt><dd>{{ original.values['待确认原因'] }}</dd></div>
+              <div v-if="editKind === 'policies' && original.values['关键字段提取依据']"><dt>关键字段提取依据</dt><dd style="white-space: pre-line">{{ original.values['关键字段提取依据'] }}</dd></div>
               <div v-for="field in detailFields" :key="field.name"
                    :class="{ wide: field.wide, 'paper-core-problem': field.paperFocus && field.name === '解决的核心问题' }">
                 <dt>{{ field.name }} <em v-if="isFieldLocked(field.name)" class="field-lock" title="重新采集时保留此值">已人工保护</em></dt>

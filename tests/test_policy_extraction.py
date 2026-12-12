@@ -8,8 +8,9 @@ from unittest.mock import Mock, patch
 
 from sqlalchemy import select
 
-from app.collectors.policies import PolicyCollector, cutoff, extract_fund_tags
+from app.collectors.policies import PolicyCollector, cutoff, extract_fund_tags, ocr_application_window
 from app.db import Database, digest, now, records, snapshots
+from app.policy_ocr import OCRResult
 from app.store import Entry, upsert_entry
 
 
@@ -33,6 +34,43 @@ class PolicyExtraction(unittest.TestCase):
                 row, = self.entries(title, "<p>具体申报日期及支持措施另行通知。</p>")
                 self.assertFalse(row.values["申报截止时间"])
                 self.assertIsNone(row.values["政策有效性"])
+
+    def test_standalone_application_periods_and_submission_windows(self):
+        for lines, expected in (
+            (["三、申请时间", "即日起至2025年2月28日", "四、申请流程"], "2025-02-28"),
+            (["资料提交时间：2026年10月9日至10月24日。", "面试答辩时间：2025年10月27日至10月30日。"], "2026-10-24"),
+            (["1.单位注册（即日起至2026年7月20日）", "2.个人填写、单位审核推荐（2026年7月11日—7月31日）"], "2026-07-31"),
+            (["线上申报受理时限为本指南发布日至2026年9月30日，逾期不予受理。", "受理时间与地址：2026年10月8日至2026年10月10日。"], "2026-09-30"),
+            (["（二）网上申报时间", "8月25日10:00- 9月8日16:00；"], "2025-09-08"),
+            (["申报时间", "以报名系统为准。"], ""),
+            (["报名时间", "2026年5月中旬"], ""),
+            (["本届大赛报名截止日之间", "2020年12月31日（含）之间"], ""),
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(cutoff(lines, "2025-01-03", "项目申报通知"), expected)
+
+    def test_split_contest_headline_can_supply_the_deadline(self):
+        row, = self.entries("静安 | 即日起至5月31日第六届创新创业大赛静安赛区选拔赛开始报名啦",
+                            "<p>即日起至5月31日</p><p>第六届创新创业大赛</p><p>静安赛区选拔赛</p><p>开始报名啦</p>",
+                            published="2026-04-14")
+        self.assertEqual(row.values["申报截止时间"], "2026-05-31")
+
+    def test_explicit_year_round_project_collection(self):
+        self.assertEqual(cutoff(["本项目常年开展多渠道项目征集。"], "2026-11-11", "项目申报通知"), "长期")
+
+    def test_early_submission_deadline_is_preserved_in_republished_call_for_topics(self):
+        lines = ["如何参与出题？", "即日起至2026年2月9日，填写《榜单选题申报表》并发送至组委会。",
+                 "揭榜：4月底前，揭榜团队向组委会提交报名申请。"]
+        self.assertEqual(cutoff(lines, "2026-03-17", "榜题征集正式开启"), "2026-02-09")
+
+    def test_ocr_windows_require_credible_date_and_schedule_context(self):
+        lines = ("赛程安排", "项目征集", "书面评审", "即日起至5月31日", "6月上旬", "杂字",
+                 "本届大赛报名截止日之间", "2020年12月31日（含）之间")
+        scores = (0.99, 0.99, 0.99, 0.99, 0.99, 0.31, 0.99, 0.99)
+        for confidence, expected in ((0.99, "2026-05-31"), (0.62, "")):
+            modified = (*scores[:3], confidence, *scores[4:])
+            result = OCRResult(lines, 0.98, 0.31, modified)
+            self.assertEqual(ocr_application_window([("海报", result)], "2026-04-14", 0.8), ("", expected))
 
     def test_application_start_has_explicit_evidence_and_matches_the_cutoff(self):
         cases = (

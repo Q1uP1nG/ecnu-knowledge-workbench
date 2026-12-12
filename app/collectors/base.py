@@ -42,7 +42,10 @@ def preferred(soup, selectors):
 def link(base, value, host=None):
     if not value:
         return ""
-    target = urlsplit(urljoin(base, value))
+    try:
+        target = urlsplit(urljoin(base, value))
+    except ValueError:
+        return ""
     if target.scheme not in {"http", "https"} or not target.hostname or target.username or target.password:
         return ""
     if host and target.hostname != host:

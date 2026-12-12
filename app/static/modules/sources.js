@@ -18,6 +18,7 @@ export default {
     return {
       sources: [], sourcesReady: false, sourceTab: "plan", sourceDrafts: {}, sourceSaving: {}, sourceErrors: {},
       expandedSource: null,
+      wechatLinks: "", showWechatImport: false,
       sourceRevision: 0, sourceRunFilter: "", runs: [], activeRun: null, runInfo: null, runLogs: [], polling: false,
       runLogLevel: "", runLogHasOlder: false, runLogHistory: false, runLogLoading: false, runLogRequest: 0,
       startingSources: [], weekdays,
@@ -211,14 +212,24 @@ export default {
         this.showNotice("已请求中止任务");
       } catch (err) { this.error = err.message; }
     },
-    async startRun(id, mode = "incremental", unlimited = false, unitIDs = [], replay = false) {
+    async importWechatLinks() {
+      if (this.wechatLinks.trim()) {
+        await this.startRun("shanghai_policies", "incremental", false, [], false, this.wechatLinks);
+      }
+    },
+    async startRun(id, mode = "incremental", unlimited = false, unitIDs = [], replay = false, wechatLinks = null) {
       if (this.isRunning(id)) return;
       this.startingSources.push(id);
       try {
-        const result = await api("sources/" + id + "/run", "POST", { mode, unlimited, unit_ids: unitIDs, replay_cache: replay });
+        const options = wechatLinks === null ? { mode, unlimited, unit_ids: unitIDs, replay_cache: replay } : { wechat_links: wechatLinks };
+        const result = await api("sources/" + id + "/run", "POST", options);
+        if (wechatLinks !== null) {
+          this.wechatLinks = "";
+          this.showWechatImport = false;
+        }
         if (this.modal) this.$refs.dialog.close();
         await this.openRun(result.id);
-        this.showNotice("采集任务已启动");
+        this.showNotice(wechatLinks === null ? "采集任务已启动" : "微信文章导入任务已启动");
       } catch (err) {
         if (this.modal) this.modalError = err.message;
         else this.error = err.message;

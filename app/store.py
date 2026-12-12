@@ -16,7 +16,9 @@ from .errors import NotFound
 from .paper_authors import (AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates, linked_author_names,
                             remember_source_authors)
 from .patent_identity import patent_key, patent_lookup_keys
-from .schema import APPLICATION_STATUS, OFFICIAL_REGISTRATION_CLOSED, REVIEW, SPECS, clean_values
+from .policy_identity import WECHAT_ACCOUNT_SUFFIX, wechat_article_url
+from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
+                     POLICY_EVIDENCE, REVIEW, SPECS, clean_values)
 
 
 class Conflict(ValueError):
@@ -41,6 +43,7 @@ class Entry:
     faculty_roster: bool = False
     policy_document_update: bool = False
     policy_reprint: bool = False
+    policy_evidence: dict | None = None
 
 
 FACULTY_DETAIL_FIELDS = ("职称", "研究方向详述", "研究方向关键词", "代表性成果", "联系邮箱")
@@ -132,11 +135,30 @@ def local_date():
     return datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 
 
+def policy_attachment_missing(record_id):
+    return select(attachments.c.id).where(attachments.c.kind == "policies",
+        attachments.c.record_id == record_id, attachments.c.role == "policy_attachment",
+        attachments.c.fetch_status.in_(("link_only", "failed"))).exists()
+
+
+def policy_archive_status(query):
+    return query.add_columns(policy_attachment_missing(records["policies"].c.id).label("missing_policy_attachment"))
+
+
 def record_view(kind, row, *, as_of=None):
     result = dict(row)
     if kind != "policies":
         return result
-    values = result["values"]
+    values = dict(result["values"])
+    source = values.get("来源")
+    locked = result.get("locked_fields") or ()
+    if (not values.get("发布部门") and "发布部门" not in locked
+            and isinstance(source, str) and source.endswith(WECHAT_ACCOUNT_SUFFIX)
+            and len(source) > len(WECHAT_ACCOUNT_SUFFIX) and wechat_article_url(result.get("source_url"))):
+        values["发布部门"] = source
+    evidence = values.pop("_policy_evidence", {})
+    missing = result.pop("missing_policy_attachment", False)
+    reason = ""
     start = values.get("申报开始时间")
     deadline = values.get("申报截止时间")
     today = as_of or local_date()
@@ -146,9 +168,11 @@ def record_view(kind, row, *, as_of=None):
         if deadline and deadline != "长期" and date.fromisoformat(deadline).isoformat() != deadline:
             raise ValueError
         if start and deadline and deadline != "长期" and start > deadline:
+            reason = "申报开始日晚于截止日，两项日期冲突"
             raise ValueError
     except (ValueError, TypeError):
         status = "待确认"
+        reason = reason or "申报日期格式无效"
     else:
         if start and today < start:
             status = "未开始"
@@ -157,11 +181,31 @@ def record_view(kind, row, *, as_of=None):
         elif not deadline:
             collection_status = str(values.get("状态") or "").split(" · ")
             status = "已截止" if OFFICIAL_REGISTRATION_CLOSED in collection_status else "待确认"
+            if status == "待确认":
+                if "OCR申报日期冲突" in collection_status:
+                    reason = "OCR 识别出多个不同的申报截止日，需核对原文"
+                elif missing or re.search(r"见原发布页附件|（(?:二维码|小程序)）", values.get("政策附件") or ""):
+                    reason = "附件或附件入口待核对，尚未确认截止日"
+                elif "原文待核对" in (values.get("状态") or ""):
+                    reason = "转载内容缺少可确认的截止日，原发布页待核对"
+                elif any(word in (values.get("状态") or "") for word in ("待补全文", "OCR待核对")):
+                    reason = "正文尚待补全或 OCR 核对，尚未确认截止日"
+                elif start:
+                    reason = "已取得申报开始日，尚未提取到截止日"
+                elif re.search(r"(?:申报|报名|受理)(?:时间|期限|安排).{0,12}(?:另行通知|另行公布|以.{0,10}通知为准)",
+                               values.get("政策摘要") or ""):
+                    reason = "原文说明申报时间另行公布或以单独通知为准"
+                elif re.search(r"管理办法|实施意见|行动方案|实施细则|若干措施", values.get("政策名称") or ""):
+                    reason = "办法、意见或方案中尚未提取到具体申报批次的截止日"
+                else:
+                    reason = "现有记录未提取到明确的申报截止日"
         elif today > deadline:
             status = "已截止"
         else:
             status = "申报中" if start else "未截止"
-    return result | {"values": values | {APPLICATION_STATUS: status}}
+    quotes = [f"{field}｜{item['来源']}｜{item['原句']}" for field, item in evidence.items()
+              if values.get(field) == item["值"] and field not in locked]
+    return result | {"values": values | {APPLICATION_STATUS: status, PENDING_REASON: reason, POLICY_EVIDENCE: "\n".join(quotes)}}
 
 
 def next_code(conn, kind):
@@ -289,6 +333,15 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
     elif entry.kind == "policies":
         ids = set(conn.scalars(select(policy_keys.c.record_id).where(policy_keys.c.key.in_(lookup))))
         ids.update(conn.scalars(select(table.c.id).where(table.c.unique_key.in_(lookup))))
+        if not found and entry.policy_reprint and entry.url.startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="):
+            disputed_key = f"policy-reprint-conflict:{entry.url}"
+            alternate_key = {entry.url: disputed_key, disputed_key: entry.url}.get(entry.key)
+            if alternate_key and values.get("政策摘要"):
+                prior = conn.execute(select(table.c.id, table.c["values"]).where(
+                    table.c.unique_key == alternate_key, table.c.source_url == entry.url,
+                    table.c.evidence_date == entry.evidence_date)).mappings().one_or_none()
+                if prior and all(prior["values"].get(field) == values.get(field) for field in ("政策名称", "政策摘要")):
+                    ids.add(prior["id"])
         if len(ids) > 1:
             if entry.policy_document_update and found and found["id"] in ids:
                 ids = {found["id"]}
@@ -352,12 +405,25 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         if preserve_policy_original:
             values = {key: value for key, value in values.items() if not previous.get(key)}
             deadline = previous.get("申报截止时间") or ""
-            if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", deadline) and deadline < local_date():
+            if previous.get("政策类型") == LEARNING_ACTIVITY:
+                values.pop("政策有效性", None)
+            elif re.fullmatch(r"20\d{2}-\d{2}-\d{2}", deadline) and deadline < local_date():
                 values["政策有效性"] = "结束"
         elif found and entry.url != found["source_url"] and not (previous_is_reprint and not entry.policy_reprint):
             values = {key: value for key, value in values.items() if value or not previous.get(key)}
         values["上传时间"] = previous.get("上传时间") or (found["created_at"][:10] if found else local_date())
     source_url, org_id, evidence_date = entry.url, entry.org_id, entry.evidence_date
+    if entry.kind == "policies" and entry.policy_evidence is not None:
+        evidence = dict(previous.get("_policy_evidence", {}))
+        for field in ("申报截止时间", "政策有效性", "资助金额/力度"):
+            if field in values and field not in (found["locked_fields"] if found else ()):
+                evidence.pop(field, None)
+                item = entry.policy_evidence.get(field)
+                if item and item["值"] == values[field]:
+                    evidence[field] = item
+        if evidence or "_policy_evidence" in previous:
+            values["_policy_evidence"] = evidence
+            fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids), entry.evidence_date])
     if preserve_policy_original:
         source_url, evidence_date = found["source_url"], found["evidence_date"]
         fingerprint = digest([found["values"] | values, source_url, entry.org_id, sorted(entry.org_ids), evidence_date])
@@ -470,7 +536,10 @@ def unit_links(conn, rows):
 
 def save_record(db, kind, record_id, body):
     with db.write() as conn:
-        return write_record(conn, kind, record_id, body)
+        row = write_record(conn, kind, record_id, body)
+        if kind == "policies":
+            row["missing_policy_attachment"] = conn.scalar(select(policy_attachment_missing(row["id"])))
+        return row
 
 
 def write_record(conn, kind, record_id, body, *, import_key=None):
@@ -534,6 +603,9 @@ def write_record(conn, kind, record_id, body, *, import_key=None):
         merged[spec.code] = code
     locked = set(found["locked_fields"] if found else ())
     locked.update(key for key in values if merged.get(key) != old.get(key))
+    if kind == "policies" and found and "发布部门" in values and not values["发布部门"]:
+        if record_view(kind, found)["values"].get("发布部门"):
+            locked.add("发布部门")
     if found:
         if found["source_url"] != source_url:
             locked.add("@source_url")
@@ -822,6 +894,8 @@ def list_records(db, kind, *, query="", review=None, unit_id=None, limit=25, off
             filters.append(older)
         total = conn.scalar(select(func.count()).select_from(table).where(*filters))
         query = select(table).where(*filters).order_by(*order).offset(offset).limit(limit)
+        if kind == "policies":
+            query = policy_archive_status(query)
         as_of = local_date() if kind == "policies" else None
         rows = [record_view(kind, row, as_of=as_of) for row in conn.execute(query).mappings()]
         result = {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}

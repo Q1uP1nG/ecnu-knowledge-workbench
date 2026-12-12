@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..network import NetworkBoundary, checked_addresses, private_networks_for
+from ..policy_identity import wechat_article_url
 
 PUBLIC_ASSETS = {
     "mp.weixin.qq.com": {"res.wx.qq.com", "res2.wx.qq.com", "mmbiz.qpic.cn", "mmbiz.qlogo.cn"},
@@ -21,6 +22,10 @@ STARTUP_SIGN_IN_PATHS = {
 
 class StartupReturnError(ValueError):
     """The startup site did not return from its sign-in redirect."""
+
+
+class DetailAddressMismatch(ValueError):
+    """The browser finished on a different page."""
 
 
 def _require_playwright():
@@ -133,6 +138,8 @@ class JSBrowser:
             def requested_page(target):
                 if not allowed_url(target, origin, sites):
                     return False
+                if article := wechat_article_url(url, include_checksum=False):
+                    return wechat_article_url(target, include_checksum=False) == article
                 final = urlsplit(target)
                 return final.path.rstrip("/") == origin.path.rstrip("/") and final.query == origin.query
 
@@ -145,7 +152,7 @@ class JSBrowser:
                 except Exception as exc:
                     raise StartupReturnError("浏览器等待赛事官网返回原详情页失败") from exc
             if not requested_page(page.url):
-                raise ValueError("浏览器详情页返回了其他地址")
+                raise DetailAddressMismatch("浏览器详情页返回了其他地址")
             try:
                 html = page.content()
             except Exception as exc:

@@ -547,6 +547,36 @@ test("school progress links open the matching library filters", async () => {
   ]);
 });
 
+test("wechat link import submits a batch once and retains the paste if the request fails", async () => {
+  const state = makeWorkbench("policies");
+  let resolveRequest;
+  const paste = "https://mp.weixin.qq.com/s/first\nhttps://mp.weixin.qq.com/s/second";
+  const requests = [];
+  const opened = [];
+  state.openRun = async id => { opened.push(id); };
+  state.showWechatImport = true;
+  state.wechatLinks = paste;
+  globalThis.fetch = async (url, init) => {
+    requests.push([url, JSON.parse(init.body)]);
+    return new Promise(resolve => { resolveRequest = resolve; });
+  };
+
+  const first = state.importWechatLinks();
+  await state.importWechatLinks();
+  assert.deepEqual(requests, [["/api/sources/shanghai_policies/run", { wechat_links: paste }]]);
+  resolveRequest(Response.json({ detail: "此来源正在采集" }, { status: 409 }));
+  await first;
+  assert.equal(state.wechatLinks, paste);
+  assert.equal(state.showWechatImport, true);
+
+  const second = state.importWechatLinks();
+  resolveRequest(json({ id: 73 }));
+  await second;
+  assert.deepEqual(opened, [73]);
+  assert.equal(state.wechatLinks, "");
+  assert.equal(state.showWechatImport, false);
+});
+
 test("the three-second source poll preserves a saved plan and another open plan draft", async t => {
   const state = makeWorkbench();
   state.page = "sources";

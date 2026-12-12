@@ -1,5 +1,6 @@
 import csv
 import gzip
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -785,6 +786,65 @@ class FullLibrary(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             store_content(self.db, [b"%PDF-1.4\n%%EOF\n"], "application/pdf", expected_sha256="0" * 64)
         self.assertFalse((self.db.attachment_root / "blobs").exists())
+
+    def test_failed_page_refresh_preserves_last_available_archive(self):
+        context = SimpleNamespace(active=Mock(), log=Mock(), source_id=POLICY, options={})
+        url = "https://kjy.ecnu.edu.cn/notice.htm"
+        original = Original("page_html", url, "原文.html", b"<p>original</p>")
+        with self.db.write() as conn:
+            _, identifier = upsert_entry(conn, POLICY, Entry("policies", url, {"政策名称": "政策"}, url), return_id=True)
+        register_original(self.db, "policies", identifier, original, context)
+        self.db.config["attachments"]["max_bytes"] = 1
+        register_original(self.db, "policies", identifier, original, context)
+        with self.db.engine.connect() as conn:
+            row = conn.execute(select(attachments).where(attachments.c.record_id == identifier)).mappings().one()
+        self.assertEqual(row["fetch_status"], "downloaded")
+        self.assertEqual((self.db.attachment_root / row["relative_path"]).read_bytes(), original.content)
+        context.log.assert_called_once()
+
+    def test_missing_policy_file_has_a_retry_interval_and_explicit_retry(self):
+        context = SimpleNamespace(active=Mock(), log=Mock(), source_id=POLICY, options={"download_attachments": True})
+        url = "https://kjy.ecnu.edu.cn/notice.htm"
+        original = Original("policy_attachment", url + "/guide.pdf", "指南.pdf")
+        with self.db.write() as conn:
+            _, record_id = upsert_entry(conn, POLICY, Entry("policies", url, {"政策名称": "申报通知"}, url), return_id=True)
+        with patch("app.attachments.fetch_original", side_effect=ValueError("附件链接已失效（HTTP 404）")) as fetch:
+            for _ in range(2):
+                register_original(self.db, "policies", record_id, original, context)
+            fetch.assert_called_once()
+            with self.db.write() as conn:
+                conn.execute(update(attachments).values(fetched_at="2000-01-01T00:00:00+00:00"))
+            register_original(self.db, "policies", record_id, original, context)
+            context.options["download_cached_attachments"] = True
+            register_original(self.db, "policies", record_id, original, context)
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_reverified_attachment_keeps_old_bytes_without_marking_them_usable(self):
+        context = SimpleNamespace(active=Mock(), log=Mock(), source_id=POLICY, options={"download_attachments": True})
+        url = "https://kjy.ecnu.edu.cn/notice.htm"
+        attachment_url = "https://kjy.ecnu.edu.cn/guide.pdf"
+        data = b"%PDF-1.4\n% Old version\n%%EOF\n"
+        with self.db.write() as conn:
+            _, record_id = upsert_entry(conn, POLICY, Entry("policies", url, {"政策名称": "申报通知"}, url), return_id=True)
+        stored = store_content(self.db, [data], "application/pdf")
+        with patch("app.attachments.fetch_original", return_value=(stored, "指南.pdf")):
+            register_original(self.db, "policies", record_id, Original("policy_attachment", attachment_url, "指南.pdf"), context)
+        with patch("app.attachments.fetch_original", side_effect=ValueError("HTTP 404")):
+            register_original(self.db, "policies", record_id,
+                              Original("policy_attachment", attachment_url, "指南.pdf", expected_sha256="a" * 64), context)
+        with self.db.engine.connect() as conn:
+            row = conn.execute(select(attachments).where(attachments.c.record_id == record_id)).mappings().one()
+        self.assertEqual(row["fetch_status"], "failed")
+        self.assertEqual((self.db.attachment_root / row["relative_path"]).read_bytes(), data)
+
+    def test_download_repairs_damaged_content_addressed_copy(self):
+        data = b"%PDF-1.4\n%%EOF\n"
+        sha256 = hashlib.sha256(data).hexdigest()
+        item = store_content(self.db, [data], "application/pdf", expected_sha256=sha256)
+        path = self.db.attachment_root / item["relative_path"]
+        path.write_bytes(b"damaged")
+        store_content(self.db, [data], "application/pdf", expected_sha256=sha256)
+        self.assertEqual(path.read_bytes(), data)
 
     def test_faculty_research_keeps_source_paragraphs_and_punctuation(self):
         collector = self.collector(FacultyCollector, FACULTY)

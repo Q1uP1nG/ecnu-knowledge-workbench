@@ -11,7 +11,7 @@ from sqlalchemy import select
 from app.attachments import Original, store_content
 from app.collectors.base import FetchError
 from app.collectors.notices import NoticeCollector
-from app.collectors.policies import PolicyCollector, REPRINT_STATUS, policy_lines, policy_validity
+from app.collectors.policies import PolicyCollector, REPRINT_STATUS, WECHAT_IMPORT_TYPE, policy_lines, policy_validity
 from app.db import Database, attachments, policy_keys, records
 from app.policy_identity import policy_aliases
 from app.store import Entry, upsert_entry
@@ -199,6 +199,30 @@ class PolicyAudit(TestCase):
         self.assertEqual(row["source_url"], self.url)
         self.assertFalse(row["values"]["资助金额/力度"])
 
+    def test_same_cloud_copy_reuses_record_when_original_link_status_changes(self):
+        disputed, = self.cloud(raw=self.raw.replace(self.title.encode(), "另一份完全不同的政策通知".encode()))
+        fallback, = self.collector.cloud_entries(self.item, "application", replay_urls=set())
+        self.assertNotEqual(disputed.key, fallback.key)
+        with self.db.write() as conn:
+            _, record_id = upsert_entry(conn, "shanghai_policies", disputed, return_id=True)
+            result, reopened_id = upsert_entry(conn, "shanghai_policies", fallback, return_id=True)
+            self.assertNotEqual(result, "inserted")
+            self.assertEqual(record_id, reopened_id)
+            self.assertEqual(len(conn.execute(select(records["policies"].c.id)).all()), 1)
+
+    def test_reprint_does_not_set_policy_validity_for_expired_course(self):
+        course_url = "https://kjy.ecnu.edu.cn/course.htm"
+        common = {"政策名称": "创业课程报名通知", "政策类型": "创业创新活动", "申报截止时间": "2025-12-10"}
+        official = Entry("policies", course_url, common, course_url, aliases=("course",))
+        copy = Entry("policies", "course-copy", common | {"政策有效性": "结束"}, "https://shpolicy.ssme.sh.gov.cn/course",
+                     aliases=("course",), policy_reprint=True)
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", official)
+            upsert_entry(conn, "shanghai_policies", copy)
+            values = conn.scalar(select(records["policies"].c["values"]))
+            self.assertIsNone(values.get("政策有效性"))
+            self.assertEqual(values["申报截止时间"], "2025-12-10")
+
     def test_mismatched_title_without_a_cloud_identifier_is_rejected(self):
         with self.assertRaises(ValueError):
             self.cloud(raw=self.raw.replace(self.title.encode(), "另一份完全不同的政策通知".encode()), code=None)
@@ -215,6 +239,20 @@ class PolicyAudit(TestCase):
         self.assertIn("互联网+", entry.values["资助金额/力度"])
         self.assertEqual(entry.attachments[0].content, self.raw)
         self.assertTrue(all(not original.fetchable for original in entry.attachments))
+
+    def test_wechat_replay_uses_latest_page_with_manual_source_authorization(self):
+        url = "https://mp.weixin.qq.com/s/learning-notice"
+        raw = ('<meta charset="utf-8"><h1 id="activity-name">创业培训班开班通知</h1>'
+               '<a id="js_name">实验室公众号</a><div id="js_content"><p>报名截止时间：2031年1月20日。</p></div>').encode()
+        self.ctx.dry_run = False
+        self.ctx.active = Mock()
+        self.collector.snapshot(url, "manual", raw, WECHAT_IMPORT_TYPE, 200)
+        self.collector.snapshot(url, "latest", raw.replace("1月20日".encode(), "1月22日".encode()), "text/html", 200)
+        self.collector.replay()
+        self.ctx.emit.assert_called_once()
+        entry = self.ctx.emit.call_args.args[0]
+        self.assertEqual(entry.values["申报截止时间"], "2031-01-22")
+        self.assertEqual(entry.values["发布部门"], "实验室公众号微信公众号")
 
     def test_cloud_redirect_uses_final_attachment_base_on_collection_and_replay(self):
         final = "https://www.shpt.gov.cn/zhengwu/relocated/page.html"

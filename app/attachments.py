@@ -3,6 +3,7 @@ import os
 import re
 from contextlib import closing
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import unquote, urljoin, urlsplit
@@ -23,6 +24,7 @@ TYPES = {
 }
 IMAGE_TYPES = frozenset(value for value in TYPES.values() if value.startswith("image/"))
 DOCUMENT_SUFFIXES = frozenset(suffix for suffix, mime in TYPES.items() if mime not in IMAGE_TYPES)
+GONE_ERRORS = {status: f"附件链接已失效（HTTP {status}）" for status in (404, 410)}
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class Original:
     filename: str = ""
     content: bytes | None = None
     fetchable: bool = True
+    expected_sha256: str | None = None
 
 
 def clean_filename(value):
@@ -93,6 +96,21 @@ def check_signature(mime, prefix):
     return prefix.startswith((b"PK\x03\x04", b"PK\x05\x06"))
 
 
+def archive_matches(path, expected_sha256):
+    if path is None:
+        return False
+    if not expected_sha256:
+        return True
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest() == expected_sha256
+    except OSError:
+        return False
+
+
 def store_content(db, chunks, mime, *, html=False, expected_sha256=None):
     root = db.attachment_root
     root.mkdir(parents=True, exist_ok=True)
@@ -122,7 +140,7 @@ def store_content(db, chunks, mime, *, html=False, expected_sha256=None):
         relative = f"blobs/{digest[:2]}/{digest}"
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists():
+        if not target.exists() or (expected_sha256 and not archive_matches(target, expected_sha256)):
             os.replace(temp_path, target)
         return dict(relative_path=relative, size_bytes=size, sha256=digest, mime_type=mime, fetched_at=now())
     finally:
@@ -148,15 +166,21 @@ def register_original(db, kind, record_id, original, context, *, created_at=None
             attachments.c.record_id == record_id, attachments.c.identity == identity)).mappings().one()
     if original.content is None and (not original.fetchable or not context.options.get("download_attachments")):
         return
-    if original.content is None and original_path(db, row["relative_path"]):
-        return
     download = original
-    expected_sha256 = None
+    expected_sha256 = original.expected_sha256
     if original.role == "policy_attachment" and original.content is None:
         mirrors = db.config.get("sources", {}).get(context.source_id, {}).get("attachment_mirrors", {})
         if mirror := mirrors.get(url):
             download = replace(original, url=mirror["url"])
-            expected_sha256 = mirror["sha256"]
+            expected_sha256 = expected_sha256 or mirror["sha256"]
+        if (not expected_sha256 and not context.options.get("download_cached_attachments")
+                and row["fetch_status"] == "failed" and row["error_message"] in GONE_ERRORS.values()
+                and (row["fetched_at"] or "") > (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()):
+            return
+    if (original.content is None and row["fetch_status"] in {"manual", "downloaded"}
+            and (not expected_sha256 or row["sha256"] == expected_sha256)
+            and archive_matches(original_path(db, row["relative_path"]), expected_sha256)):
+        return
     try:
         if original.content is not None:
             meta = store_content(db, [original.content], "text/html", html=True)
@@ -171,9 +195,19 @@ def register_original(db, kind, record_id, original, context, *, created_at=None
     except (ValueError, OSError, httpx.HTTPError) as exc:
         message = str(exc) if isinstance(exc, ValueError) else f"获取失败（{type(exc).__name__}）"
         updated = {"fetch_status": "failed", "error_message": message[:240]}
+        if original.role == "policy_attachment" and message in GONE_ERRORS.values():
+            updated["fetched_at"] = now()
         context.log("warning", f"原件 {filename}：{message[:240]}", download.url)
     with db.write() as conn:
         context.active(conn)
+        if updated["fetch_status"] != "downloaded":
+            # A failed refresh (including a concurrent one) must keep the last usable copy exportable.
+            current = conn.execute(select(attachments.c.relative_path, attachments.c.fetch_status, attachments.c.sha256)
+                                   .where(attachments.c.id == row["id"])).one_or_none()
+            if (current and current.fetch_status in {"manual", "downloaded"}
+                    and (not expected_sha256 or current.sha256 == expected_sha256)
+                    and archive_matches(original_path(db, current.relative_path), expected_sha256)):
+                updated = {"error_message": f"本次刷新未成功，保留上次归档。{updated['error_message']}"}
         saved = conn.execute(update(attachments).where(attachments.c.id == row["id"],
             attachments.c.kind == kind, attachments.c.record_id == record_id, attachments.c.identity == identity,
             select(table.c.id).where(table.c.id == record_id, table.c.created_at == created_at).exists()).values(**updated))
@@ -199,6 +233,8 @@ def fetch_original(db, original, filename, context, *, expected_sha256=None):
     hosts = config.get("source_hosts", {}).get(context.source_id)
     if hosts is None:
         hosts = config["park_hosts"] if context.source_id == "ecnu_science_park" else config["paper_hosts"]
+    if original.expected_sha256 and expected_sha256 == original.expected_sha256:
+        hosts = [*hosts, urlsplit(original.url).hostname]
     with httpx.Client(timeout=http["timeout_seconds"], trust_env=False,
                        limits=httpx.Limits(max_keepalive_connections=0),
                       headers={"User-Agent": http["user_agent"], "Accept-Encoding": "identity"}) as client:
@@ -251,8 +287,8 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
             if response.status_code in {408, 429} or 500 <= response.status_code < 600:
                 raise RetryableOriginal(response)
             if not response.is_success:
-                if response.status_code in {404, 410} and original.role == "policy_attachment":
-                    raise ValueError(f"附件链接已失效（HTTP {response.status_code}）")
+                if response.status_code in GONE_ERRORS and original.role == "policy_attachment":
+                    raise ValueError(GONE_ERRORS[response.status_code])
                 raise ValueError(f"HTTP {response.status_code}")
             mime = response.headers.get("content-type", "").split(";")[0].lower().strip()
             expected = TYPES.get(Path(filename).suffix.lower())

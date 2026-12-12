@@ -14,7 +14,7 @@ from sqlalchemy import select, update
 from app.attachments import store_content
 from app.collectors.notices import NoticeCollector
 from app.collectors.policies import (PolicyCollector, extract_fund_tags, extract_support_tags,
-                                    ocr_document_lines, ocr_original, policy_images)
+                                    ocr_application_window, ocr_document_lines, ocr_original, policy_images)
 from app.db import Database, attachments, records
 from app.errors import Cancelled
 from app.policy_documents import document_lines, reflow_pdf
@@ -44,6 +44,17 @@ def prediction(lines=POLICY_LINES, confidence=0.99):
 
 
 class PolicyOCR(TestCase):
+    def test_conflicting_high_confidence_dates_have_a_reason_and_no_winning_quote(self):
+        results = [(f"第{i}页", OCRResult((f"报名截止时间：2026年8月{i}日",), .99, .99, (.99,)))
+                   for i in (1, 2)]
+        evidence = {}
+        self.assertEqual(ocr_application_window(results, "2026-06-10", .8, evidence=evidence), ("", ""))
+        self.assertEqual(evidence, {"日期冲突": True})
+        evidence = {}
+        self.assertEqual(ocr_application_window(results[:1], "2026-06-10", .8, evidence=evidence), ("", "2026-08-01"))
+        self.assertEqual(evidence["申报截止时间"]["来源"], "第1页")
+        self.assertIn("8月1日", evidence["申报截止时间"]["原句"])
+
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
 
@@ -282,6 +293,16 @@ class PolicyOCR(TestCase):
             self.assertEqual(recognize_pdf_page(path, 0), RESULT)
         self.assertEqual(recognize.call_count, 1)
 
+    def test_wechat_image_selection_uses_reported_dimensions_and_skips_footer(self):
+        article = BeautifulSoup(
+            '<article><img data-src="https://mmbiz.qpic.cn/header" data-w="600" data-ratio="0.18">'
+            '<img data-src="https://mmbiz.qpic.cn/poster" data-w="1080" data-ratio="8.34">'
+            '<p>来源：上海税务</p>'
+            '<img data-src="https://mmbiz.qpic.cn/follow" data-w="1080" data-ratio="0.78"></article>', "lxml"
+        ).article
+        images = policy_images("https://mp.weixin.qq.com/s/article", article, "税费政策图解")
+        self.assertEqual([img.url for img in images], ["https://mmbiz.qpic.cn/poster"])
+
     def test_image_links_skip_sharing_assets_and_unsafe_schemes(self):
         article = BeautifulSoup('<article><img src="/poster.jpg"><img src="/poster.jpg"><img src="/logo.png">'
                                 '<img src="/small.png" width="100" height="100"><img src="javascript:alert(1)">'
@@ -410,14 +431,14 @@ class PolicyOCRCollection(TestCase):
         self.assertEqual(self.values()["状态"], "待补全文")
         self.assertFalse(self.values()["资助金额/力度"])
 
-    def test_low_confidence_saves_flagged_review_and_reuses_original_hash(self):
+    def test_low_confidence_saves_flagged_review_and_keeps_only_the_clear_deadline(self):
         low = OCRResult((*POLICY_LINES, "5"), 0.98, 0.23, (0.99,) * len(POLICY_LINES) + (0.23,))
         with patch("app.collectors.policies.recognize_image", return_value=low):
             first = self.run_policy()
         self.assertEqual(first["failed"], 0)
         self.assertEqual(self.values()["状态"], "待补全文")
         self.assertFalse(self.values()["资助金额/力度"])
-        self.assertFalse(self.values()["申报截止时间"])
+        self.assertEqual(self.values()["申报截止时间"], "2026-12-20")
         with self.db.engine.connect() as conn:
             relative = conn.scalar(select(attachments.c.relative_path).where(attachments.c.role == "policy_ocr"))
         text = (self.db.attachment_root / relative).read_text(encoding="utf-8")
@@ -429,6 +450,7 @@ class PolicyOCRCollection(TestCase):
             repeat = self.run_policy(raw=raw)
         self.assertEqual(repeat["failed"], 0)
         self.assertEqual(self.values()["状态"], "待补全文")
+        self.assertEqual(self.values()["申报截止时间"], "2026-12-20")
 
     def test_low_confidence_pdf_keeps_review_with_page_label(self):
         raw = (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1>'

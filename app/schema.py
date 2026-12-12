@@ -21,6 +21,10 @@ def fields(names):
 SERVICE = "园区服务知识库"
 POLICY = "扶持政策知识库"
 APPLICATION_STATUS = "申报状态"
+LEARNING_ACTIVITY = "创业创新活动"
+PENDING_REASON = "待确认原因"
+POLICY_EVIDENCE = "关键字段提取依据"
+POLICY_CALCULATED = (APPLICATION_STATUS, PENDING_REASON, POLICY_EVIDENCE)
 OFFICIAL_REGISTRATION_CLOSED = "官网报名已结束"
 COMPANY = "企业信息库"
 RESEARCH = "科研成果库"
@@ -51,7 +55,7 @@ SPECS = {
         "项目名称", code="成果编号", prefix="J"),
 }
 CHOICES = {
-    "政策类型": ("扶持政策", "大赛政策", "人才政策", "资质认定"),
+    "政策类型": ("扶持政策", "大赛政策", "人才政策", "资质认定", LEARNING_ACTIVITY),
     "政策有效性": ("有效", "结束"),
     "技术成熟度阶段": ("实验室阶段", "样机阶段", "小批量", "量产"),
     "需求分类（技术/服务）": ("技术", "服务"),
