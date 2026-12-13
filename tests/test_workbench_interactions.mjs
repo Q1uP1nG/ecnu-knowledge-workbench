@@ -685,6 +685,20 @@ test("school progress links open the matching library filters", async () => {
   ]);
 });
 
+test("policy full run passes a temporary page limit only when set", async () => {
+  const state = makeWorkbench("policies");
+  const requests = [];
+  state.openRun = async () => {};
+  globalThis.fetch = async (url, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ id: 17 });
+  };
+  await state.startRun("shanghai_policies", "full", false, [], false, null, 20);
+  await state.startRun("shanghai_policies", "full");
+  assert.equal(requests[0].policy_page_limit, 20);
+  assert.equal("policy_page_limit" in requests[1], false);
+});
+
 test("wechat link import submits a batch once and retains the paste if the request fails", async () => {
   const state = makeWorkbench("policies");
   let resolveRequest;

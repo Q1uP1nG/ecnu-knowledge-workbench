@@ -1,12 +1,12 @@
 import { api } from "./api.js";
 import { readRoute, writeRoute } from "./route.js?v=relation-review";
 import dashboard from "./modules/dashboard.js?v=workbench-modules";
-import units from "./modules/units.js?v=policy-merged";
-import sources from "./modules/sources.js?v=policy-merged";
-import library from "./modules/library.js?v=policy-merged";
-import drawer from "./modules/drawer.js?v=policy-merged";
-import drawerRelations from "./modules/drawer-relations.js?v=policy-merged";
-import exchange from "./modules/exchange.js?v=policy-merged";
+import units from "./modules/units.js?v=policy-review";
+import sources from "./modules/sources.js?v=policy-review";
+import library from "./modules/library.js?v=policy-review";
+import drawer from "./modules/drawer.js?v=policy-review";
+import drawerRelations from "./modules/drawer-relations.js?v=policy-review";
+import exchange from "./modules/exchange.js?v=policy-review";
 
 const pages = {
   dashboard: { label: "总览", title: "采集总览", description: "查看知识库规模、院系覆盖与最近采集进度。", icon: "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z" },
@@ -154,7 +154,7 @@ const shell = {
       this.modalError = ""; this.saving = true;
       try {
         if (mode === "full") {
-          await this.startRun(existing, "full", this.draft.unlimited);
+          await this.startRun(existing, "full", this.draft.unlimited, [], false, null, this.draft.policyPages);
           return;
         }
         const routes = { unit: "units", record: "records/" + kind, source: "sources" };

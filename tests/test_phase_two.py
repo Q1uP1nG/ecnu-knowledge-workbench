@@ -50,6 +50,18 @@ class PhaseTwo(unittest.TestCase):
     def api(self, method, path, **kwargs):
         return self.client.request(method, "/api/" + path, **kwargs)
 
+    def test_policy_page_limit_is_scoped_to_one_full_run(self):
+        endpoint = "sources/shanghai_policies/run"
+        with patch.object(self.app.state.scheduler, "enqueue", return_value=17) as enqueue:
+            for body in ({"mode": "full", "policy_page_limit": 101}, {"policy_page_limit": 5},
+                         {"mode": "full", "policy_page_limit": 5, "replay_cache": True}):
+                self.assertEqual(self.api("POST", endpoint, json=body).status_code, 422)
+            enqueue.assert_not_called()
+            response = self.api("POST", endpoint, json={"mode": "full", "policy_page_limit": 20})
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(enqueue.call_args.kwargs["overrides"], {"policy_page_limit": 20})
+        self.assertNotIn("policy_page_limit", self.db.source("shanghai_policies")["options"])
+
     def test_wechat_import_deduplicates_continues_and_archives_policies(self):
         first = "https://mp.weixin.qq.com/s/first-article"
         alias = "https://mp.weixin.qq.com/s?__biz=account&mid=2039&idx=1&sn=other"

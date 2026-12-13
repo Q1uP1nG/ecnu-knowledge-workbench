@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23a62639'/%3E%3Cpath d='M7 12.5 18 6l11 6.5v12L18 31 7 24.5zM7 12.5 18 19l11-6.5M18 19v12M12.5 9.25l11 6.5' fill='none' stroke='%23fff5f6' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css?v=run-log-viewport">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=policy-merged"></script>
+  <script type="module" src="/static/workbench.js?v=policy-review"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -521,6 +521,9 @@
                 <td class="check-col"><input type="checkbox" :aria-label="'选中 ' + item.values[schema[kind].title]" :checked="recordSelected(item.id)" :disabled="selectAllMatches || !selectionCurrent || reviewingBulk" @change="selectRecord(item.id, $event.target.checked)"></td>
                 <td>
                   <button class="row-link" @click="openRecord(item, kind, 'read', true)">{{ item.values[schema[kind].title] }}</button>
+                  <div v-if="kind === 'policies' && item.values['政策核对提示']" class="row-sub">
+                    <small>#{{ item.id }} · {{ item.values['政策核对提示'] }}</small>
+                  </div>
                   <div class="record-secondary"><span v-for="column in rowColumns(item)" :key="column.label">{{ kind === 'patents' && column.value ? column.label + ' ' + column.value : column.value }}</span></div>
                   <div class="row-sub" v-if="item.record_code || lockedFieldCount(item)">
                     <small v-if="item.record_code">{{ item.record_code }}</small>
@@ -755,6 +758,7 @@
             </section>
             <dl class="read-grid">
               <div v-if="editKind === 'policies'"><dt>申报状态</dt><dd>{{ original.values['申报状态'] }}</dd></div>
+              <div v-if="editKind === 'policies' && original.values['政策核对提示']" class="wide"><dt>政策核对提示 · #{{ original.id }}</dt><dd>{{ original.values['政策核对提示'] }}</dd></div>
               <div v-if="editKind === 'policies' && original.values['待确认原因']"><dt>待确认原因</dt><dd>{{ original.values['待确认原因'] }}</dd></div>
               <div v-if="editKind === 'policies' && original.values['关键字段提取依据']"><dt>关键字段提取依据</dt><dd style="white-space: pre-line">{{ original.values['关键字段提取依据'] }}</dd></div>
               <div v-for="field in detailFields" :key="field.name"
@@ -1057,6 +1061,10 @@
         </fieldset>
         <div v-if="modal === 'full'">
           <p>从当前范围的起点重新扫描。取消抽样上限后，任务耗时取决于数据量和来源限额。</p>
+          <label v-if="editingId === 'shanghai_policies'" class="form-field">每个栏目本次最多采集页数
+            <input type="number" min="1" max="100" step="1" v-model.number="draft.policyPages" placeholder="留空沿用来源设置">
+            <small>填 1–100，适用于政策列表、赛事公告和企业服务云各分类。页数越多，耗时越长。</small>
+          </label>
           <label class="checkbox"><input type="checkbox" v-model="draft.unlimited">取消本次抽样上限</label>
         </div>
         <label v-if="modal === 'record' && recordMode === 'edit' && editingId" class="checkbox">

@@ -217,11 +217,14 @@ export default {
         await this.startRun("shanghai_policies", "incremental", false, [], false, this.wechatLinks);
       }
     },
-    async startRun(id, mode = "incremental", unlimited = false, unitIDs = [], replay = false, wechatLinks = null) {
+    async startRun(id, mode = "incremental", unlimited = false, unitIDs = [], replay = false, wechatLinks = null, policyPages = null) {
       if (this.isRunning(id)) return;
       this.startingSources.push(id);
       try {
         const options = wechatLinks === null ? { mode, unlimited, unit_ids: unitIDs, replay_cache: replay } : { wechat_links: wechatLinks };
+        if (id === "shanghai_policies" && mode === "full" && policyPages != null && policyPages !== "") {
+          options.policy_page_limit = policyPages;
+        }
         const result = await api("sources/" + id + "/run", "POST", options);
         if (wechatLinks !== null) {
           this.wechatLinks = "";

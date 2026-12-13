@@ -88,6 +88,7 @@ def parser():
     run.add_argument("--source", choices=tuple(COLLECTORS), required=True)
     run.add_argument("--mode", choices=("incremental", "full"), default="incremental")
     run.add_argument("--dry-run", action="store_true", help="联网试解析，使用临时数据库模拟启动时的表结构，不写业务记录")
+    run.add_argument("--policy-page-limit", type=int, help="扶持政策每个栏目本次最多扫描页数（1–100）")
     run.add_argument("--unlimited", action="store_true", help="移除采集抽样限制")
     run.add_argument("--unit-id", type=int, action="append", dest="unit_ids")
     for field in ("max_units", "max_teachers_per_unit", "max_papers", "publication_year", "max_news_pages", "max_news_items",

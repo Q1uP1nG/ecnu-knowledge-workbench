@@ -55,6 +55,10 @@ def options_for(source_id, raw, *, scoped=False):
             result[key] = list(dict.fromkeys(value))
         elif key == "replay_cache" and scoped:
             result[key] = bool(value)
+        elif key == "policy_page_limit" and scoped and source_id == "shanghai_policies":
+            if type(value) is not int or not 1 <= value <= 100:
+                raise ValueError("政策采集每个栏目页数须为 1–100 的整数")
+            result[key] = value
         elif key == "download_cached_attachments" and scoped and source_id == "shanghai_policies":
             if type(value) is not bool:
                 raise ValueError("快照附件补下载需要选择开启或关闭")
@@ -88,6 +92,8 @@ def options_for(source_id, raw, *, scoped=False):
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{key} 需要填写 {low}–{high} 的整数")
             result[key] = value
+    if "policy_page_limit" in result and (result.get("replay_cache") or "wechat_links" in result):
+        raise ValueError("快照重解析和微信采集不支持设置页数")
     if result.get("download_cached_attachments") and not result.get("replay_cache"):
         raise ValueError("补下载快照附件须同时开启快照重解析")
     if "wechat_links" in result and result.get("replay_cache"):

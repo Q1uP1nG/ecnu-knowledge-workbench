@@ -1622,8 +1622,8 @@ class PolicyCollector(NoticeCollector):
 
     def startup_articles(self):
         seen = set()
-        page_limit = (self.config.get("page_limit", 5) if self.options.get(self.cap_option)
-                      else self.config.get("full_page_limit", 10))
+        page_limit = self.options.get("policy_page_limit") or (
+            self.config.get("page_limit", 5) if self.options.get(self.cap_option) else self.config.get("full_page_limit", 10))
         try:
             for page in range(1, page_limit + 1):
                 request = {"page": page, "limit": 20, "categoryCode": "NoticeAnnouncement", "includeChildren": False,
@@ -1745,7 +1745,7 @@ class PolicyCollector(NoticeCollector):
     def collect_ssme_cloud(self, cfg, *, attempted=0):
         api_url = cfg["url"]
         page_size = int(cfg.get("page_size", 20))
-        max_pages = int(cfg.get("max_pages", 5))
+        max_pages = self.options.get("policy_page_limit") or int(cfg.get("max_pages", 5))
         areas = cfg.get("areas") or ["上海市"]
         categories = cfg.get("categories") or ["申报通知", "政策法规"]
         cap = self.options.get(self.cap_option) or 0
@@ -1755,6 +1755,7 @@ class PolicyCollector(NoticeCollector):
         for area in areas:
             for cat in categories:
                 listing_type = "guidance" if cat == "政策法规" else "application"
+                seen_pages = set()
                 for page_num in range(1, max_pages + 1):
                     if cap and emitted >= cap:
                         self.ctx.partial = True
@@ -1782,6 +1783,12 @@ class PolicyCollector(NoticeCollector):
                     data_list = info.get("dataList") or []
                     if not data_list:
                         break
+                    page_key = digest(data_list)
+                    if page_key in seen_pages:
+                        self.ctx.partial = True
+                        self.ctx.log("warning", f"企业服务云{area}·{cat}分页返回重复内容，已停止该栏目", api_url)
+                        break
+                    seen_pages.add(page_key)
                     for item in data_list:
                         if cap and emitted >= cap:
                             self.ctx.partial = True
@@ -1800,7 +1807,9 @@ class PolicyCollector(NoticeCollector):
                         break
                     total = info.get("total")
                     has_more = not str(total).isdigit() or int(total) <= 0 or page_num * page_size < int(total)
-                    if page_num == max_pages and has_more:
+                    if not has_more:
+                        break
+                    if page_num == max_pages:
                         self.ctx.partial = True
                         self.ctx.log("info", f"企业服务云{area}·{cat}达到 {max_pages} 页上限，后续页面未采集", api_url)
 

@@ -1,3 +1,4 @@
+import json
 import re
 import unicodedata
 from collections import defaultdict
@@ -25,7 +26,7 @@ from .patent_storage import (PATENT_METADATA_FIELDS, application_checksum_confli
                              save_patent_documents, save_patent_keys, source_patent_metadata)
 from .policy_identity import WECHAT_ACCOUNT_SUFFIX, wechat_article_url
 from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
-                     POLICY_EVIDENCE, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
+                     POLICY_EVIDENCE, POLICY_REVIEW, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
 from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
 
 
@@ -160,7 +161,12 @@ def policy_attachment_missing(record_id):
 
 
 def policy_archive_status(query):
-    return query.add_columns(policy_attachment_missing(records["policies"].c.id).label("missing_policy_attachment"))
+    table = records["policies"]
+    title = func.json_extract(table.c["values"], "$.政策名称")
+    peers = (select(title.label("title"), func.json_group_array(table.c.id).label("peer_ids"))
+             .group_by(title).having(func.count() > 1).subquery())
+    return query.outerjoin(peers, title == peers.c.title).add_columns(
+        policy_attachment_missing(table.c.id).label("missing_policy_attachment"), peers.c.peer_ids)
 
 
 def record_view(kind, row, *, as_of=None):
@@ -221,9 +227,18 @@ def record_view(kind, row, *, as_of=None):
             status = "已截止"
         else:
             status = "申报中" if start else "未截止"
+    notes = []
+    peers = sorted(i for i in json.loads(result.pop("peer_ids", None) or "[]") if i != result.get("id"))
+    if peers:
+        notes.append("同名记录 " + "、".join(f"#{i}" for i in peers) + "，请核对批次、条件和原件")
+    published = values.get("政策发布时间")
+    if (isinstance(published, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", published)
+            and isinstance(deadline, str) and deadline != "长期" and deadline and deadline < published):
+        notes.append("截止日早于发布日期，请核对转载时间和原文")
     quotes = [f"{field}｜{item['来源']}｜{item['原句']}" for field, item in evidence.items()
               if values.get(field) == item["值"] and field not in locked]
-    return result | {"values": values | {APPLICATION_STATUS: status, PENDING_REASON: reason, POLICY_EVIDENCE: "\n".join(quotes)}}
+    return result | {"values": values | {APPLICATION_STATUS: status, PENDING_REASON: reason,
+                                         POLICY_REVIEW: "；".join(notes), POLICY_EVIDENCE: "\n".join(quotes)}}
 
 
 def next_code(conn, kind):
@@ -314,6 +329,54 @@ def find_paper(conn, table, entry_key, lookup, found):
     return found
 
 
+def policy_attachment_match(conn, entry, values):
+    """Only identify a new mirror with the same terms and multiple shared official files."""
+    host = urlsplit(entry.url).hostname or ""
+    if not host.endswith((".gov.cn", ".edu.cn")):
+        return None
+    urls = {item.url for item in entry.attachments if item.role == "policy_attachment"}
+    if any(not (urlsplit(url).hostname or "").endswith(".gov.cn") for url in urls):
+        return None
+    if (len(urls) < 2 or not values.get("申报截止时间") or not values.get("发布部门")
+            or len(values.get("政策摘要") or "") < 120 or not values.get("支持对象")):
+        return None
+    table = records["policies"]
+    matching = (select(attachments.c.record_id).where(attachments.c.kind == "policies",
+                attachments.c.role == "policy_attachment", attachments.c.source_url.in_(urls),
+                attachments.c.fetch_status == "downloaded").group_by(attachments.c.record_id)
+                .having(func.count(func.distinct(attachments.c.source_url)) == len(urls)))
+
+    def terms(data):
+        fields = ("政策名称", "政策类型", "政策摘要", "支持对象", "资助金额/力度", "申报开始时间", "申报截止时间", "所属区域")
+        punctuation = str.maketrans("（）；，：", "();,:")
+        return tuple((data.get(field) or "").translate(punctuation) for field in fields)
+
+    matches = []
+    for row in conn.execute(select(table).where(table.c.id.in_(matching),
+                            table.c.source_id == "shanghai_policies")).mappings():
+        prior = row["values"]
+        old_host = urlsplit(row["source_url"]).hostname or ""
+        if not (host.endswith(".gov.cn") and old_host.endswith(".edu.cn")
+                or host.endswith(".edu.cn") and old_host.endswith(".gov.cn")):
+            continue
+        if terms(prior) != terms(values) or row["locked_fields"] or row["is_manual_locked"]:
+            continue
+        if (prior.get("来源") or "").startswith("企业服务云转载") or row["review_status"] != "pending":
+            continue
+        if (prior.get("发布部门") or "").removeprefix("上海市") != values["发布部门"].removeprefix("上海市"):
+            continue
+        try:
+            delta = date.fromisoformat(prior["政策发布时间"]) - date.fromisoformat(values["政策发布时间"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        prior_urls = set(conn.scalars(select(attachments.c.source_url).where(
+            attachments.c.kind == "policies", attachments.c.record_id == row["id"],
+            attachments.c.role == "policy_attachment")))
+        if abs(delta.days) <= 1 and prior_urls == urls:
+            matches.append(row["id"])
+    return matches[0] if len(matches) == 1 else None
+
+
 def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None):
     spec, table = SPECS[entry.kind], records[entry.kind]
     values = clean_values(entry.kind, entry.values)
@@ -373,6 +436,9 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
     elif entry.kind == "policies":
         ids = set(conn.scalars(select(policy_keys.c.record_id).where(policy_keys.c.key.in_(lookup))))
         ids.update(conn.scalars(select(table.c.id).where(table.c.unique_key.in_(lookup))))
+        if not ids and not entry.policy_reprint and source_id == "shanghai_policies":
+            if mirror_id := policy_attachment_match(conn, entry, values):
+                ids.add(mirror_id)
         if not found and entry.policy_reprint and entry.url.startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="):
             disputed_key = f"policy-reprint-conflict:{entry.url}"
             alternate_key = {entry.url: disputed_key, disputed_key: entry.url}.get(entry.key)
@@ -444,8 +510,10 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
         previous = found["values"] if found else {}
         previous_is_reprint = bool(found and (urlsplit(found["source_url"]).hostname == "shpolicy.ssme.sh.gov.cn"
                                    or (previous.get("来源") or "").startswith(("企业服务云转载", "赛事平台转载"))))
+        campus_copy = (found and (urlsplit(found["source_url"]).hostname or "").endswith(".gov.cn")
+                       and (urlsplit(entry.url).hostname or "").endswith(".edu.cn"))
         preserve_policy_original = bool(
-            found and (entry.policy_reprint or urlsplit(entry.url).hostname == "shpolicy.ssme.sh.gov.cn")
+            found and (campus_copy or entry.policy_reprint or urlsplit(entry.url).hostname == "shpolicy.ssme.sh.gov.cn")
             and found["source_url"] and not previous_is_reprint
         )
         if preserve_policy_original:
@@ -641,7 +709,8 @@ def save_record(db, kind, record_id, body):
     with db.write() as conn:
         row = write_record(conn, kind, record_id, body)
         if kind == "policies":
-            row["missing_policy_attachment"] = conn.scalar(select(policy_attachment_missing(row["id"])))
+            table = records[kind]
+            row = dict(conn.execute(policy_archive_status(select(table).where(table.c.id == row["id"]))).mappings().one())
         return row
 
 
