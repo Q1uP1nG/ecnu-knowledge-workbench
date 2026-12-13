@@ -118,7 +118,9 @@ class RoundTwoAudit(TestCase):
         # Simulate a legacy database whose displayed author exists but source fields were not saved.
         with self.db.write() as conn:
             conn.execute(delete(paper_source_authors).where(paper_source_authors.c.paper_id == paper))
-        removed = client.delete(f"{path}/related/faculty/{faculty_id}")
+        identities = {"source_created_at": current["created_at"], "target_created_at":
+                      client.get(f"/api/records/faculty/{faculty_id}").json()["created_at"]}
+        removed = client.delete(f"{path}/related/faculty/{faculty_id}", params=identities)
         self.assertEqual(removed.status_code, 204)
         self.assertEqual(client.get("/api/research-refresh").json()["status"], "pending")
         self.app.state.scheduler.run_research()
@@ -130,7 +132,7 @@ class RoundTwoAudit(TestCase):
         self.assertEqual(client.get(path + "/related").json()["total"], 0)
         self.assertEqual(client.get("/api/research-refresh").json()["status"], "succeeded")
 
-        override = client.delete(f"{path}/related-overrides/faculty/{faculty_id}")
+        override = client.delete(f"{path}/related-overrides/faculty/{faculty_id}", params=identities)
         self.assertEqual(override.status_code, 204)
         self.app.state.scheduler.run_research()
         self.assertEqual(client.get(path).json()["values"]["作者"], "李玥,Jane Doe")
@@ -335,7 +337,9 @@ class RoundTwoAudit(TestCase):
         teachers = [client.post("/api/records/faculty", json={"values": {"姓名": "同名教师"}}).json()
                     for _ in range(9)]
         relation = client.post(f"/api/records/papers/{paper['id']}/related",
-                               json={"target": "faculty", "target_id": teachers[0]["id"]})
+                               json={"target": "faculty", "target_id": teachers[0]["id"],
+                                     "source_created_at": paper["created_at"],
+                                     "target_created_at": teachers[0]["created_at"]})
         self.assertEqual(relation.status_code, 200)
         query = {"q": "同名教师", "limit": 8, "related_kind": "papers", "related_id": paper["id"]}
         first = client.get("/api/records/faculty", params=query).json()

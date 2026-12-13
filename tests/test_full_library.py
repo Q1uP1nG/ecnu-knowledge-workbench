@@ -30,7 +30,7 @@ from app.collectors.park import ScienceParkCollector
 from app.collectors.policies import PolicyCollector
 from app.collectors.transfer import TransferCollector, patent_affiliation, person_names
 from app.db import (Database, ROOT, attachments, digest, faculty_profile_checks, logs, now, org, paper_faculty,
-                    paper_keys, patent_faculty, records, runs, snapshots, sources, tombstones)
+                    paper_keys, patent_faculty, records, request_refresh, runs, snapshots, sources, tombstones)
 from app.errors import Cancelled
 from app.export import json_lines, school_coverage_csv, school_paper_links_csv
 from app.faculty_merge import merge_faculty
@@ -311,7 +311,7 @@ class FullLibrary(unittest.TestCase):
         self.assertEqual([source["source_id"] for source in report["sources"]], [FACULTY, PAPERS, TRANSFER])
         self.assertEqual([source["status"] for source in report["sources"]], ["conflict", "failed", "succeeded"])
         self.assertEqual((report["failed"], report["skipped"]), (2, 3))
-        self.assertEqual((report["paper_faculty"]["status"], report["paper_faculty"]["added"]), ("succeeded", 0))
+        self.assertEqual(report["paper_faculty"]["status"], "idle")
 
     def test_faculty_uses_detail_budget_after_recent_profiles(self):
         home = "https://faculty.ecnu.edu.cn"
@@ -736,6 +736,8 @@ class FullLibrary(unittest.TestCase):
         self.assertEqual(cli.run_all(manager, "school", {})["status"], "partial")
 
     def test_run_all_reports_author_refresh_failure(self):
+        with self.db.write() as conn:
+            request_refresh(conn)
         manager = Mock(db=self.db)
         manager.execute.return_value = {"status": "succeeded", "inserted": 1}
         with patch("app.research_refresh.link_faculty_papers", side_effect=RuntimeError("测试关联失败")) as refresh:
@@ -1165,7 +1167,7 @@ class FullLibrary(unittest.TestCase):
         def serve(request):
             sent.append((str(request.url), request.headers["Host"], request.extensions.get("sni_hostname")))
             if len(sent) == 1:
-                return httpx.Response(302, headers={"Location": "https://stcsm.sh.gov.cn:8443/file.pdf"})
+                return httpx.Response(302, headers={"Location": "https://stcsm.sh.gov.cn/file.pdf"})
             return httpx.Response(200, content=b"%PDF-1.4\nfixture", headers={"Content-Type": "application/pdf"})
         def resolved(host, port, **kwargs):
             addr = "10.23.4.5" if host.endswith(".ecnu.edu.cn") else "93.184.216.34"
@@ -1174,9 +1176,9 @@ class FullLibrary(unittest.TestCase):
         with patch("app.attachments.httpx.Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(serve), **kw)), \
              patch("app.network.socket.getaddrinfo", side_effect=resolved) as dns:
             fetch_original(self.db, Original("policy_attachment", "http://new.ecnu.edu.cn/files.pdf"), "file.pdf", ctx)
-        self.assertEqual([c.args[:2] for c in dns.call_args_list], [("new.ecnu.edu.cn", 80), ("stcsm.sh.gov.cn", 8443)])
+        self.assertEqual([c.args[:2] for c in dns.call_args_list], [("new.ecnu.edu.cn", 80), ("stcsm.sh.gov.cn", 443)])
         self.assertEqual(sent, [("http://10.23.4.5/files.pdf", "new.ecnu.edu.cn", None),
-                               ("https://93.184.216.34:8443/file.pdf", "stcsm.sh.gov.cn:8443", "stcsm.sh.gov.cn")])
+                               ("https://93.184.216.34/file.pdf", "stcsm.sh.gov.cn", "stcsm.sh.gov.cn")])
 
     def test_attachment_blocked_ip_categories_are_not_connected(self):
         ctx = SimpleNamespace(source_id=POLICY, asset_wait=Mock(), log=Mock(), wait=Mock())
@@ -1347,7 +1349,7 @@ class FullLibrary(unittest.TestCase):
         calls = []
 
         class Collector(OpenAlexCollector):
-            def fetch(self, _url, *, params):
+            def fetch(self, _url, *, params, cache_if=None):
                 calls.append(params)
                 return json.dumps({"results": [], "meta": {"count": 0}})
 

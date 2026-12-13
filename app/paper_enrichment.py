@@ -3,6 +3,7 @@ from threading import Event, Lock, Thread
 from uuid import uuid4
 
 import httpx
+from .network import GuardedClient
 from sqlalchemy import select
 
 from . import enrich
@@ -23,6 +24,8 @@ class PaperEnrichmentTask:
         self.db = db
         self.lock = Lock()
         self.stop = Event()
+        self.start_lock = Lock()
+        self.closed = False
         self.thread = None
         self.job = None
 
@@ -32,8 +35,10 @@ class PaperEnrichmentTask:
 
     def start(self, *, ids=None, targets=None, query="", review=None, core_problem_state="all", unit_id=None,
               year_from=None, year_to=None, link_review="all"):
-        with self.lock:
-            if self.job and self.job["status"] in ACTIVE:
+        if not self.start_lock.acquire(blocking=False):
+            raise Conflict("已有论文整理任务正在启动")
+        try:
+            if self.closed or self.job and self.job["status"] in ACTIVE:
                 raise Conflict("已有论文核心问题整理任务运行中，请等待完成或停止后再启动")
             table = records["papers"]
             if targets is not None:
@@ -58,23 +63,26 @@ class PaperEnrichmentTask:
             if not rows:
                 raise ValueError("当前范围内没有论文")
 
-            client = httpx.Client(timeout=30, trust_env=False)
-            previous = self.job
-            try:
-                model = enrich.LLMEnricher(client)
-                model.cancel = self.check_cancelled
-                self.stop.clear()
-                self.job = {"id": uuid4().hex, "status": "running", "total": len(rows), "processed": 0,
-                            "updated": 0, "skipped": 0, "failed": 0, "error": "", "samples": ()}
-                planned = [(ident, created, updated if targets is not None else None) for ident, created, updated in rows]
-                thread = Thread(target=self._run, args=(planned, client, model), name="paper-enrichment", daemon=True)
-                thread.start()
-                self.thread = thread
-            except Exception:
-                self.job = previous
-                client.close()
-                raise
-            return self.job.copy()
+            client = GuardedClient(timeout=30, trust_env=False, limits=httpx.Limits(max_keepalive_connections=0))
+            with self.lock:
+                previous = self.job
+                try:
+                    model = enrich.LLMEnricher(client)
+                    model.cancel = self.check_cancelled
+                    self.stop.clear()
+                    self.job = {"id": uuid4().hex, "status": "running", "total": len(rows), "processed": 0,
+                                "updated": 0, "skipped": 0, "failed": 0, "error": "", "samples": ()}
+                    planned = [(ident, created, updated if targets is not None else None) for ident, created, updated in rows]
+                    thread = Thread(target=self._run, args=(planned, client, model), name="paper-enrichment", daemon=True)
+                    thread.start()
+                    self.thread = thread
+                except Exception:
+                    self.job = previous
+                    client.close()
+                    raise
+                return self.job.copy()
+        finally:
+            self.start_lock.release()
 
     def cancel(self, job_id):
         with self.lock:
@@ -90,7 +98,8 @@ class PaperEnrichmentTask:
             raise Cancelled("论文整理任务已取消")
 
     def close(self):
-        with self.lock:
+        with self.start_lock, self.lock:
+            self.closed = True
             self.stop.set()
             thread = self.thread
         if thread:
@@ -161,7 +170,9 @@ class PaperEnrichmentTask:
                 if self.stop.wait(wait):
                     raise Cancelled("论文整理任务已取消") from None
             except ValueError:
-                state["consecutive"] = 0
+                state["consecutive"] += 1
+                if state["consecutive"] >= MAX_PROVIDER_FAILURES:
+                    state["halt"] = "连续响应格式无效，任务已停止"
                 raise
             else:
                 state["consecutive"] = 0

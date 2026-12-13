@@ -430,37 +430,54 @@ class FacultyCollector(BaseCollector):
         return isinstance(items, list) and not self.teacher_directory_has_shells_only(items)
 
     def official_units(self, soup):
-        found = {}
+        found = defaultdict(dict)
         for block in soup.select(self.selectors["groups"]):
             group = text_of(block.select_one(self.selectors["group_name"]))
             for anchor in block.select(self.selectors["unit_link"]):
                 name = text_of(anchor)
                 if name:
-                    found[name] = link(self.config["org_url"], anchor.get("href")), ROOT_KEY, group
+                    website = link(self.config["org_url"], anchor.get("href"))
+                    found[name].setdefault(website or group, (website, group))
         if not found:
             raise ValueError("院系设置页没有匹配到组织节点")
+        parents = defaultdict(list)
         for parent, children in self.config["parents"].items():
             if parent not in found:
                 continue
             for name in children:
-                website, _, group = found.get(name, ("", ROOT_KEY, ""))
-                found[name] = website, f"ecnu:{parent}", group
-        for name, website in self.config.get("website_overrides", {}).items():
-            if name in found:
-                _, parent, group = found[name]
-                found[name] = website, parent, group
-        return found
+                parents[name].append(parent)
+                if name not in found:
+                    found[name][parent] = ("", parent)
+        result = {}
+        for name, locations in found.items():
+            for identity, (website, group) in locations.items():
+                choices = parents[name]
+                parent = group if group in choices else choices[0] if len(choices) == len(locations) == 1 else None
+                if parent is None and len(locations) > 1 and len(found.get(group, ())) == 1 and group != name:
+                    parent = group
+                if len(locations) == 1:
+                    website = self.config.get("website_overrides", {}).get(name, website)
+                parent_key = f"ecnu:{parent}" if parent and len(found[parent]) == 1 else ROOT_KEY
+                if len(locations) > 1 or parent_key != ROOT_KEY:
+                    key = "ecnu:org:" + digest([parent_key, name, identity if len(locations) > 1 else ""])
+                else:
+                    key = f"ecnu:{name}"
+                result[key] = Unit(key, name, unit_type(name, group), parent_key, website)
+        return result
 
     def discover(self):
         official = self.official_units(self.html(self.config["org_url"]))
-        alternatives = {norm(name): name for name in official}
+        by_name = defaultdict(list)
+        for unit in official.values():
+            by_name[unit.name].append(unit)
+        alternatives = {norm(name): name for name in by_name}
         for children in self.config["parents"].values():
             for name, aliases in children.items():
                 alternatives.update({norm(alias): name for alias in aliases})
         for name, aliases in self.config.get("faculty_aliases", {}).items():
             alternatives.update({norm(alias): name for alias in aliases})
         websites = self.config.get("website_overrides", {})
-        faculty = {}
+        directory_ids = set()
         try:
             for page in range(1, 101):
                 params = {
@@ -477,17 +494,35 @@ class FacultyCollector(BaseCollector):
                         raise ValueError("公开教师目录列表为空")
                 for item in payload["data"]:
                     label = clean(item.get("fullDepartName") or item.get("collegeName"))
-                    directory_id = item.get("collegeId")
-                    if not label or not directory_id:
+                    directory_id = str(item.get("collegeId") or "")
+                    if not label or not directory_id or directory_id in directory_ids:
                         continue
-                    name = alternatives.get(norm(label)) or alternatives.get(norm(label.split("、")[0])) or label
-                    if name not in official:
-                        official[name] = (websites.get(name, ""), ROOT_KEY, "")
-                    if item.get("count"):
+                    directory_ids.add(directory_id)
+                    short = clean(item.get("collegeName"))
+                    name = (alternatives.get(norm(label)) or alternatives.get(norm(short))
+                            or alternatives.get(norm(label.split("、")[0])) or short or label)
+                    label_key, name_key = norm(label), norm(name)
+                    parents = [unit for unit in official.values() if unit.name != name
+                               and label_key.startswith(norm(unit.name) + name_key)]
+                    parent = parents[0] if len(parents) == 1 else None
+                    candidates = by_name[name]
+                    if parent is not None:
+                        candidates = [unit for unit in candidates if unit.parent_key == parent.key]
+                    elif len(candidates) > 1:
+                        candidates = [unit for unit in candidates if unit.parent_key in official
+                                      and norm(official[unit.parent_key].name) in label_key]
+                    if len(candidates) == 1:
+                        unit = candidates[0]
+                    else:
+                        key = f"ecnu:directory:{directory_id}"
+                        unit = Unit(key, name, unit_type(name), parent.key if parent else ROOT_KEY,
+                                    websites.get(name, ""))
+                        official[key] = unit
+                    if item.get("count") and not unit.faculty_url:
                         query = urlencode({"wp_tw_orgId": directory_id, "wp_tw_orgName": label,
                                           "wp_tw_displayStyle": 1, "wp_tw_complete": 0,
                                           "wp_tw_language": 1, "wp_tw_teachStatus": 1, "wp_tw_deptTecOrder": 1})
-                        faculty.setdefault(name, f'{self.config["faculty_unit"]}?{query}')
+                        unit.faculty_url = f'{self.config["faculty_unit"]}?{query}'
                 if not payload["data"] or page * 100 >= int(payload.get("total") or 0):
                     break
         except Cancelled:
@@ -495,17 +530,14 @@ class FacultyCollector(BaseCollector):
         except Exception as exc:
             self.ctx.failure(f"教师主页目录读取失败：{exc}", self.config["faculty_directory"])
         internal = set(map(norm, self.config.get("affiliation_aliases", {}).get("教育学部", ())))
-        official = {name: details for name, details in official.items() if norm(name) not in internal}
-        for name, site in self.config.get("department_sources", {}).items():
-            if name in official:
-                faculty[name] = site["url"]
         result = [Unit(ROOT_KEY, SCHOOL, "学校", website_url="https://www.ecnu.edu.cn/")]
-        for name, (website, parent, group) in official.items():
-            if parent == ROOT_KEY:
-                result.append(Unit(f"ecnu:{name}", name, unit_type(name, group), parent, website, faculty.get(name, "")))
-        for name, (website, parent, group) in official.items():
-            if parent != ROOT_KEY:
-                result.append(Unit(f"ecnu:{name}", name, unit_type(name, group), parent, website, faculty.get(name, "")))
+        for unit in sorted(official.values(), key=lambda item: item.parent_key != ROOT_KEY):
+            if norm(unit.name) in internal:
+                continue
+            site = self.config.get("department_sources", {}).get(unit.name)
+            if site and len(by_name[unit.name]) <= 1:
+                unit.faculty_url = site["url"]
+            result.append(unit)
         return result
 
     def collect(self):

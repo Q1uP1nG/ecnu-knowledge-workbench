@@ -1,4 +1,5 @@
 import gzip
+import zlib
 import json
 from collections import defaultdict
 from types import SimpleNamespace
@@ -114,7 +115,7 @@ def apply_backfill(db):
                     entries = list(lens_entries(raw))
                 else:
                     entries = [(entry, "") for entry in transfer_entries(collector, url, raw)]
-            except (OSError, EOFError, ValueError) as exc:
+            except (OSError, EOFError, ValueError, zlib.error) as exc:
                 if source_id == LENS or url in transfer_urls:
                     snapshot_errors.append(snapshot_info | {"reason": str(exc)})
                 continue
@@ -135,6 +136,8 @@ def apply_backfill(db):
                 result = backfill_patent_fields(conn, record_id, entry, source_id)
                 if result["updated"]:
                     updated.add(record_id)
+                    for key in conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == record_id)):
+                        key_owners[key].add(record_id)
                 if result["skipped"]:
                     blocked[record_id].update(result.get("reasons") or ("人工锁或编号冲突",))
 

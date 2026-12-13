@@ -1,4 +1,4 @@
-import { api, downloadFile, jsonResponse } from "../api.js";
+import { api, downloadFile, jsonResponse } from "../api.js?v=prepared-downloads";
 
 export default {
   data() {
@@ -19,7 +19,8 @@ export default {
     },
     async submitImport(dryRun) {
       if (!this.importFile || this.importBusy || !this.importPolicy.can_preview ||
-          (!dryRun && !this.importPolicy.can_write)) return;
+          (!dryRun && (!this.importPolicy.can_write || !this.importResult?.plan))) return;
+      const plan = this.importResult?.plan;
       this.importBusy = true;
       this.importError = "";
       this.importResult = null;
@@ -29,6 +30,7 @@ export default {
         body.append("dry_run", String(dryRun));
         body.append("review_status", this.importReview);
         body.append("overwrite_review", String(this.overwriteReview));
+        if (!dryRun) body.append("expected_plan", plan);
         const response = await fetch("/api/import/xlsx", { method: "POST", body });
         const result = await jsonResponse(response, "导入请求失败");
         this.importResult = result;

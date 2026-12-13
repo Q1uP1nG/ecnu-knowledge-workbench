@@ -137,8 +137,11 @@ def run_all(manager, scope, overrides):
         related = {key: {"status": "skipped", "reason": "批次已中止"}
                    for key in ("paper_faculty", "patent_faculty")}
     else:
-        related = refresh_links(manager.db, force=True)
+        related = refresh_links(manager.db)
         refresh_state = related.pop("status")
+        if refresh_state == "idle":
+            related = {key: {"status": "idle", "reason": "无待更新的科研关联"}
+                       for key in ("paper_faculty", "patent_faculty")}
         if refresh_state in {"failed", "cancelled"}:
             status = refresh_state
         if refresh_state in {"running", "pending"}:
@@ -162,12 +165,18 @@ def main():
         require_excel_import_write_enabled()
 
     def execute(db):
+        if args.command in {"enrich", "backfill-school-data", "backfill-faculty-keywords", "recover-paper-notation"}:
+            if not db.path.is_file():
+                raise ValueError("数据库文件不存在")
+            if args.command == "enrich" or (args.apply if args.command == "recover-paper-notation" else not args.dry_run):
+                db.initialize()
         if args.command == "recover-paper-notation":
             return recover_paper_notation(db, args.backup, apply=args.apply)
         if args.command == "refresh-research":
             if not db.path.is_file():
                 raise ValueError("数据库文件不存在")
             if args.apply:
+                db.initialize()
                 return {"dry_run": False, **refresh_links(db, force=True)}
             with detached_sqlite(db.path) as target:
                 preview = Database(target, db.config_path)
@@ -232,12 +241,17 @@ def main():
         result = RunManager(db).execute(args.source, args.mode, overrides=options,
                                         unlimited=args.unlimited, dry_run=args.dry_run)
         if not args.dry_run and args.source in RESEARCH_SOURCES and result["status"] != "cancelled":
-            result["research_refresh"] = refresh_links(db)
+            result["collection_status"] = result["status"]
+            refresh = result["research_refresh"] = refresh_links(db)
+            if refresh["status"] in {"failed", "cancelled"}:
+                result["status"] = refresh["status"]
+            elif refresh["status"] in {"cancelled", "running", "pending"} and result["status"] == "succeeded":
+                result["status"] = "cancelled" if refresh["status"] == "cancelled" else "partial"
         return result
     db = Database(args.db)
     try:
-        if args.command in {"import", "run"} and args.dry_run:
-            with db.preview_copy(require_existing=args.command == "run" and bool(args.replay_cache)) as preview:
+        if args.command in {"import", "run", "enrich"} and args.dry_run:
+            with db.preview_copy(require_existing=args.command == "enrich" or (args.command == "run" and bool(args.replay_cache))) as preview:
                 result = execute(preview)
         else:
             result = execute(db)

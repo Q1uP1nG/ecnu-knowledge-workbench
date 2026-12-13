@@ -8,6 +8,7 @@ from threading import Event, Lock
 from zoneinfo import ZoneInfo
 
 import httpx
+from .network import GuardedClient
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
@@ -18,11 +19,11 @@ from .collectors import COLLECTORS
 from .collectors.base import public_url
 from .collectors.faculty import clean_faculty_keywords
 from .attachments import register_original
-from .db import digest, faculty_keyword_states, faculty_profile_checks, logs, now, records, runs, sources
+from .db import finish_write, digest, faculty_keyword_states, faculty_profile_checks, logs, now, records, runs, sources
 from .enrich import BaseEnricher, FACULTY_DETAIL, FACULTY_KEYWORDS
 from .errors import Cancelled, NotFound
 from .faculty_keyword_model import KeywordModel, KeywordProviderError, TIMEOUT, deepseek_keyword_key, public_research_source
-from .research_refresh import RESEARCH_SOURCES, refresh_links, refresh_status, request_refresh
+from .research_refresh import refresh_links, refresh_status, request_refresh
 from .schema import SPECS
 from .store import Conflict, upsert_entry
 
@@ -156,8 +157,9 @@ class RunContext:
         if not self.dry_run:
             with self.db.write() as conn:
                 self.active(conn)
-                self.prior = self.prior | {strategy: value} | other
-                conn.execute(update(sources).where(sources.c.id == self.source_id).values(cursor_json=self.prior))
+                prior = self.prior | {strategy: value} | other
+                conn.execute(update(sources).where(sources.c.id == self.source_id).values(cursor_json=prior))
+            self.prior = prior
 
     def count(self, key):
         if self.dry_run:
@@ -165,8 +167,10 @@ class RunContext:
             return
         with self.db.write() as conn:
             self.active(conn)
-            self.counts[key] += 1
-            conn.execute(update(runs).where(runs.c.id == self.run_id).values(**self.counts, heartbeat_at=now()))
+            committed = self.counts.copy()
+            committed[key] += 1
+            conn.execute(update(runs).where(runs.c.id == self.run_id).values(**committed, heartbeat_at=now()))
+        self.counts[key] = committed[key]
 
     def failure(self, message, url=""):
         self.count("failed")
@@ -196,7 +200,8 @@ class RunContext:
                 self.mark_faculty_keyword_update(conn, entry, record_id, prior_faculty)
             if entry.kind in {"faculty", "papers", "patents"} and result in {"inserted", "updated"}:
                 request_refresh(conn)
-            self.counts[result] += 1
+            committed = self.counts.copy()
+            committed[result] += 1
             stamp = now()
             if entry.kind == "faculty" and record_id and entry.checked_profile_keys:
                 for key in entry.checked_profile_keys:
@@ -204,11 +209,12 @@ class RunContext:
                         profile_key=key, faculty_id=record_id, checked_at=stamp)
                     conn.execute(stmt.on_conflict_do_update(index_elements=["profile_key"],
                         set_={"faculty_id": record_id, "checked_at": stamp}))
-            conn.execute(update(runs).where(runs.c.id == self.run_id).values(**self.counts, heartbeat_at=stamp))
+            conn.execute(update(runs).where(runs.c.id == self.run_id).values(**committed, heartbeat_at=stamp))
             if result != "skipped":
                 conn.execute(insert(logs).values(run_id=self.run_id, level="info", created_at=stamp,
                     message=f'{"新增" if result == "inserted" else "更新"} {SPECS[entry.kind].label} · {entry.values.get(SPECS[entry.kind].title, "")}',
                     url=public_url(entry.url)))
+        self.counts[result] = committed[result]
         if created_at is not None:
             for original in entry.attachments:
                 register_original(self.db, entry.kind, record_id, original, self, created_at=created_at)
@@ -354,12 +360,13 @@ class RunManager:
                 keyword_client = nullcontext()
                 if keyword_key:
                     try:
-                        keyword_client = httpx.Client(timeout=TIMEOUT, trust_env=False)
+                        keyword_client = GuardedClient(timeout=TIMEOUT, trust_env=False,
+                                                      limits=httpx.Limits(max_keepalive_connections=0))
                     except (OSError, ValueError):
                         ctx.log("warning", "DeepSeek 关键词连接初始化失败，本次采集继续，关键词保留原值")
                 with keyword_client as client, COLLECTORS[source_id](ctx) as collector:
                     if client is not None:
-                        ctx.keyword_model = KeywordModel(client, keyword_key)
+                        ctx.keyword_model = KeywordModel(client, keyword_key, cancel=ctx.check_cancelled, wait=ctx.wait)
                     collector.collect()
             except Cancelled:
                 raise
@@ -376,25 +383,28 @@ class RunManager:
         if dry_run:
             ctx.log("info", summary)
         else:
-            stamp = now()
-            with self.db.write() as conn:
-                run = conn.execute(select(runs.c.status, runs.c.cancel_requested_at).where(runs.c.id == run_id)).one()
-                if run.status != "running":
-                    return {"id": run_id, "status": run.status, "elapsed_ms": elapsed, **ctx.counts}
-                if run.cancel_requested_at or self.stop.is_set():
-                    status = "cancelled"
-                end_message = "任务已中止，后续可从已保存进度继续" if status == "cancelled" else "采集结束"
-                conn.execute(insert(logs).values(run_id=run_id, level="info", created_at=stamp,
-                    message=f"{end_message} · {summary}"))
-                conn.execute(update(runs).where(runs.c.id == run_id).values(
-                    **ctx.counts, status=status, elapsed_ms=elapsed, heartbeat_at=stamp, finished_at=stamp))
-                if status in {"succeeded", "partial"} and not ctx.counts["failed"] and not options.get("replay_cache"):
-                    timestamps = {"last_batch_at": stamp}
-                    if status == "succeeded" and not options.get("unit_ids"):
-                        timestamps["last_synced_at"] = stamp
-                    conn.execute(update(sources).where(sources.c.id == source_id).values(**timestamps))
-                if source_id in RESEARCH_SOURCES and status in {"succeeded", "partial"}:
-                    request_refresh(conn)
+            def finish():
+                nonlocal status
+                stamp = now()
+                with self.db.write() as conn:
+                    run = conn.execute(select(runs.c.status, runs.c.cancel_requested_at).where(runs.c.id == run_id)).one()
+                    if run.status != "running":
+                        return {"id": run_id, "status": run.status, "elapsed_ms": elapsed, **ctx.counts}
+                    if run.cancel_requested_at or self.stop.is_set():
+                        status = "cancelled"
+                    end_message = "任务已中止，后续可从已保存进度继续" if status == "cancelled" else "采集结束"
+                    conn.execute(insert(logs).values(run_id=run_id, level="info", created_at=stamp,
+                        message=f"{end_message} · {summary}"))
+                    conn.execute(update(runs).where(runs.c.id == run_id).values(
+                        **ctx.counts, status=status, elapsed_ms=elapsed, heartbeat_at=stamp, finished_at=stamp))
+                    if status in {"succeeded", "partial"} and not ctx.counts["failed"] and not options.get("replay_cache"):
+                        timestamps = {"last_batch_at": stamp}
+                        if status == "succeeded" and not options.get("unit_ids"):
+                            timestamps["last_synced_at"] = stamp
+                        conn.execute(update(sources).where(sources.c.id == source_id).values(**timestamps))
+            early = finish_write(finish)
+            if early is not None:
+                return early
         return {"id": run_id, "status": status, "elapsed_ms": elapsed, **ctx.counts,
                 **({"error": fatal_error} if fatal_error else {}),
                 **({"logs": ctx.messages} if dry_run else {})}
@@ -441,7 +451,8 @@ class Scheduler:
 
     def close(self):
         self.manager.stop.set()
-        self.cron.shutdown(wait=True)
+        if self.cron.running:
+            self.cron.shutdown(wait=True)
         self.pool.shutdown(wait=True)
 
     def configure(self, source):
@@ -470,18 +481,24 @@ class Scheduler:
     def enqueue(self, source_id, mode, *, overrides=None, unlimited=False, trigger="web"):
         options_for(source_id, overrides or {}, scoped=True)
         claim = self.manager.claim(source_id, mode, trigger)
-        self.pool.submit(self.manager.execute, source_id, mode, overrides=overrides, unlimited=unlimited,
-                         trigger=trigger, claim=claim)
+        try:
+            self.pool.submit(self.manager.execute, source_id, mode, overrides=overrides, unlimited=unlimited,
+                             trigger=trigger, claim=claim)
+        except BaseException:
+            with self.manager.db.write() as conn:
+                conn.execute(update(runs).where(runs.c.id == claim[0], runs.c.status == "running").values(
+                    status="failed", finished_at=now(), heartbeat_at=now()))
+            raise
         return claim[0]
 
     def run_research(self):
         if not self.manager.stop.is_set() and refresh_status(self.manager.db)["status"] == "pending":
-            refresh_links(self.manager.db)
+            refresh_links(self.manager.db, stop=self.manager.stop)
 
     def retry_research(self):
         with self.manager.db.write() as conn:
             request_refresh(conn, retry=True)
-        return self.pool.submit(refresh_links, self.manager.db)
+        return self.pool.submit(refresh_links, self.manager.db, stop=self.manager.stop)
 
     def next_run(self, key):
         job = self.cron.get_job(key)

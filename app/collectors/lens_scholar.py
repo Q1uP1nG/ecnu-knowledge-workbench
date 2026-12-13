@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from ..db import digest, paper_keys, records, tombstones
 from ..store import Entry, doi_key, local_date
-from .base import BaseCollector, FetchError, clean
+from .base import lens_cache_valid, BaseCollector, FetchError, clean
 from .faculty import norm
 from .lens_patents import LENS_ID, OFFSET_LIMIT, token
 from .openalex import match_affiliation_units, paper_unit_names
@@ -91,15 +91,20 @@ class LensScholarCollector(BaseCollector):
             raise ValueError("Lens Scholar API 地址无效")
         try:
             raw = self.fetch(URL, json_body=payload, headers={"Authorization": "Bearer " + credential},
-                             follow_redirects=False, cache_response=False)
+                             follow_redirects=False, cache_response=False, require_body=True)
         except FetchError as exc:
             if exc.status in (401, 403):
                 raise ValueError("Lens 拒绝访问，请核对 LENS_API_TOKEN 与 Scholar API 权限。") from None
             raise
         if credential.encode() in raw:
             raise ValueError("Lens Scholar 响应包含凭据信息，已丢弃")
-        page = json.loads(raw) if raw else {"data": [], "total": 0}
-        if not isinstance(page, dict) or not isinstance(page.get("data"), list) or type(page.get("total")) is not int:
+        try:
+            page = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError("Lens Scholar 返回了无效的 JSON") from exc
+        if (not isinstance(page, dict) or not isinstance(page.get("data"), list)
+                or type(page.get("total")) is not int or page["total"] < len(page["data"])
+                or any(not isinstance(work, dict) for work in page["data"])):
             raise ValueError("Lens Scholar 返回了无法识别的分页结构")
         return page
 
@@ -115,14 +120,16 @@ class LensScholarCollector(BaseCollector):
                 "from": offset, "size": size}
 
     def pages(self, payload, credential):
-        for offset in range(0, OFFSET_LIMIT, payload["size"]):
+        offset = 0
+        while offset < OFFSET_LIMIT:
             page = self.request(payload | {"from": offset}, credential)
             if not page["data"]:
                 if offset < page["total"]:
                     raise ValueError("Lens Scholar 分页提前结束")
                 return
             yield page["data"]
-            if offset + len(page["data"]) >= page["total"]:
+            offset += len(page["data"])
+            if offset >= page["total"]:
                 return
         raise ValueError("Lens Scholar 达到分页上限，请按发表年份缩小范围。")
 
@@ -188,7 +195,7 @@ class LensScholarCollector(BaseCollector):
                     return
 
         if self.options.get("replay_cache"):
-            for _, raw in self.cached("application/json"):
+            for _, raw in self.cached("application/json", cache_if=lens_cache_valid):
                 emit_page(json.loads(raw)["data"], replay=True)
                 if self.ctx.partial:
                     return

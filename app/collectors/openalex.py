@@ -7,14 +7,15 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from ..attachments import Original
-from ..db import now, paper_keys, records
+from ..db import now, org, paper_keys, records
+from ..paper_evidence import authorship_works
 from ..paper_text import authors_in_credit, clean_paper_text
 from ..store import Entry, doi_key, education_affiliation, units
 from .base import BaseCollector, FetchError, clean, link
 from .faculty import norm
 
 
-def abstract_text(index, *, preserve_scripts=True):
+def abstract_text(index, *, preserve_scripts=True, preserve_mathml=True):
     if not isinstance(index, dict):
         return None
     positions = {}
@@ -22,7 +23,36 @@ def abstract_text(index, *, preserve_scripts=True):
         for offset in offsets:
             if isinstance(offset, int) and offset >= 0:
                 positions[offset] = word
-    return clean_paper_text(" ".join(positions[i] for i in sorted(positions)), preserve_scripts=preserve_scripts)
+    return clean_paper_text(" ".join(positions[i] for i in sorted(positions)), preserve_scripts=preserve_scripts,
+                            preserve_mathml=preserve_mathml)
+
+
+def openalex_page(body):
+    try:
+        payload = json.loads(body)
+        works = authorship_works("ecnu_openalex_papers", payload)
+        meta = payload.get("meta")
+        if not isinstance(meta, dict) or type(meta.get("count")) is not int or meta["count"] < 0:
+            raise ValueError("无效分页元数据")
+        return works, meta
+    except ValueError as exc:
+        raise ValueError("OpenAlex 返回了无法识别的分页结构") from exc
+
+
+def cacheable_page(body):
+    try:
+        openalex_page(body)
+    except ValueError:
+        return False
+    return True
+
+
+def replayable_page(body):
+    try:
+        authorship_works("ecnu_openalex_papers", json.loads(body))
+    except ValueError:
+        return False
+    return True
 
 
 def authorship_names(item, *, prefer_raw=False):
@@ -66,8 +96,8 @@ def paper_values(work):
     }
 
 
-def paper_unit_names(db):
-    rows = units(db)
+def paper_unit_names(db, conn=None):
+    rows = units(db) if conn is None else conn.execute(select(org).where(org.c.archived.is_(False))).mappings().all()
     aliases = {row["name"]: [row["name"]] for row in rows}
     config = db.config["sources"]["ecnu_faculty"]
     for children in config["parents"].values():
@@ -97,7 +127,7 @@ class OpenAlexCollector(BaseCollector):
         try:
             self.collect_window(strategy)
         except FetchError as exc:
-            if strategy != "updated" or exc.status != 403 or "daily sync" not in str(exc):
+            if strategy != "updated" or exc.status != 403 or "daily sync" not in str(exc).casefold():
                 raise
             self.ctx.log("warning", "OpenAlex 更新日期过滤需要 Daily Sync 权限，改按发表日期重叠扫描")
             self.collect_window("publication")
@@ -170,10 +200,7 @@ class OpenAlexCollector(BaseCollector):
         while True:
             paging = state["paging"]
             page_args = args | ({"cursor": state["cursor"]} if paging == "cursor" else {"page": state["page"]})
-            payload = json.loads(self.fetch(self.config["url"], params=page_args))
-            works, meta = payload.get("results"), payload.get("meta")
-            if not isinstance(works, list) or not isinstance(meta, dict):
-                raise ValueError("OpenAlex 返回了无法识别的分页结构")
+            works, meta = openalex_page(self.fetch(self.config["url"], params=page_args, cache_if=cacheable_page))
             for i, work in enumerate(works):
                 work_id = openalex_work_id(work)
                 if work_id in scanned:
@@ -210,7 +237,7 @@ class OpenAlexCollector(BaseCollector):
     def emit_work(self, work, unit_names):
         work_id = openalex_work_id(work)
         aliases = tuple(filter(None, (f"openalex:{work_id}", doi_key(work.get("doi")))))
-        matches = self.match_units(work, unit_names)
+        matches = tuple(self.match_units(work, unit_names)) if isinstance(work.get("authorships"), list) else None
         access = work.get("open_access") or {}
         best, primary = work.get("best_oa_location") or {}, work.get("primary_location") or {}
         public = access.get("is_oa", primary.get("is_oa")) is True
@@ -221,14 +248,14 @@ class OpenAlexCollector(BaseCollector):
         originals = ((Original("source_pdf", direct or landing, f"{work_id}.pdf", fetchable=bool(direct)),)
                      if has_access_metadata and (direct or landing) else ())
         self.ctx.emit(Entry("papers", aliases[0], paper_values(work), f"https://openalex.org/{work_id}",
-                            org_ids=tuple(matches), aliases=aliases, attachments=originals))
+                             org_ids=matches, aliases=aliases, attachments=originals))
 
     def replay(self):
         with self.ctx.db.engine.connect() as conn:
             known = set(conn.scalars(select(paper_keys.c.key))) | set(conn.scalars(select(records["papers"].c.unique_key)))
         names = self.unit_names()
         seen = set()
-        for _, raw in self.cached("application/json"):
+        for _, raw in self.cached("application/json", cache_if=replayable_page):
             self.ctx.heartbeat()
             for work in json.loads(raw).get("results", []):
                 key = "openalex:" + (work.get("id") or "").rstrip("/").rsplit("/", 1)[-1].upper()

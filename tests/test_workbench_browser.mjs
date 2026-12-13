@@ -11,6 +11,9 @@ import test from "node:test";
 const browserPath = process.env.KB_TEST_BROWSER;
 const run = { id: 7, source_id: "fixture", status: "succeeded", mode: "incremental", started_at: "2026-12-03T00:00:00Z",
   inserted: 1, updated: 0, skipped: 0, failed: 0 };
+const downloadName = "workbench-native-fixture.zip";
+const downloadRoute = "/api/export/download/" + "a".repeat(32);
+const downloadContent = "workbench download fixture";
 
 async function waitFor(check, label) {
   for (let i = 0; i < 100; i++) {
@@ -21,11 +24,27 @@ async function waitFor(check, label) {
 }
 
 function fixture() {
+  let downloadable = false;
   return createServer(async (request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const route = url.pathname;
+    if (route === downloadRoute) {
+      if (!downloadable) return response.writeHead(404).end();
+      downloadable = false;
+      response.writeHead(200, { "Content-Type": "application/zip", "Content-Length": Buffer.byteLength(downloadContent),
+        "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}` });
+      response.write(downloadContent.slice(0, 9));
+      await delay(250);
+      response.end(downloadContent.slice(9));
+      return;
+    }
     if (route.startsWith("/api/")) {
-      let payload = [];
+      let payload;
+      if (route === "/api/export/bundle" && url.searchParams.get("prepare") === "true") {
+        if (request.method !== "POST") return response.writeHead(405).end();
+        downloadable = true;
+        payload = { url: downloadRoute, filename: downloadName, truncated: 3 };
+      }
       if (route === "/api/schema" || route === "/api/research-refresh") payload = {};
       if (route === "/api/sources") {
         payload = [{ id: "fixture", label: "Fixture source", enabled: false, cron: "0 4 * * *", options: {} }];
@@ -41,6 +60,7 @@ function fixture() {
         });
         payload = { run: { ...run, id: Number(logRoute[1]) }, logs, has_older: !before };
       }
+      if (payload === undefined) return response.writeHead(404).end();
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify(payload));
       return;
     }
@@ -59,7 +79,7 @@ function fixture() {
   });
 }
 
-test("real Vue and CSS keep logs scrollable, paginated and keyboard accessible", {
+test("real Vue supports accessible logs and starts a browser-managed export", {
   skip: !browserPath && "Set KB_TEST_BROWSER to a Chromium headless executable",
   timeout: 45000,
 }, async () => {
@@ -141,6 +161,15 @@ test("real Vue and CSS keep logs scrollable, paginated and keyboard accessible",
       await waitFor(() => evaluate('!document.querySelector(".log-panel") && !!document.querySelector(".plan-panel")'),
         "Enter did not leave the log view");
     }
+    await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: profile });
+    await send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/#export?tab=export` });
+    await waitFor(() => evaluate('!!document.querySelector(".export-submit")'), "Export controls were not available");
+    await evaluate('document.querySelector(\'input[name="export-format"][value="bundle"]\').click()');
+    await enter(".export-submit");
+    await waitFor(() => evaluate('document.querySelector(".notice")?.textContent.includes("完整 JSONL")'),
+      "The prepared download did not report truncation");
+    await waitFor(async () => (await readFile(join(profile, downloadName), "utf8").catch(() => "")) === downloadContent,
+      "Chromium did not save the prepared ZIP transfer");
   } finally {
     socket?.close();
     browser.kill();

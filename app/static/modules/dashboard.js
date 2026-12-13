@@ -45,7 +45,7 @@ export default {
         this.dashboardReadAt = new Date().toISOString();
       } catch (err) {
         this.dashboardUnavailable = true;
-        this.error = err.message;
+        if (this.page === "dashboard") this.error = err.message;
       }
     },
     async seedExample() {

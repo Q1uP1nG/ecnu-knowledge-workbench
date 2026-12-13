@@ -188,7 +188,7 @@ class PhaseTwo(unittest.TestCase):
 
     def test_openalex_limit_independent_of_page_size(self):
         class Collector(OpenAlexCollector):
-            def fetch(self, _url, *, params):
+            def fetch(self, _url, *, params, cache_if=None):
                 if params["per_page"] != 100 or params["page"] != 1 or params["sort"] != "publication_date:desc":
                     raise AssertionError(params)
                 works = [{"id": f"https://openalex.org/W{i}", "title": f"论文 {i}"} for i in range(1, 101)]

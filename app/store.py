@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from urllib.parse import unquote, urlsplit
@@ -10,6 +11,7 @@ from sqlalchemy import Integer, String, and_, case, cast, delete, func, or_, sel
 from sqlalchemy.dialects.sqlite import insert
 
 from .db import (attachments, digest, faculty_person_profiles, now, org, paper_doi_conflicts, paper_faculty, paper_keys, paper_org,
+                 paper_org_sources,
                  patent_faculty, patent_keys, patent_publications, patent_revoked_keys, records, request_refresh, research_link_overrides,
                  sequences, tombstones)
 from .errors import NotFound
@@ -36,7 +38,7 @@ class Entry:
     values: dict
     url: str
     org_id: int | None = None
-    org_ids: tuple[int, ...] = ()
+    org_ids: tuple[int, ...] | None = None
     aliases: tuple[str, ...] = ()
     evidence_date: str = ""
     attachments: tuple = ()
@@ -272,7 +274,7 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
     if entry.kind == "faculty" and entry.faculty_supplement:
         result, record_id = supplement_faculty(conn, source_id, entry, values, prior_faculty)
         return (result, record_id) if return_id else result
-    fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids), entry.evidence_date])
+    fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids or ()), entry.evidence_date])
     found = stable_patent or conn.execute(select(table).where(table.c.unique_key == entry.key)).mappings().one_or_none()
     if entry.kind == "patents":
         found = find_patent(conn, lookup, values[spec.title], found)
@@ -306,6 +308,10 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
                 result = "updated"
             else:
                 result = "skipped"
+            if entry.org_ids is not None and "@org_unit_id" not in found["locked_fields"]:
+                if sync_paper_source_units(conn, found["id"], source_id, entry.org_ids):
+                    conn.execute(update(table).where(table.c.id == found["id"]).values(updated_at=now()))
+                    result = "updated"
             return (result, found["id"]) if return_id else result
         if not values.get("技术摘要") and previous.get("技术摘要"):
             values.pop("技术摘要", None)
@@ -442,19 +448,40 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
                 continue
             if not alias.startswith("title:"):
                 conn.execute(insert(aliases_table).values(key=alias, record_id=record_id).on_conflict_do_nothing())
-    if entry.kind == "papers" and entry.org_ids and not (
+    if entry.kind == "papers" and entry.org_ids is not None and not (
             found and "@org_unit_id" in found["locked_fields"]):
-        desired = dict.fromkeys(entry.org_ids, "source")
-        current = dict(conn.execute(select(paper_org.c.unit_id, paper_org.c.basis)
-                                    .where(paper_org.c.paper_id == record_id)).all())
-        if current != desired:
-            conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id))
-            conn.execute(insert(paper_org), [dict(paper_id=record_id, unit_id=unit, basis=basis)
-                                             for unit, basis in desired.items()])
-            if result == "skipped":
-                conn.execute(update(table).where(table.c.id == record_id).values(updated_at=now()))
-                result = "updated"
+        if sync_paper_source_units(conn, record_id, source_id, entry.org_ids) and result == "skipped":
+            conn.execute(update(table).where(table.c.id == record_id).values(updated_at=now()))
+            result = "updated"
     return (result, record_id) if return_id else result
+
+
+def sync_paper_source_units(conn, record_id, source_id, unit_ids):
+    desired = set(unit_ids)
+    if source_id is None:
+        if not desired:
+            return False
+        added = conn.execute(insert(paper_org).on_conflict_do_nothing(),
+                             [{"paper_id": record_id, "unit_id": unit_id, "basis": "legacy"}
+                              for unit_id in sorted(desired)])
+        return added.rowcount > 0
+    evidence = paper_org_sources
+    scope = (evidence.c.paper_id == record_id, evidence.c.source_id == source_id)
+    prior = set(conn.scalars(select(evidence.c.unit_id).where(*scope)))
+    if prior == desired:
+        return False
+    if removed := prior - desired:
+        conn.execute(delete(evidence).where(*scope, evidence.c.unit_id.in_(removed)))
+        still_supported = select(evidence.c.unit_id).where(evidence.c.paper_id == record_id)
+        conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id, paper_org.c.basis == "source",
+                                             paper_org.c.unit_id.in_(removed), paper_org.c.unit_id.not_in(still_supported)))
+    if added := desired - prior:
+        conn.execute(insert(evidence), [{"paper_id": record_id, "source_id": source_id, "unit_id": unit_id}
+                                        for unit_id in sorted(added)])
+        conn.execute(insert(paper_org).on_conflict_do_update(index_elements=["paper_id", "unit_id"],
+                     set_={"basis": "source"}, where=paper_org.c.basis != "manual"),
+                     [{"paper_id": record_id, "unit_id": unit_id, "basis": "source"} for unit_id in sorted(added)])
+    return True
 
 
 def backfill_patent_fields(conn, record_id, entry, source_id):
@@ -508,6 +535,8 @@ def manual_patent_change(conn, found, values, merged):
 
     if revoked_primary:
         for field, dated in (("申请号", "申请日"), ("公开/公告号", "公开/公告日")):
+            if field not in changed and field in locked and keys_for(old, (field,)) & revoked_primary:
+                raise Conflict(f"{field}已锁定，请同时核对并修改关联号码")
             if field not in changed and field not in locked and keys_for(old, (field,)) & revoked_primary:
                 merged[field] = None
                 if dated not in locked and (dated not in values or values[dated] == old.get(dated)):
@@ -845,7 +874,10 @@ def record_filters(table, query, review, *, unit_scope="all", profile_state="all
                    year_from=None, year_to=None, link_review="all"):
     filters = []
     if query:
-        text_match = cast(table.c["values"], String).contains(query, autoescape=True)
+        values = func.json_tree(table.c["values"]).table_valued("type", "atom").alias()
+        value_match = select(1).select_from(values).where(values.c.type.in_(("text", "integer", "real")),
+                    cast(values.c.atom, String).contains(query, autoescape=True)).correlate(table).exists()
+        text_match = or_(value_match, table.c.record_code.contains(query, autoescape=True))
         numbers = patent_search_numbers(query) if table is records["patents"] else ()
         checks = [condition for number in numbers if (condition := patent_number_search(table, number)) is not None]
         exact_number = len(numbers) == 1 and patent_number_text(query) == numbers[0]
@@ -986,9 +1018,18 @@ def list_records(db, kind, *, query="", review=None, unit_id=None, limit=25, off
                     later_year = year < cursor_year if sort == "year_desc" else year > cursor_year
                     older = or_(later_year, year.is_(None), and_(year == cursor_year, older))
             filters.append(older)
-        total = conn.scalar(select(func.count()).select_from(table).where(*filters))
-        query = select(table).where(*filters).order_by(*order).offset(offset).limit(limit)
-        rows = [dict(row) for row in conn.execute(query).mappings()]
+        if query:
+            # Compute the count in the same pass over the matching IDs. Only hydrate a page.
+            page = select(table.c.id, func.count().over()).where(*filters).order_by(*order).offset(offset).limit(limit)
+            matches = conn.execute(page).all()
+            total = matches[0][1] if matches else (
+                conn.scalar(select(func.count()).select_from(table).where(*filters)) if offset else 0)
+            filters = [table.c.id.in_([row[0] for row in matches])]
+            offset = 0
+        else:
+            total = conn.scalar(select(func.count()).select_from(table).where(*filters))
+        statement = select(table).where(*filters).order_by(*order).offset(offset).limit(limit)
+        rows = [dict(row) for row in conn.execute(statement).mappings()]
         result = {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
         return result | {"platform_scholars": True} if aggregated else result
 
@@ -1110,19 +1151,36 @@ def descendants(rows, unit_id, *, respect_enabled=False):
 
 
 def sync_units(db, data, guard=None):
+    data = tuple(data)
     with db.write() as conn:
         if guard:
             guard(conn)
         lookup = {row["unit_key"]: row for row in conn.execute(select(org)).mappings()}
-        by_name = {row["name"]: row for row in lookup.values() if not row["archived"]}
+        assigned = {lookup[item.key]["id"] for item in data if item.key in lookup}
+        by_parent_name = defaultdict(dict)
+        for row in lookup.values():
+            by_parent_name[row["parent_id"], norm(row["name"])][row["id"]] = row
         changed = False
         for item in data:
-            old = lookup.get(item.key) or by_name.get(item.name)
+            parent = lookup.get(item.parent_key)
+            if item.parent_key and (parent is None or parent["archived"]):
+                continue
+            parent_id = parent["id"] if parent else None
+            identity = (parent_id, norm(item.name))
+            old = lookup.get(item.key)
+            if old is None:
+                candidates = [row for row in by_parent_name[identity].values() if row["id"] not in assigned]
+                active = [row for row in candidates if not row["archived"]]
+                if by_parent_name[identity] and all(row["archived"] for row in by_parent_name[identity].values()):
+                    continue
+                candidates = active or candidates
+                if len(candidates) == 1:
+                    old = candidates[0]
             if old and (old["manual"] or old["archived"]):
                 lookup[item.key] = old
+                assigned.add(old["id"])
                 continue
-            parent = lookup.get(item.parent_key)
-            row = dict(name=item.name, type=item.type, parent_id=parent["id"] if parent else None,
+            row = dict(name=item.name, type=item.type, parent_id=parent_id,
                        website_url=item.website_url or (old["website_url"] if old else ""),
                        faculty_url=item.faculty_url or (old["faculty_url"] if old else ""))
             if old:
@@ -1130,9 +1188,12 @@ def sync_units(db, data, guard=None):
                 if any(old[key] != value for key, value in row.items()):
                     conn.execute(update(org).where(org.c.id == unit_id).values(**row))
                     changed = True
+                by_parent_name[old["parent_id"], norm(old["name"])].pop(unit_id, None)
             else:
                 unit_id = conn.execute(insert(org).values(**row, unit_key=item.key)).inserted_primary_key[0]
                 changed = True
             lookup[item.key] = row | {"id": unit_id, "manual": False, "archived": False}
+            assigned.add(unit_id)
+            by_parent_name[identity][unit_id] = lookup[item.key]
         if changed:
             request_refresh(conn)

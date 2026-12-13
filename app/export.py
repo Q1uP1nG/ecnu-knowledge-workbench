@@ -2,13 +2,17 @@ import csv
 import json
 import re
 from collections import Counter, defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, SpooledTemporaryFile, TemporaryDirectory, gettempdir
+from threading import Lock
+from time import monotonic, time
+from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -17,9 +21,10 @@ from sqlalchemy import func, select
 
 from .attachments import attachment_read_lease, clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
+from .errors import NotFound
 from .schema import (AMOUNTS, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, PATENT_NUMBER_FIELDS,
                      POLICY, RESEARCH, SERVICE, SPECS)
-from .store import UNIT_RECORD_KINDS, local_date, record_filters, unit_record_filter
+from .store import UNIT_RECORD_KINDS, Conflict, local_date, record_filters, unit_record_filter
 
 GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",),
           RESEARCH: UNIT_RECORD_KINDS}
@@ -84,12 +89,16 @@ def data_row_height(values, widths):
     return 18 + (max_lines - 1) * 16
 
 
-def write_row(sheet, target, values, *, header=False, widths=None):
+def write_row(sheet, target, values, *, header=False, widths=None, hyperlink=None):
+    cells = []
     sheet.row_dimensions[target].height = 24 if header else data_row_height(values, widths)
     for i, value in enumerate(values, 1):
         if isinstance(value, str):
             value = ILLEGAL_CHARACTERS_RE.sub("", value)
-        cell = sheet.cell(target, i, value)
+        cell = WriteOnlyCell(sheet, value) if sheet.parent.write_only else sheet.cell(target, i, value)
+        cells.append(cell)
+        if hyperlink and hyperlink[0] == i and value:
+            cell.hyperlink = hyperlink[1]
         if isinstance(value, str):
             cell.data_type = "s"
         if header:
@@ -97,6 +106,9 @@ def write_row(sheet, target, values, *, header=False, widths=None):
             cell.fill = PatternFill("solid", fgColor="243D63")
         else:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
+    if sheet.parent.write_only:
+        sheet.append(cells)
+        del sheet.row_dimensions[target]
 
 
 def export_cell(value, strict, affected, key):
@@ -117,8 +129,23 @@ def excel_filename(kind, stamp=None):
 
 
 def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, filters=()):
-    workbook = Workbook()
-    workbook.remove(workbook.active)
+    workbook = Workbook(write_only=not template)
+    try:
+        return _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters)
+    except BaseException:
+        if workbook.write_only:
+            for sheet in workbook:
+                if sheet._writer is not None:
+                    if not sheet.closed:
+                        sheet.close()
+                    if Path(sheet._writer.out).exists():
+                        sheet._writer.cleanup()
+        raise
+
+
+def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters):
+    if template:
+        workbook.remove(workbook.active)
     affected = set()
     for kind, sheet_name in EXCEL_SHEETS.items():
         if kinds_filter is not None and kind not in kinds_filter:
@@ -128,6 +155,8 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
         fields = column_names(kind)
         widths = {i: 46 if field in WIDE_FIELDS else max(16, len(field) * 2 + 3)
                   for i, field in enumerate(fields, 1)}
+        for i, width in widths.items():
+            sheet.column_dimensions[get_column_letter(i)].width = width
         row_index = 1
         write_row(sheet, row_index, fields, header=True)
         if template:
@@ -166,16 +195,12 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
                         entry = entry | {field: str(entry[field]) for field in PATENT_NUMBER_FIELDS
                                          if entry.get(field) is not None}
                     values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
-                    write_row(sheet, row_index, values, widths=widths)
                     url = row["source_url"] or ""
-                    if kind == "policies" and url.startswith(("https://", "http://")):
-                        cell = sheet.cell(row_index, fields.index("来源") + 1)
-                        if cell.value:
-                            cell.hyperlink = url
+                    hyperlink = ((fields.index("来源") + 1, url) if kind == "policies"
+                                 and url.startswith(("https://", "http://")) else None)
+                    write_row(sheet, row_index, values, widths=widths, hyperlink=hyperlink)
                     row_index += 1
-        sheet.auto_filter.ref = sheet.dimensions
-        for i, width in widths.items():
-            sheet.column_dimensions[get_column_letter(i)].width = width
+        sheet.auto_filter.ref = sheet.dimensions if template else f"A1:{get_column_letter(len(fields))}{row_index-1}"
     workbook.save(target)
     return len(affected)
 
@@ -225,8 +250,107 @@ def json_lines(db, kinds, review):
         yield from iter_json(conn, kinds, review)
 
 
+def jsonl_download(db, kinds, review):
+    # Finish the consistent snapshot before a slow HTTP client can pin the WAL.
+    with SpooledTemporaryFile(max_size=1024 * 1024) as stream:
+        for line in json_lines(db, kinds, review):
+            stream.write(line.encode("utf-8"))
+        stream.seek(0)
+        yield from iter(lambda: stream.read(1024 * 1024), b"")
+
+
+def export_folder():
+    folder = Path(gettempdir()) / "jianxi-export"
+    folder.mkdir(exist_ok=True, mode=0o700)
+    if folder.is_symlink() or folder.resolve() != folder.absolute():
+        raise ValueError("导出目录不能是链接")
+    return folder
+
+
+class PreparedExports:
+    def __init__(self):
+        self.lock = Lock()
+        self.files = {}
+        self.pending = 0
+        self.max_bytes = 2 * 1024**3
+        for path in export_folder().glob("export-*"):
+            try:
+                if path.suffix in (".zip", ".jsonl") and not path.is_symlink() and path.stat().st_mtime < time() - 86400:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+    def expire(self):
+        with self.lock:
+            self._expire(monotonic())
+
+    @contextmanager
+    def reserve(self):
+        with self.lock:
+            self._expire(monotonic())
+            if len(self.files) + self.pending >= 16 or self.used_bytes() >= self.max_bytes:
+                raise Conflict("待下载文件过多，请稍后重试")
+            self.pending += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.pending -= 1
+
+    def used_bytes(self):
+        return sum(item[1].stat().st_size for item in self.files.values() if item[1].exists())
+
+    def _expire(self, now):
+        for token, (expires, path, *_) in list(self.files.items()):
+            if expires <= now:
+                try:
+                    path.unlink(missing_ok=True)
+                except PermissionError:
+                    continue
+                del self.files[token]
+
+    def register(self, path, name, media_type, truncated=0):
+        try:
+            with self.lock:
+                now = monotonic()
+                self._expire(now)
+                if len(self.files) >= 16 or self.used_bytes() + path.stat().st_size > self.max_bytes:
+                    raise Conflict("待下载文件过多，请稍后重试")
+                token = uuid4().hex
+                self.files[token] = (now + 300, path, name, media_type, truncated)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return {"url": f"/api/export/download/{token}", "filename": name, "truncated": truncated}
+
+    def take(self, token):
+        with self.lock:
+            self._expire(monotonic())
+            item = self.files.pop(token, None)
+        if item is None:
+            raise NotFound("下载文件已领取或过期，请重新生成")
+        return item[1:]
+
+    def close(self):
+        with self.lock:
+            self._expire(float("inf"))
+
+
+def jsonl_file(db, kinds, review):
+    with NamedTemporaryFile(dir=export_folder(), prefix="export-", suffix=".jsonl", delete=False) as stream:
+        path = Path(stream.name)
+        try:
+            for line in json_lines(db, kinds, review):
+                stream.write(line.encode("utf-8"))
+        except BaseException:
+            stream.close()
+            path.unlink(missing_ok=True)
+            raise
+    return path
+
+
 def bundle_file(db, review, strict=False, *, school=False, include_originals=True, stamp=None):
-    with NamedTemporaryFile(suffix=".zip", delete=False) as temporary:
+    with NamedTemporaryFile(dir=export_folder(), prefix="export-", suffix=".zip", delete=False) as temporary:
         output = Path(temporary.name)
     try:
         lease = attachment_read_lease(db) if include_originals else nullcontext()

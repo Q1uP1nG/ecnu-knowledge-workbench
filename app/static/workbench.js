@@ -3,10 +3,10 @@ import { readRoute, writeRoute } from "./route.js?v=relation-review";
 import dashboard from "./modules/dashboard.js?v=workbench-modules";
 import units from "./modules/units.js?v=patent-application-number";
 import sources from "./modules/sources.js?v=audit-fixes";
-import library from "./modules/library.js?v=bulk-target-versions";
+import library from "./modules/library.js?v=filters-at-execution";
 import drawer from "./modules/drawer.js?v=faculty-keyword-layout";
-import drawerRelations from "./modules/drawer-relations.js?v=audit-fixes";
-import exchange from "./modules/exchange.js?v=delivery-structure";
+import drawerRelations from "./modules/drawer-relations.js?v=relation-identities";
+import exchange from "./modules/exchange.js?v=prepared-downloads";
 
 const pages = {
   dashboard: { label: "总览", title: "采集总览", description: "查看知识库规模、院系覆盖与最近采集进度。", icon: "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z" },
@@ -91,7 +91,7 @@ const shell = {
       if (target === "units") await this.loadUnits();
       if (target === "sources") {
         this.sourceTab = route.tab;
-        this.sourceRunFilter = runFilter;
+        this.sourceRunFilter = route.filter || runFilter;
         if (route.run) await this.selectRun(route.run);
         else if (route.tab === "runs") { this.activeRun = null; this.runInfo = null; this.runLogs = []; }
         await this.loadSources();

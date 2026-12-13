@@ -43,6 +43,8 @@ class ScienceParkCollector(BaseCollector):
             for url in urls:
                 try:
                     self.service_url(url, category)
+                except Cancelled:
+                    raise
                 except Exception as exc:
                     self.ctx.failure(f"服务页解析异常：{exc}", url)
         self.news()
@@ -62,6 +64,8 @@ class ScienceParkCollector(BaseCollector):
                 try:
                     content = self.fetch(target)
                     self.service(target, category, BeautifulSoup(content, "lxml"), content)
+                except Cancelled:
+                    raise
                 except Exception as exc:
                     self.ctx.failure(f"服务文章解析异常：{exc}", target)
             if any(links):
@@ -232,6 +236,8 @@ class ScienceParkCollector(BaseCollector):
                 evidence_date = read_date(text_of(context))
                 try:
                     self.news_article(article_url, evidence_date)
+                except Cancelled:
+                    raise
                 except Cancelled:
                     raise
                 except Exception as exc:

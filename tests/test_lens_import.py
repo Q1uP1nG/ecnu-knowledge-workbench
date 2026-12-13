@@ -440,10 +440,12 @@ class LensAndImport(unittest.TestCase):
             workbook[SERVICE].cell(2, 1, "纸质材料处理")
             payload = bytes_of(workbook).getvalue()
             files = {"file": ("template.xlsx", payload)}
-            preview = client.post("/api/import/xlsx", files=files).json()
+            settings = {"review_status": "approved"}
+            preview = client.post("/api/import/xlsx", files=files, data=settings).json()
             self.assertEqual(preview["tables"]["services"]["will_insert"], 1)
             self.assertFalse(preview["committed"])
-            saved = client.post("/api/import/xlsx", files=files, data={"dry_run": "false", "review_status": "approved"})
+            saved = client.post("/api/import/xlsx", files=files,
+                                data=settings | {"dry_run": "false", "expected_plan": preview["plan"]})
             self.assertEqual(saved.status_code, 200, saved.text)
             self.assertTrue(saved.json()["committed"], saved.text)
         self.assertEqual(self.all("services")[0]["review_status"], "approved")
@@ -598,8 +600,11 @@ class LensAndImport(unittest.TestCase):
             self.assertEqual(row["review_status"], "approved")
             self.assertEqual(row["locked_fields"], ["@org_unit_id", "技术摘要"])
             self.assertEqual(set(row["org_unit_ids"]), {self.unit, other, new})
-            response = client.post("/api/import/xlsx", files={"file": ("test.xlsx", data.getvalue())},
-                                   data={"dry_run": "false", "review_status": "pending", "overwrite_review": "true"})
+            files = {"file": ("test.xlsx", data.getvalue())}
+            settings = {"review_status": "pending", "overwrite_review": "true"}
+            preview = client.post("/api/import/xlsx", files=files, data=settings).json()
+            response = client.post("/api/import/xlsx", files=files,
+                                   data=settings | {"dry_run": "false", "expected_plan": preview["plan"]})
             self.assertTrue(response.json()["committed"])
             self.assertEqual(client.get(f"/api/records/papers/{paper}").json()["review_status"], "pending")
 

@@ -9,7 +9,7 @@ from ..lens_credential import windows_saved_token
 from ..patent_documents import GRANT_ANNOUNCEMENT, PUBLICATION, patent_date, publication_document, publication_summary
 from ..patent_identity import application_parts, complete_cn_application_number, patent_key, patent_number_key
 from ..store import Entry
-from .base import BaseCollector, FetchError, clean
+from .base import lens_cache_valid, BaseCollector, FetchError, clean
 from .transfer import person_names
 
 SOURCE_ID = "ecnu_lens_patents"
@@ -64,16 +64,18 @@ class LensPatentCollector(BaseCollector):
             raise ValueError("Lens Patent API 地址无效")
         try:
             raw = self.fetch(url, json_body=payload, headers={"Authorization": "Bearer " + credential},
-                             follow_redirects=False, cache_response=False)
+                             follow_redirects=False, cache_response=False, require_body=True)
         except FetchError as exc:
             if exc.status in (401, 403):
                 raise ValueError("Lens 拒绝访问，请核对 LENS_API_TOKEN 与 Patent API 权限。") from None
             raise
         try:
-            page = json.loads(raw) if raw else {"data": [], "total": 0}
+            page = json.loads(raw)
         except (ValueError, UnicodeError):
             raise ValueError("Lens 返回了无效的 JSON") from None
-        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+        if (not isinstance(page, dict) or not isinstance(page.get("data"), list)
+                or type(page.get("total")) is not int or page["total"] < len(page["data"])
+                or any(not isinstance(item, dict) for item in page["data"])):
             raise ValueError("Lens 返回了无法识别的专利列表")
         # Save successful result data only. Scrub any credential echoed by the server.
         def scrub(value):
@@ -87,7 +89,7 @@ class LensPatentCollector(BaseCollector):
             return value
 
         page = scrub({"data": page["data"], "total": page.get("total")})
-        if type(page["total"]) is not int or page["total"] <= OFFSET_LIMIT:
+        if page["total"] <= OFFSET_LIMIT:
             self.snapshot(url, digest(payload), json.dumps(page, ensure_ascii=False).encode(), "application/json", 200)
         return page
 
@@ -188,7 +190,7 @@ class LensPatentCollector(BaseCollector):
 
     def collect(self):
         if self.options.get("replay_cache"):
-            for _, raw in self.cached("application/json"):
+            for _, raw in self.cached("application/json", cache_if=lens_cache_valid):
                 for patent in json.loads(raw)["data"]:
                     self.ctx.heartbeat()
                     self.emit_patent(patent)

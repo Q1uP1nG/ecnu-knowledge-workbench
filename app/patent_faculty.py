@@ -2,14 +2,14 @@ import re
 from collections import Counter, defaultdict
 from itertools import combinations
 
-from sqlalchemy import select, update
+from sqlalchemy import bindparam, select, update
 
 from .collectors.faculty import person_name
 from .collectors.transfer import leading_affiliation, person_names
 from .db import now, paper_faculty, patent_faculty, records
 from .faculty_identity import canonical_faculty, faculty_groups, unique_faculty
 from .paper_authors import MANUAL_EVIDENCE, UNIQUE_SCHOOL_NAME
-from .paper_faculty import active_affiliations, link_overrides, sync_faculty_links
+from .paper_faculty import active_affiliations, link_overrides, plan_faculty_links
 from .store import norm
 
 
@@ -171,7 +171,8 @@ def inventor_links(candidates, scoped, academic_teachers, domains, coworkers, co
 
 def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
     patents = records["patents"]
-    with (db.engine.connect() if dry_run else db.write()) as conn:
+
+    def plan(conn):
         record_ids = None
         if patent_codes is not None:
             codes = set(patent_codes)
@@ -269,13 +270,15 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
                     desired[patent_id, teacher] = dict(link)
                     legacy_retained += 1
         desired.update(included)
-        report = sync_faculty_links(conn, patent_faculty, "patent_id", desired, dry_run, record_ids=record_ids)
-        if not dry_run:
-            stamp = now()
-            for patent_id, unit_id in updates.items():
-                conn.execute(update(patents).where(patents.c.id == patent_id).values(
-                    org_unit_id=unit_id, org_unit_basis="inferred" if unit_id else None, updated_at=stamp))
-    return report | {"patents": len({patent for patent, _ in desired}), "legacy_retained": legacy_retained,
-                     "affiliations": {"total": len(works) if record_ids is None else len(record_ids),
-                                      "before": before, "filled": filled, "removed": removed,
-                                      "after": before + filled - removed}}
+        report, writes = plan_faculty_links(conn, patent_faculty, "patent_id", desired, dry_run, record_ids=record_ids)
+        if updates:
+            statement = update(patents).where(patents.c.id == bindparam("patent_id")).values(updated_at=now())
+            writes.append((statement, [{"patent_id": patent_id, "org_unit_id": unit_id,
+                                       "org_unit_basis": "inferred" if unit_id else None}
+                                      for patent_id, unit_id in updates.items()]))
+        return report | {"patents": len({patent for patent, _ in desired}), "legacy_retained": legacy_retained,
+                         "affiliations": {"total": len(works) if record_ids is None else len(record_ids),
+                                          "before": before, "filled": filled, "removed": removed,
+                                          "after": before + filled - removed}}, writes
+
+    return db.apply_research_plan(plan, dry_run=dry_run)

@@ -2,6 +2,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
+from sqlalchemy.exc import OperationalError
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +20,7 @@ from sqlalchemy.engine import URL
 
 from .schema import SPECS
 from .patent_identity import patent_key, patent_lookup_keys
+from .errors import ResearchInputsChanged
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config" / "sources.yaml"
@@ -53,7 +56,9 @@ def paper_keys_need_cascade(conn):
 def research_schema_needs_migration(execute):
     return (any(not list(execute(f"PRAGMA table_info({table})")) for table in (
                 "paper_doi_conflicts", "faculty_profile_checks", "research_link_overrides",
-                "paper_source_authors", "patent_revoked_keys", "patent_publications", "faculty_keyword_states")) or
+                "paper_source_authors", "paper_org_source_units", "paper_authorship_latest", "patent_revoked_keys", "patent_publications",
+                "faculty_keyword_states", "research_refresh", "research_revision")) or
+            "authorship_indexed" not in {row[1] for row in execute("PRAGMA table_info(raw_snapshots)")} or
             "basis" not in {row[1] for row in execute("PRAGMA table_info(paper_org_units)")} or
             not {"org_unit_basis", "number_key"} <= {row[1] for row in execute("PRAGMA table_info(kb_patents)")})
 
@@ -131,6 +136,7 @@ snapshots = Table("raw_snapshots", metadata,
     Column("fetched_at", String, nullable=False),
     Column("last_seen_at", String, nullable=False),
     Column("content_gzip", LargeBinary, nullable=False),
+    Column("authorship_indexed", Boolean, nullable=False, server_default="0"),
     UniqueConstraint("source_id", "request_key", "content_hash"),
 )
 sequences = Table("record_sequences", metadata,
@@ -152,6 +158,18 @@ paper_authorship_evidence = Table("paper_authorship_evidence", metadata,
     Column("snapshot_id", Integer, nullable=False),
     Column("content_gzip", LargeBinary, nullable=False),
 )
+paper_authorship_latest = Table("paper_authorship_latest", metadata,
+    Column("source_id", ForeignKey("crawl_sources.id"), primary_key=True),
+    Column("work_key", String, primary_key=True),
+    Column("doi", String),
+    Column("observed_at", String, nullable=False),
+    Column("snapshot_id", Integer, nullable=False),
+    Column("content_hash", String, nullable=False),
+    Column("content_gzip", LargeBinary, nullable=False),
+)
+Index("ix_paper_authorship_latest_doi", paper_authorship_latest.c.source_id, paper_authorship_latest.c.doi)
+unindexed_authorship = Index("ix_raw_unindexed_authorship", snapshots.c.source_id, snapshots.c.last_seen_at.desc(),
+    snapshots.c.id.desc(), sqlite_where=snapshots.c.authorship_indexed.is_(False) & (snapshots.c.http_status == 200))
 research_refresh = Table("research_refresh", metadata,
     Column("id", Integer, primary_key=True),
     Column("requested", Integer, nullable=False, default=0),
@@ -168,7 +186,8 @@ def request_refresh(conn, *, retry=False):
     table = research_refresh
     stmt = insert(table).values(id=1, requested=1, status="pending",
                                results={"_retry_generation": 1} if retry else {})
-    changes = {"requested": table.c.requested + 1}
+    changes = {"requested": table.c.requested + 1,
+               "status": case((table.c.status.in_(("failed", "cancelled")), "pending"), else_=table.c.status)}
     if retry:
         changes["status"] = case((table.c.status == "running", "running"), else_="pending")
         changes["results"] = func.json_set(table.c.results, "$._retry_generation", table.c.requested + 1)
@@ -222,10 +241,20 @@ records = {
     )
     for kind in SPECS
 }
+papers = records["papers"]
+paper_order_indexes = (
+    Index("ix_kb_papers_updated_order", papers.c.updated_at.desc(), papers.c.id.desc()),
+    Index("ix_kb_papers_review_updated_order", papers.c.review_status, papers.c.updated_at.desc(), papers.c.id.desc()),
+)
 paper_org = Table("paper_org_units", metadata,
     Column("paper_id", ForeignKey("kb_papers.id", ondelete="CASCADE"), primary_key=True),
     Column("unit_id", ForeignKey("org_units.id", ondelete="CASCADE"), primary_key=True, index=True),
     Column("basis", String, nullable=False, default="source", server_default="legacy"),
+)
+paper_org_sources = Table("paper_org_source_units", metadata,
+    Column("paper_id", ForeignKey("kb_papers.id", ondelete="CASCADE"), primary_key=True),
+    Column("source_id", ForeignKey("crawl_sources.id"), primary_key=True),
+    Column("unit_id", ForeignKey("org_units.id", ondelete="CASCADE"), primary_key=True),
 )
 paper_faculty = Table("paper_faculty_links", metadata,
     Column("paper_id", ForeignKey("kb_papers.id", ondelete="CASCADE"), primary_key=True),
@@ -292,6 +321,47 @@ faculty_person_profiles = Table("faculty_person_profiles", metadata,
 )
 
 
+def finish_write(operation):
+    """Retry the complete short transaction, including a busy commit."""
+    for delay in (0.1, 0.5, None):
+        try:
+            return operation()
+        except OperationalError as exc:
+            code = getattr(exc.orig, "sqlite_errorcode", 0) or 0
+            if delay is None or (code & 255) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise
+            time.sleep(delay)
+
+
+def install_research_revision(conn):
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_snapshot_profile_order "
+                         "ON raw_snapshots(source_id,http_status,last_seen_at DESC,id DESC)")
+    conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS research_revision "
+                         "(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)")
+    conn.exec_driver_sql("INSERT OR IGNORE INTO research_revision VALUES(1,0)")
+    for table in ("kb_faculty", "kb_papers", "kb_patents", "org_units", "faculty_person_profiles",
+                  "paper_keys", "paper_doi_conflicts", "paper_authorship_latest", "paper_authorship_evidence",
+                  "paper_source_authors", "paper_org_units", "paper_org_source_units", "research_link_overrides",
+                  "paper_faculty_links", "patent_faculty_links", "patent_keys", "raw_snapshots", "record_attachments"):
+        for action in ("INSERT", "UPDATE", "DELETE"):
+            condition = ""
+            if table == "kb_papers" and action == "UPDATE":
+                same = " AND ".join(f"NEW.{col.name} IS OLD.{col.name}" for col in papers.columns
+                                    if col.name not in {"values", "updated_at", "review_status"})
+                condition = (f"WHEN NOT ({same} AND "
+                             """json_remove(NEW."values",'$.解决的核心问题') IS json_remove(OLD."values",'$.解决的核心问题'))""")
+            if table == "record_attachments":
+                refs = {"INSERT": ["NEW"], "DELETE": ["OLD"], "UPDATE": ["NEW", "OLD"]}[action]
+                condition = "WHEN " + " OR ".join(f"{ref}.kind IN ('papers','faculty','patents')" for ref in refs)
+            if table == "raw_snapshots":
+                refs = {"INSERT": ["NEW"], "DELETE": ["OLD"], "UPDATE": ["NEW", "OLD"]}[action]
+                condition = "WHEN " + " OR ".join(
+                    f"{ref}.source_id IN ('ecnu_faculty','ecnu_openalex_papers','ecnu_lens_scholar',"
+                    "'ecnu_lens_patents','ecnu_kjc_transfer','cnki_manual_export')" for ref in refs)
+            conn.exec_driver_sql(f"CREATE TRIGGER IF NOT EXISTS revision_{table}_{action} AFTER {action} ON {table} "
+                                 f"{condition} BEGIN UPDATE research_revision SET revision=revision+1; END")
+
+
 class Database:
     def __init__(self, path=None, config_path=CONFIG):
         self.config_path = Path(config_path)
@@ -307,6 +377,7 @@ class Database:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA journal_size_limit=33554432")
 
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,10 +389,30 @@ class Database:
             ).scalar_one_or_none() is None
             rebuild_paper_keys = paper_keys_need_cascade(conn)
             backfill_source_authors = not conn.exec_driver_sql("PRAGMA table_info(paper_source_authors)").first()
+            backfill_source_units = not conn.exec_driver_sql("PRAGMA table_info(paper_org_source_units)").first()
+            backfill_authorship_index = not conn.exec_driver_sql("PRAGMA table_info(paper_authorship_latest)").first()
+            snapshot_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(raw_snapshots)")}
+            if snapshot_columns and "authorship_indexed" not in snapshot_columns:
+                conn.exec_driver_sql("ALTER TABLE raw_snapshots ADD COLUMN authorship_indexed BOOLEAN NOT NULL DEFAULT 0")
             metadata.create_all(conn)
+            for index in paper_order_indexes:
+                index.create(conn, checkfirst=True)
+            unindexed_authorship.create(conn, checkfirst=True)
+            if backfill_authorship_index:
+                from .paper_evidence import backfill_latest_authorships
+                backfill_latest_authorships(conn)
             if backfill_source_authors and conn.scalar(select(records["papers"].c.id).limit(1)) is not None:
                 request_refresh(conn, retry=True)
             self._migrate_affiliations_and_patent_numbers(conn)
+            if backfill_source_units:
+                conn.exec_driver_sql(
+                    "UPDATE paper_org_units SET basis='legacy' WHERE basis='source' AND paper_id IN "
+                    "(SELECT record_id FROM paper_keys WHERE key LIKE 'openalex:%' OR key LIKE 'lens_scholar:%' "
+                    "GROUP BY record_id HAVING count(DISTINCT substr(key,1,instr(key,':')))>1)")
+                conn.exec_driver_sql(
+                    "INSERT INTO paper_org_source_units(paper_id, source_id, unit_id) "
+                    "SELECT a.paper_id, p.source_id, a.unit_id FROM paper_org_units a "
+                    "JOIN kb_papers p ON p.id=a.paper_id WHERE a.basis='source' AND p.source_id IS NOT NULL")
             if rebuild_paper_keys:
                 conn.exec_driver_sql("CREATE TABLE paper_keys_new (key VARCHAR NOT NULL PRIMARY KEY, "
                                      "record_id INTEGER NOT NULL REFERENCES kb_papers(id) ON DELETE CASCADE)")
@@ -329,6 +420,7 @@ class Database:
                 conn.exec_driver_sql("DROP TABLE paper_keys")
                 conn.exec_driver_sql("ALTER TABLE paper_keys_new RENAME TO paper_keys")
                 conn.exec_driver_sql("CREATE INDEX ix_paper_keys_record_id ON paper_keys (record_id)")
+            install_research_revision(conn)
             if migrate_dois:
                 self._normalize_paper_dois(conn)
             if new_patent_index:
@@ -434,7 +526,7 @@ class Database:
         with target.open("xb"):
             pass
         try:
-            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as source, \
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as source, \
                  closing(sqlite3.connect(target)) as backup:
                 source.backup(backup)
         except BaseException:
@@ -447,7 +539,7 @@ class Database:
         with TemporaryDirectory() as folder:
             target = Path(folder) / self.path.name
             if self.path.is_file():
-                with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as source, \
+                with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as source, \
                      closing(sqlite3.connect(target)) as copy:
                     source.backup(copy)
             elif require_existing:
@@ -464,7 +556,7 @@ class Database:
             raise ValueError("数据库文件不存在")
         with TemporaryDirectory() as folder:
             target = Path(folder) / self.path.name
-            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as source:
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as source:
                 needs_migration = research_schema_needs_migration(source.execute)
                 if needs_migration:
                     with closing(sqlite3.connect(target)) as copy:
@@ -517,3 +609,22 @@ class Database:
         overrides = row["options"]
         return dict(row) | {"options": defaults | overrides, "default_options": defaults,
                             "option_overrides": overrides}
+
+    def apply_research_plan(self, plan, *, dry_run):
+        with self.engine.connect() as conn:
+            for _ in range(3):
+                conn.exec_driver_sql("BEGIN")
+                version = conn.exec_driver_sql("SELECT revision FROM research_revision").scalar_one()
+                report, writes = plan(conn)
+                conn.rollback()
+                if dry_run:
+                    return report
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                if conn.exec_driver_sql("SELECT revision FROM research_revision").scalar_one() != version:
+                    conn.rollback()
+                    continue
+                for statement, parameters in writes:
+                    conn.execute(statement, parameters)
+                conn.commit()
+                return report
+        raise ResearchInputsChanged("科研关联计算期间工作库已变动，请稍后重试")

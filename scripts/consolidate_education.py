@@ -3,6 +3,7 @@
 import argparse
 import json
 import sqlite3
+import sys
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime
@@ -10,6 +11,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import yaml
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.db import CONFIG
 from app.store import append_notes, norm
@@ -70,7 +74,13 @@ def consolidate(conn, aliases, subjects):
 
     paper_links = 0
     precedence = {"inferred": 0, "legacy": 1, "source": 2, "manual": 3}
+    has_sources = conn.execute("SELECT 1 FROM sqlite_master WHERE name='paper_org_source_units'").fetchone()
     for child in children:
+        if has_sources:
+            conn.execute("INSERT INTO paper_org_source_units(paper_id,source_id,unit_id) "
+                         "SELECT paper_id,source_id,? FROM paper_org_source_units WHERE unit_id=? "
+                         "ON CONFLICT DO NOTHING", (unit_id, child))
+            conn.execute("DELETE FROM paper_org_source_units WHERE unit_id=?", (child,))
         for paper_id, basis in conn.execute("SELECT paper_id,basis FROM paper_org_units WHERE unit_id=?", (child,)).fetchall():
             existing = conn.execute("SELECT basis FROM paper_org_units WHERE paper_id=? AND unit_id=?",
                                     (paper_id, unit_id)).fetchone()

@@ -225,6 +225,7 @@ export default {
           await api(`records/${kind}/${current.id}`, "PATCH", {
             review_status: decision, expected_updated_at: current.updated_at,
           });
+          if (this.appliedKind === kind) this.selectRecord(current.id, false);
           if (token !== this.recordSession) return;
           await this.loadRecords();
           if (token !== this.recordSession) return;
@@ -320,6 +321,7 @@ export default {
           expected_updated_at: original.updated_at,
           block_recrawl: String(blockRecrawl),
         }), "DELETE");
+        if (this.appliedKind === editKind) this.selectRecord(editingId, false);
         if (!isCurrent()) return;
         this.closeRecordSession();
         if (this.page === "units") await this.loadUnitAssets();

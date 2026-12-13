@@ -1,6 +1,6 @@
 param(
     [ValidateSet('school', 'all')][string]$Scope = 'school',
-    [ValidateRange(0, 3650)][int]$SkipRecentDays = 7,
+    [ValidateRange(0, 3650)][int]$SkipRecentDays,
     [switch]$SchoolRotation,
     [ValidateRange(0, 10000)][int]$RotationTeachersPerUnit = 0,
     [ValidateSet('Default', 'On', 'Off')][string]$Attachments = 'Default'
@@ -11,9 +11,15 @@ $Scope = $Scope.ToLowerInvariant()
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $logDirectory = Join-Path $project 'data/logs'
 [void][System.IO.Directory]::CreateDirectory($logDirectory)
+$mutex = [Threading.Mutex]::new($false, 'Global\JianxiScheduledRun')
+try {
+    try { $owned = $mutex.WaitOne([TimeSpan]::FromHours(3)) }
+    catch [Threading.AbandonedMutexException] { $owned = $true }
+    if (-not $owned) { throw 'Scheduled run still active' }
 $started = [DateTimeOffset]::Now
 $log = Join-Path $logDirectory ('scheduled-{0:yyyyMM}.log' -f $started)
-$argsForPython = @('cli.py', 'run-all', '--scope', $Scope, '--skip-recent-days', "$SkipRecentDays")
+$argsForPython = @('cli.py', 'run-all', '--scope', $Scope)
+if ($PSBoundParameters.ContainsKey('SkipRecentDays')) { $argsForPython += @('--skip-recent-days', "$SkipRecentDays") }
 if ($SchoolRotation) {
     $argsForPython += @('--max-units', '0', '--max-teachers-per-unit', "$RotationTeachersPerUnit")
 }
@@ -72,4 +78,8 @@ $entry = [ordered]@{
 $line = ConvertTo-Json -InputObject $entry -Depth 12 -Compress
 [IO.File]::AppendAllText($log, $line + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 Write-Output $line
+} finally {
+    if ($owned) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}
 exit $code

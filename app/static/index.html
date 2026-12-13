@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23a62639'/%3E%3Cpath d='M7 12.5 18 6l11 6.5v12L18 31 7 24.5zM7 12.5 18 19l11-6.5M18 19v12M12.5 9.25l11 6.5' fill='none' stroke='%23fff5f6' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css?v=run-log-viewport">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=bulk-target-versions"></script>
+  <script type="module" src="/static/workbench.js?v=prepared-downloads"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -246,7 +246,7 @@
             <div v-if="unitRecordRows.length" class="unit-records">
               <button v-for="{ record, secondary } in unitRecordRows" :key="record.id" @click="openRecord(record, unitKind)">
                 <span class="unit-record-main">
-                  <span class="unit-record-title">{{ record.values[schema[unitKind].title] }}</span>
+                  <span class="unit-record-title">{{ record.values[schema[unitKind]?.title] }}</span>
                   <span v-if="secondary.length" class="unit-record-secondary">
                     <span v-for="(column, index) in secondary" :key="column.label">{{ index ? ' · ' : '' }}{{ unitKind === 'patents' ? column.label + ' ' : '' }}{{ column.value }}</span>
                   </span>
@@ -580,7 +580,7 @@
               <div class="actions import-actions">
                 <button v-if="importFile && !importBusy" type="button" class="text-button muted" @click="chooseImportFile(null)">清除文件</button>
                 <button class="button" :disabled="!importFile || importBusy" @click="submitImport(true)">预检文件</button>
-                <button v-if="importPolicy.can_write" class="button primary" :disabled="importBusy || !importResult?.dry_run || !!importResult.errors.length"
+                <button v-if="importPolicy.can_write" class="button primary" :disabled="importBusy || !importResult?.dry_run || !importResult.plan || !!importResult.errors.length"
                   @click="submitImport(false)">确认导入</button>
               </div>
             </div>
@@ -598,8 +598,16 @@
                 <ul>
                   <li v-for="(match, index) in importResult.match_details" :key="'match-' + index">
                     {{ match.sheet }} 第 {{ match.row }} 行 · {{ match.target_code || '#' + match.target_id }}
-                    {{ match.target_title }} · {{ { weak_match_ignored: '同名记录保留', identity_conflict: '标识冲突', existing_update: '更新已有记录' }[match.message] }}
+                    {{ match.target_title }} · {{ { weak_match_ignored: '同名记录保留', identity_conflict: '标识冲突', existing_update: '更新已有记录', new_record: '新增记录' }[match.message] }}
                     {{ match.fields.join('、') }}
+                    <span v-if="match.cleared_fields?.length"> · 清空 {{ match.cleared_fields.join('、') }}</span>
+                    <ul v-if="match.related_changes?.length">
+                      <li v-for="change in match.related_changes" :key="change.kind + change.key">
+                        {{ change.operation }}{{ change.kind }} {{ change.key }}
+                        <span v-if="change.before"> · 原 {{ change.before.map((v, i) => ({grant_announcement:'授权公告', application_publication:'申请公布', publication:'公开'}[v] || v || (i === 0 && change.kind === '文献' ? '无日期' : ''))).filter(Boolean).join(' / ') || '无日期' }}</span>
+                        <span v-if="change.after"> · 新 {{ change.after.map((v, i) => ({grant_announcement:'授权公告', application_publication:'申请公布', publication:'公开'}[v] || v || (i === 0 && change.kind === '文献' ? '无日期' : ''))).filter(Boolean).join(' / ') || '无日期' }}</span>
+                      </li>
+                    </ul>
                   </li>
                   <li v-for="(item, index) in importResult.detail_replacements" :key="'detail-' + index">
                     {{ item.sheet }} 第 {{ item.row }} 行 · {{ item.field }}整组替换

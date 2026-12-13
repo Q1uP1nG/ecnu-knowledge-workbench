@@ -9,7 +9,9 @@ from sqlalchemy import select, update
 
 from .collectors.faculty import (balanced_brackets, clean_faculty_keywords, is_generated_research_detail,
                                  is_research_keyword, split_keyword_terms)
-from .db import now, records, request_refresh
+from sqlalchemy.dialects.sqlite import insert
+from .school_data_backfill import ensure_idle
+from .db import digest, faculty_keyword_states, now, records, request_refresh
 from .enrich import FACULTY_DETAIL, FACULTY_KEYWORDS, enrichment_blocked
 from .faculty_keyword_model import serialize_keyword_terms
 from .store import research_inputs_changed
@@ -170,12 +172,16 @@ def apply_faculty_keyword_results(db, directory, *, dry_run=False):
     table = records["faculty"]
     backup = None
     with db.write() as conn:
+        ensure_idle(conn)
         changes, result = plan_keyword_import(conn, prepared)
         if changes:
             backup = db.backup_existing("before-faculty-keyword-results")
             stamp = now()
             for record_id, values in changes:
                 conn.execute(update(table).where(table.c.id == record_id).values(values=values, updated_at=stamp))
+                state = dict(completed_hash=digest(values.get(FACULTY_DETAIL) or ""), pending=False)
+                conn.execute(insert(faculty_keyword_states).values(faculty_id=record_id, **state)
+                             .on_conflict_do_update(index_elements=["faculty_id"], set_=state))
             request_refresh(conn, retry=True)
             result["research_refresh"] = {"status": "pending"}
     return {"dry_run": False, "backup": str(backup) if backup else None, **result}

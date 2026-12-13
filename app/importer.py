@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import unicodedata
@@ -7,22 +8,34 @@ from datetime import date, datetime
 from io import BytesIO
 from types import SimpleNamespace
 from xml.etree.ElementTree import ParseError
-from zipfile import BadZipFile, ZipFile
+import zlib
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 from openpyxl import load_workbook
+from openpyxl.utils.cell import column_index_from_string
 from openpyxl.utils.exceptions import InvalidFileException
+from openpyxl.xml.constants import SHEET_MAIN_NS
+from openpyxl.xml.functions import iterparse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, records
+from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, patent_publications, patent_revoked_keys, records
 from .export import EXCEL_SHEETS, FACULTY_UNIT_COLUMN, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import DATES, PATENT_NUMBER_FIELDS, RESEARCH, SPECS, clean_values
 from .store import Conflict, doi_key, find_patent_number, unit_links, write_record
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_CELL_CHARS = 32767
+MAX_TEXT_CHARS = 64_000_000
 MAX_EXPANDED_BYTES = 150 * 1024 * 1024
 MAX_ROWS = 250000
+MAX_GRID_ROWS = 1_048_576
+MAX_GRID_COLUMNS = 16_384
+MAX_GRID_CELLS = MAX_ROWS * 64
+ROW_COORDINATE = re.compile(r"[0-9]{1,7}")
+CELL_COORDINATE = re.compile(r"([A-Z]{1,3})([0-9]{1,7})")
+SHEET_DATA, SHEET_ROW, SHEET_CELL = (f"{{{SHEET_MAIN_NS}}}{tag}" for tag in ("sheetData", "row", "c"))
 TEMPLATE_NAME = "华东师大知识库导入模板.xlsx"
 AUX_COLUMNS = {"院系", "所属学院/系"}
 LEGACY_SCHOOL_DISPLAY_COLUMNS = {"审核状态", "关联教师", FACULTY_UNIT_COLUMN}
@@ -104,13 +117,79 @@ def data_value(cell, field):
     return value
 
 
+def worksheet_grid_size(sheet, row_budget, cell_budget):
+    # Validate the worksheet XML before openpyxl pads gaps in row and column coordinates.
+    row = previous_row = column = width = cells = 0
+    elements = []
+
+    def invalid():
+        return ValueError(f"工作表「{sheet.title}」的行列坐标无效或超出读取范围")
+
+    with sheet._get_source() as source:
+        for event, element in iterparse(source, events=("start", "end")):
+            if event == "start":
+                if element.tag == SHEET_ROW:
+                    if not elements or elements[-1].tag != SHEET_DATA:
+                        raise invalid()
+                    coordinate = element.get("r")
+                    if coordinate is not None and not ROW_COORDINATE.fullmatch(coordinate):
+                        raise invalid()
+                    row = int(coordinate) if coordinate is not None else previous_row + 1
+                    if not previous_row < row <= row_budget:
+                        raise invalid()
+                    previous_row = row
+                    column = width = 0
+                elif element.tag == SHEET_CELL and elements and elements[-1].tag == SHEET_ROW:
+                    coordinate = element.get("r")
+                    if coordinate is not None:
+                        match = CELL_COORDINATE.fullmatch(coordinate)
+                        if match is None or int(match[2]) != row:
+                            raise invalid()
+                        column = column_index_from_string(match[1])
+                    else:
+                        column += 1
+                    if column > MAX_GRID_COLUMNS:
+                        raise invalid()
+                    width = max(width, column)
+                elements.append(element)
+                continue
+            elements.pop()
+            if element.tag == SHEET_ROW:
+                cells += width
+                if cells > cell_budget:
+                    raise invalid()
+            if elements:
+                elements[-1].remove(element)
+    return previous_row, cells
+
+
 def parse_workbook(payload, errors, ignored_columns=None):
     with ZipFile(BytesIO(payload)) as package:
         if sum(item.file_size for item in package.infolist()) > MAX_EXPANDED_BYTES:
             raise ValueError("工作簿解压后超过大小上限")
+        # ZipExtFile normally truncates output at the untrusted directory size.
+        remaining = MAX_EXPANDED_BYTES
+        for info in package.infolist():
+            if info.compress_type not in (ZIP_STORED, ZIP_DEFLATED) or info.flag_bits & 1:
+                raise ValueError("工作簿压缩方式不支持")
+            try:
+                with package.open(info) as stream:
+                    stream._left = remaining + 1
+                    size = 0
+                    while chunk := stream.read(65536):
+                        size += len(chunk)
+                        remaining -= len(chunk)
+                        if remaining < 0 or size > info.file_size:
+                            raise ValueError("工作簿解压后超过大小上限或声明长度")
+                    if size != info.file_size or (stream._decompressor and not stream._decompressor.eof):
+                        raise ValueError("工作簿压缩流不完整")
+            except (BadZipFile, zlib.error, EOFError) as exc:
+                raise ValueError("工作簿压缩内容或声明长度异常") from exc
+    text_left = MAX_TEXT_CHARS
     workbook = load_workbook(BytesIO(payload), read_only=True, keep_links=False)
     parsed = []
     total_rows = 0
+    grid_rows, grid_cells = MAX_GRID_ROWS, MAX_GRID_CELLS
     try:
         for sheet in workbook:
             legacy_research = sheet.title == RESEARCH
@@ -121,10 +200,18 @@ def parse_workbook(payload, errors, ignored_columns=None):
             sections = {SPECS[key].label: key for key in SCHOOL_KINDS} if legacy_research else {}
             headers = None
             waiting_header = False
+            rows, cells = worksheet_grid_size(sheet, grid_rows, grid_cells)
+            grid_rows -= rows
+            grid_cells -= cells
             # A corrupt or stale dimension must not silently hide rows.
             sheet.reset_dimensions()
             for number, cells in enumerate(sheet.iter_rows(), 1):
                 flat = [cell.value for cell in cells]
+                for value in flat:
+                    if isinstance(value, str):
+                        text_left -= len(value)
+                        if len(value) > MAX_CELL_CHARS or text_left < 0:
+                            raise ValueError("工作簿文本字符数超过上限")
                 nonblank = [item for item in flat if item is not None and str(item).strip()]
                 if not nonblank:
                     continue
@@ -418,7 +505,24 @@ def merge_rows(rows, previous, errors, replacements):
     return clean_values(rows[0].kind, values, validate=True)
 
 
-def save_groups(conn, rows, summary, errors, review_status, overwrite_review, risks, replacements):
+def patent_import_state(conn, record_id):
+    documents = patent_publications.c
+    publications = list(conn.execute(select(documents.full_number, documents.pub_date, documents.stage)
+        .where(documents.patent_id == record_id)))
+    return {"文献": {number: [date, stage] for number, date, stage in publications},
+            "编号别名": dict.fromkeys(conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == record_id))),
+            "撤销编号": dict.fromkeys(conn.scalars(select(patent_revoked_keys.c.key).where(
+                patent_revoked_keys.c.record_id == record_id)))}
+
+
+def related_import_changes(previous, current):
+    return [{"kind": kind, "key": key, "before": previous[kind].get(key), "after": current[kind].get(key),
+             "operation": "新增" if key not in previous[kind] else "移除" if key not in current[kind] else "更新"}
+            for kind in previous for key in sorted(previous[kind].keys() | current[kind].keys())
+            if (key in previous[kind]) != (key in current[kind]) or previous[kind].get(key) != current[kind].get(key)]
+
+
+def save_groups(conn, rows, summary, errors, review_status, overwrite_review, risks, replacements, plan):
     indexes, groups = group_rows(conn, rows, errors, risks)
     units = defaultdict(list)
     names = {}
@@ -459,6 +563,7 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review, ri
         if old and not supplied and (not overwrite_review or review_status == old["review_status"]) and all(
                 previous.get(field) == value for field, value in values.items()):
             actions["will_skip"] += 1
+            plan.append([kind, record_id, old["created_at"], old["updated_at"], "skip"])
             continue
         strong, _ = identity(kind, values)
         if kind == "patents" and strong:
@@ -472,15 +577,19 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review, ri
                                org_unit_id=unit_id, org_unit_ids=paper_units)
         try:
             with conn.begin_nested():
+                before_patent = patent_import_state(conn, record_id) if kind == "patents" else None
                 new = write_record(conn, kind, record_id, body, import_key=key)
+                related = (related_import_changes(before_patent, patent_import_state(conn, new["id"]))
+                           if before_patent is not None else [])
                 fields = ("values", "review_status", "locked_fields", "org_unit_id")
                 changed = any(new[field] != old[field] for field in fields) if old else True
                 if old and paper_units:
                     changed |= set(new["org_unit_ids"]) != set(old["org_unit_ids"])
-                if old and not changed:
+                if old and not changed and not related:
                     raise RollbackImport
         except RollbackImport:
             actions["will_skip"] += 1
+            plan.append([kind, record_id, old["created_at"], old["updated_at"], "skip"])
             continue
         except IntegrityError:
             errors.append(first.issue("记录编号或业务标识重复，请核对"))
@@ -489,12 +598,21 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review, ri
             errors.append(first.issue(str(exc)))
             continue
         actions["will_update" if old else "will_insert"] += 1
+        plan.append(digest([kind, record_id, old["created_at"] if old else None, old["updated_at"] if old else None,
+                     new["record_code"], new["values"], new["review_status"], new["locked_fields"],
+                     new["org_unit_id"], sorted(new.get("org_unit_ids", ())), related]))
         if old:
-            risks.append(match_risk(first, old, "existing_update") |
-                         {"fields": [field for field, value in values.items() if previous.get(field) != value]})
+            final = new["values"]
+            fields = [field for field in sorted(previous.keys() | final.keys()) if previous.get(field) != final.get(field)]
+            cleared = [field for field in fields if final.get(field) is None or final[field] == ""]
+            risks.append(match_risk(first, old, "existing_update") | {
+                "fields": fields, "cleared_fields": cleared, "related_changes": related})
+        elif related:
+            risks.append(first.issue("new_record") | {"target_code": new["record_code"], "target_id": None,
+                "target_title": new["values"].get(SPECS[kind].title), "fields": [], "related_changes": related})
 
 
-def import_xlsx(db, stream, *, dry_run=True, review_status="pending", overwrite_review=False):
+def import_xlsx(db, stream, *, dry_run=True, review_status="pending", overwrite_review=False, expected_plan=None):
     if not dry_run:
         require_excel_import_write_enabled()
     if review_status not in {"pending", "approved"}:
@@ -509,14 +627,23 @@ def import_xlsx(db, stream, *, dry_run=True, review_status="pending", overwrite_
             raise ValueError("工作簿超过 25 MiB")
         rows = parse_workbook(payload, errors, result["ignored_columns"])
         with db.write() as conn:
+            plan = []
             save_groups(conn, rows, summary, errors, review_status, overwrite_review,
-                        result["match_details"], result["detail_replacements"])
+                         result["match_details"], result["detail_replacements"], plan)
+            if not errors:
+                result["plan"] = digest([hashlib.sha256(payload).hexdigest(), review_status, overwrite_review, plan])
+            if expected_plan is not None and (errors or expected_plan != result.get("plan")):
+                raise Conflict("工作簿、导入选项或预检目标已有变化，请重新预检")
             if dry_run or errors:
                 raise RollbackImport
         result["committed"] = True
     except RollbackImport:
         pass
+    except Conflict:
+        raise
     except (BadZipFile, InvalidFileException, ParseError, OSError, KeyError, ValueError) as exc:
+        if expected_plan is not None:
+            raise Conflict("工作簿、导入选项或预检目标已有变化，请重新预检") from exc
         message = str(exc) if isinstance(exc, ValueError) else "无法读取 .xlsx 工作簿，请用 Excel 另存为后重试"
         errors.append({"sheet": None, "row": None, "field": None, "message": message})
     result["failed"] = len(errors)

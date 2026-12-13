@@ -41,6 +41,11 @@ def bulk_targets(client, kind, *ids):
     return [{key: row[key] for key in ("id", "created_at", "updated_at")} for row in rows]
 
 
+def relation_identities(client, source, target):
+    return {"source_created_at": client.get(source).json().get("created_at", "missing"),
+            "target_created_at": client.get(target).json().get("created_at", "missing")}
+
+
 class SchoolCompletion(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -77,10 +82,13 @@ class SchoolCompletion(unittest.TestCase):
             for kind, work_id in (("papers", paper_id), ("patents", patent_id)):
                 path = f"/api/records/{kind}/{work_id}/related"
                 auto_path = f"/api/records/faculty/{automatic}/related/{kind}/{work_id}"
+                work_path = f"/api/records/{kind}/{work_id}"
                 self.assertEqual([row["id"] for row in client.get(path).json()["items"]], [automatic])
-                self.assertEqual(client.delete(auto_path).status_code, 204)
+                self.assertEqual(client.delete(auto_path, params=relation_identities(
+                    client, f"/api/records/faculty/{automatic}", work_path)).status_code, 204)
                 self.assertEqual(client.get(path).json()["total"], 0)
-                self.assertEqual(client.post(path, json={"target": "faculty", "target_id": manual}).json()["evidence"], "manual")
+                self.assertEqual(client.post(path, json={"target": "faculty", "target_id": manual} | relation_identities(
+                    client, work_path, f"/api/records/faculty/{manual}")).json()["evidence"], "manual")
                 self.assertEqual([row["id"] for row in client.get(path).json()["items"]], [manual])
                 search = client.get("/api/records/faculty", params={"q": "王", "limit": 8,
                     "related_kind": kind, "related_id": work_id}).json()["items"]
@@ -97,7 +105,8 @@ class SchoolCompletion(unittest.TestCase):
                 self.assertEqual([(row["id"], row["author_name"], row["source_id"], row["evidence"])
                                   for row in client.get(path).json()["items"]], [(manual, "王二", "manual", "manual")])
                 response = client.post(f"/api/records/faculty/{automatic}/related",
-                                       json={"target": kind, "target_id": work_id})
+                                       json={"target": kind, "target_id": work_id} | relation_identities(
+                                           client, f"/api/records/faculty/{automatic}", f"/api/records/{kind}/{work_id}"))
                 self.assertEqual(response.status_code, 200)
             self.assertEqual(refresh_links(self.db, force=True)["status"], "succeeded")
             for kind, work_id in (("papers", paper_id), ("patents", patent_id)):
@@ -117,10 +126,12 @@ class SchoolCompletion(unittest.TestCase):
                 return f"/api/records/{kind}/{id}"
 
             def add(path, kind, id):
-                return client.post(path + "/related", json={"target": kind, "target_id": id}).status_code
+                return client.post(path + "/related", json={"target": kind, "target_id": id} |
+                                   relation_identities(client, path, url(kind, id))).status_code
 
             def unlink(path, kind, id):
-                return client.delete(path + f"/related/{kind}/{id}").status_code
+                return client.delete(path + f"/related/{kind}/{id}",
+                                     params=relation_identities(client, path, url(kind, id))).status_code
 
             paper_id = client.post("/api/records/papers", json={"values": {"论文标题": "清理测试"}}).json()["id"]
             patent_id = client.post("/api/records/patents", json={"values": {"专利名称": "清理测试"}}).json()["id"]
@@ -220,8 +231,11 @@ class SchoolCompletion(unittest.TestCase):
             pair = link + f"/faculty/{actual}"
             restore = f"/api/records/faculty/{actual}/related-overrides/patents/{patent_id}"
             excluded = f"/api/records/faculty/{primary}/related?target=patents&excluded=true"
+            identities = relation_identities(client, f"/api/records/patents/{patent_id}", f"/api/records/faculty/{actual}")
+            reverse_identities = {"source_created_at": identities["target_created_at"],
+                                  "target_created_at": identities["source_created_at"]}
             self.assertEqual(client.get(link).json()["items"][0]["faculty_id"], actual)
-            self.assertEqual(client.delete(pair).status_code, 204)
+            self.assertEqual(client.delete(pair, params=identities).status_code, 204)
             result = client.get(excluded).json()
             item, = result["items"]
             self.assertEqual((item["id"], item["faculty_id"], item["detail"], item["author_name"]),
@@ -230,15 +244,15 @@ class SchoolCompletion(unittest.TestCase):
             reverse = client.get(link + "?excluded=true").json()["items"][0]
             self.assertEqual((reverse["id"], reverse["detail"], reverse["qualification"]), (actual, "材料学院", "副教授"))
             requested = refresh_status(self.db)["requested"]
-            self.assertEqual(client.delete(restore).status_code, 204)
+            self.assertEqual(client.delete(restore, params=reverse_identities).status_code, 204)
             self.assertEqual(refresh_status(self.db)["requested"], requested + 1)
             self.assertEqual(client.get(link).json()["total"], 0)
             self.assertEqual(client.get(excluded).json()["total"], 0)
-            self.assertEqual(client.delete(restore).status_code, 404)
+            self.assertEqual(client.delete(restore, params=reverse_identities).status_code, 404)
             self.assertEqual(refresh_links(self.db)["status"], "succeeded")
             self.assertEqual(client.get(pair + "/evidence").json()["evidence"], "patent_unit")
-            self.assertEqual(client.delete(pair).status_code, 204)
-            self.assertEqual(client.post(link, json={"target": "faculty", "target_id": actual}).status_code, 200)
+            self.assertEqual(client.delete(pair, params=identities).status_code, 204)
+            self.assertEqual(client.post(link, json={"target": "faculty", "target_id": actual} | identities).status_code, 200)
             self.assertEqual(client.get(excluded).json()["total"], 0)
             evidence = client.get(pair + "/evidence").json()
             self.assertEqual(evidence["evidence"], "manual")

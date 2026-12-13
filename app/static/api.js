@@ -21,8 +21,19 @@ export async function api(endpoint, method = "GET", body) {
 
 export async function downloadFile(endpoint, params) {
   const query = new URLSearchParams(params);
-  const response = await fetch("/api/" + endpoint + (query.size ? "?" + query : ""));
+  const native = endpoint === "export/bundle" || endpoint.startsWith("export/jsonl/");
+  if (native) query.set("prepare", "true");
+  const response = await fetch("/api/" + endpoint + (query.size ? "?" + query : ""), native ? { method: "POST" } : {});
   if (!response.ok) await jsonResponse(response, "下载失败");
+  if (native) {
+    const { url, filename, truncated } = await jsonResponse(response, "生成下载文件失败");
+    if (!/^\/api\/export\/download\/[a-f0-9]{32}$/.test(url)) throw new Error("服务器返回了无效的下载地址");
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    return truncated;
+  }
   const blob = await response.blob(), link = document.createElement("a");
   const encodedName = response.headers.get("content-disposition")?.split("UTF-8''")[1];
   link.download = encodedName ? decodeURIComponent(encodedName) : "export";

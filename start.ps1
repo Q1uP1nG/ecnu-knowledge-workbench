@@ -14,7 +14,7 @@ if (-not (Test-Path -LiteralPath $workbenchPython)) {
 $dependencyHash = (Get-FileHash -LiteralPath 'requirements.txt').Hash
 $dependencyMarker = Join-Path $PSScriptRoot '.venv/workbench-requirements.sha256'
 if (-not (Test-Path -LiteralPath $dependencyMarker) -or
-    (Get-Content -LiteralPath $dependencyMarker -Raw).Trim() -ne $dependencyHash) {
+    ([string](Get-Content -LiteralPath $dependencyMarker -Raw)).Trim() -ne $dependencyHash) {
     & $workbenchPython -m pip install -r requirements.txt
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Set-Content -LiteralPath $dependencyMarker -Value $dependencyHash -Encoding ascii
@@ -24,6 +24,8 @@ if ($Seed) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 $bindAddress = if ($Lan) { '0.0.0.0' } else { '127.0.0.1' }
+if ($Lan) { Write-Warning 'LAN mode has no user authentication. Use it only on a trusted network.' }
+$workbenchExitCode = 1
 $previousAllowedHosts = $env:KB_ALLOWED_HOSTS
 try {
     if ($Lan -and [string]::IsNullOrWhiteSpace($previousAllowedHosts)) {

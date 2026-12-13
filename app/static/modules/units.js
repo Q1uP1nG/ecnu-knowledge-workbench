@@ -98,7 +98,7 @@ export default {
           this.unitOffset = 0;
         }
         await this.loadUnitAssets();
-      } catch (err) { this.error = err.message; }
+      } catch (err) { if (this.page === "units") this.error = err.message; }
     },
     unitTreeRows(collapsed = {}) {
       const groups = new Map(), rows = [];
@@ -171,8 +171,7 @@ export default {
       if (this.units.length) return;
       try {
         const units = await api("units");
-        if (token !== this.recordSession) return;
-        this.units = units;
+        if (!this.units.length) this.units = units;
       } catch (err) { if (token === this.recordSession) this.error = err.message; }
     },
     async toggleUnit() {

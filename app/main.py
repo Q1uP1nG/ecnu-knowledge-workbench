@@ -25,8 +25,10 @@ from .db import ROOT, Database, attachments, logs, org, records, request_refresh
 from .demo import seed
 from .enrich import enrich_records
 from .errors import NotFound
-from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, bundle_file, excel_file, excel_filename, json_lines
-from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enabled, import_xlsx, template_xlsx
+from .export import (EXCEL_NAMES, GROUPS, SCHOOL_KINDS, PreparedExports, bundle_file, excel_file, excel_filename,
+                     jsonl_download, jsonl_file)
+from .importer import (MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enabled, import_xlsx,
+                       require_excel_import_write_enabled, template_xlsx)
 from .paper_faculty import (change_relation, clear_relation_override, mark_related_candidates, related_records,
                             relation_evidence)
 from .paper_enrichment import PaperEnrichmentTask
@@ -168,6 +170,8 @@ class PaperEnrichmentForm(BaseModel):
 class ResearchRelationForm(BaseModel):
     target: str
     target_id: int
+    source_created_at: str = Field(min_length=1, max_length=80)
+    target_created_at: str = Field(min_length=1, max_length=80)
 
 
 class RestoreTombstoneForm(BaseModel):
@@ -220,14 +224,17 @@ def create_app(db_path=None):
         db.initialize()
         app.state.db = db
         app.state.paper_enrichment = PaperEnrichmentTask(db)
+        app.state.prepared_exports = PreparedExports()
         scheduler = Scheduler(RunManager(db))
         app.state.scheduler = scheduler
-        scheduler.start()
         try:
+            scheduler.cron.add_job(app.state.prepared_exports.expire, "interval", seconds=60)
+            scheduler.start()
             yield
         finally:
             await to_thread(app.state.paper_enrichment.close)
-            scheduler.close()
+            await to_thread(scheduler.close)
+            app.state.prepared_exports.close()
             db.engine.dispose()
 
     app = FastAPI(title="华东师范大学 & 科技园 AI 知识库工作台", version="1.2.0", lifespan=lifespan)
@@ -492,7 +499,7 @@ def create_app(db_path=None):
                             core_problem_state=core_problem_state, after_id=after_id,
                             year_from=year_from, year_to=year_to, sort=sort, link_review=link_review)
         if related_kind is not None:
-            mark_related_candidates(app.state.db, kind, result["items"], related_kind, related_id)
+            result["source_created_at"] = mark_related_candidates(app.state.db, kind, result["items"], related_kind, related_id)
         return result
 
     @app.post("/api/records/{kind}", status_code=201)
@@ -531,17 +538,24 @@ def create_app(db_path=None):
 
     @app.post("/api/records/{kind}/{record_id}/related")
     def add_record_relation(kind: str, record_id: int, form: ResearchRelationForm):
-        return change_relation(app.state.db, kind, record_id, form.target, form.target_id, include=True)
+        return change_relation(app.state.db, kind, record_id, form.target, form.target_id, include=True,
+                               source_created_at=form.source_created_at, target_created_at=form.target_created_at)
 
     @app.delete("/api/records/{kind}/{record_id}/related/{target}/{target_id}", status_code=204)
-    def remove_record_relation(kind: str, record_id: int, target: str, target_id: int):
-        change_relation(app.state.db, kind, record_id, target, target_id, include=False)
+    def remove_record_relation(kind: str, record_id: int, target: str, target_id: int,
+                               source_created_at: str = Query(min_length=1, max_length=80),
+                               target_created_at: str = Query(min_length=1, max_length=80)):
+        change_relation(app.state.db, kind, record_id, target, target_id, include=False,
+                        source_created_at=source_created_at, target_created_at=target_created_at)
         return Response(status_code=204)
 
     @app.delete("/api/records/{kind}/{record_id}/related-overrides/{target}/{target_id}", status_code=204)
-    def restore_automatic_relation(kind: str, record_id: int, target: str, target_id: int):
+    def restore_automatic_relation(kind: str, record_id: int, target: str, target_id: int,
+                                   source_created_at: str = Query(min_length=1, max_length=80),
+                                   target_created_at: str = Query(min_length=1, max_length=80)):
         with app.state.db.write() as conn:
-            clear_relation_override(conn, kind, record_id, target, target_id)
+            clear_relation_override(conn, kind, record_id, target, target_id,
+                                    source_created_at=source_created_at, target_created_at=target_created_at)
         return Response(status_code=204)
 
     @app.post("/api/records/{kind}/batch-review")
@@ -638,7 +652,8 @@ def create_app(db_path=None):
 
     @app.post("/api/import/xlsx")
     def import_workbook(file: UploadFile = File(...), dry_run: bool = Form(True),
-                        review_status: str = Form("pending"), overwrite_review: bool = Form(False)):
+                         review_status: str = Form("pending"), overwrite_review: bool = Form(False),
+                         expected_plan: str | None = Form(None)):
         try:
             if not (file.filename or "").lower().endswith(".xlsx"):
                 raise ValueError("请选择 .xlsx 工作簿")
@@ -646,7 +661,11 @@ def create_app(db_path=None):
             if dry_run:
                 with db.preview_copy(require_existing=True) as preview:
                     return import_xlsx(preview, file.file, review_status=review_status, overwrite_review=overwrite_review)
-            return import_xlsx(db, file.file, dry_run=False, review_status=review_status, overwrite_review=overwrite_review)
+            require_excel_import_write_enabled()
+            if not expected_plan:
+                raise Conflict("请先预检工作簿，再确认导入")
+            return import_xlsx(db, file.file, dry_run=False, review_status=review_status,
+                               overwrite_review=overwrite_review, expected_plan=expected_plan)
         finally:
             file.file.close()
 
@@ -666,8 +685,18 @@ def create_app(db_path=None):
         return Response(payload, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers=attachment(filename) | {"X-Truncated-Records": str(count)})
 
+    @app.post("/api/export/bundle")
     @app.get("/api/export/bundle")
-    def export_bundle(review: str | None = None, strict: bool = False, scope: str = "all", include_originals: bool = True):
+    def export_bundle(request: Request, review: str | None = None, strict: bool = False, scope: str = "all", include_originals: bool = True,
+                      prepare: bool = False):
+        if prepare and request.method != "POST":
+            return JSONResponse({"detail": "预生成下载需使用 POST"}, status_code=405)
+        if prepare:
+            with app.state.prepared_exports.reserve():
+                return build_bundle(review, strict, scope, include_originals, True)
+        return build_bundle(review, strict, scope, include_originals, False)
+
+    def build_bundle(review, strict, scope, include_originals, prepare):
         school = school_scope(scope)
         stamp = local_date().replace("-", "")
         path, count = bundle_file(app.state.db, filter_review(review), strict, school=school,
@@ -682,20 +711,48 @@ def create_app(db_path=None):
 
         label = "华东师大学校侧" if school else "华东师大科技园"
         filename = f"{label}知识库交付包_{stamp}.zip"
+        if prepare:
+            return JSONResponse(app.state.prepared_exports.register(path, filename, "application/zip", count),
+                                headers={"Cache-Control": "no-store"})
         return StreamingResponse(read_zip(), media_type="application/zip",
             headers=attachment(filename) | {"Content-Length": str(path.stat().st_size), "X-Truncated-Records": str(count)},
             background=BackgroundTask(path.unlink, missing_ok=True))
 
+    @app.post("/api/export/jsonl/{kind}")
     @app.get("/api/export/jsonl/{kind}")
-    def export_jsonl(kind: str, review: str | None = None):
+    def export_jsonl(request: Request, kind: str, review: str | None = None, prepare: bool = False):
         choices = {"research": ("科研成果库", tuple(SCHOOL_KINDS)), "all": ("全库", tuple(SPECS))}
         if kind in choices:
             name, targets = choices[kind]
         else:
             ensure_kind(kind)
             name, targets = SPECS[kind].label, (kind,)
-        return StreamingResponse(json_lines(app.state.db, targets, filter_review(review)), media_type="application/x-ndjson",
-                                 headers=attachment(f"{name}.jsonl"))
+        review = filter_review(review)
+        filename = f"{name}.jsonl"
+        if prepare:
+            if request.method != "POST":
+                return JSONResponse({"detail": "预生成下载需使用 POST"}, status_code=405)
+            with app.state.prepared_exports.reserve():
+                path = jsonl_file(app.state.db, targets, review)
+                return JSONResponse(app.state.prepared_exports.register(path, filename, "application/x-ndjson"),
+                                    headers={"Cache-Control": "no-store"})
+        return StreamingResponse(jsonl_download(app.state.db, targets, review), media_type="application/x-ndjson",
+                                 headers=attachment(filename))
+
+    @app.get("/api/export/download/{token}")
+    def prepared_download(token: str):
+        path, filename, media_type, truncated = app.state.prepared_exports.take(token)
+        def chunks():
+            try:
+                with path.open("rb") as stream:
+                    yield from iter(lambda: stream.read(1024 * 1024), b"")
+            finally:
+                path.unlink(missing_ok=True)
+
+        return StreamingResponse(chunks(), media_type=media_type, headers=attachment(filename) | {
+            "Cache-Control": "no-store", "Content-Length": str(path.stat().st_size),
+            "X-Truncated-Records": str(truncated)},
+            background=BackgroundTask(path.unlink, missing_ok=True))
 
     @app.post("/api/demo/seed")
     def seed_example(form: dict):

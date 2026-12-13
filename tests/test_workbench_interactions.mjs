@@ -16,6 +16,35 @@ const { readRoute } = await import("../app/static/route.js");
 const json = value => Response.json(value);
 const noContent = () => new Response(null, { status: 204 });
 
+test("late failures from another page preserve the current error", async () => {
+  for (const [page, load] of [["library", "loadRecords"], ["dashboard", "loadDashboard"],
+                              ["sources", "loadSources"], ["units", "loadUnits"]]) {
+    const state = makeWorkbench();
+    state.page = page;
+    globalThis.fetch = async () => { throw new Error("late failure"); };
+    const pending = state[load]();
+    state.page = page === "dashboard" ? "library" : "dashboard";
+    state.error = "current";
+    await pending;
+    assert.equal(state.error, "current", page);
+  }
+});
+
+test("quick review forgets the changed record but retains other page selections", async () => {
+  const state = makeWorkbench();
+  state.selectAllMatches = false;
+  state.page = "library";
+  state.records = { total: 2, items: [{ id: 1, created_at: "a", updated_at: "b" }] };
+  state.selectedRecords = [...state.records.items, { id: 2, created_at: "c", updated_at: "d" }];
+  state.loadRecords = async () => {};
+  state.showNotice = () => {};
+  globalThis.fetch = async () => noContent();
+  await state.quickReview(state.records.items[0], "approved");
+  assert.equal(state.selectionCount, 1);
+  assert.equal(state.selectedRecords[0].id, 2);
+  assert.equal(readRoute("#sources?tab=runs&filter=running").filter, "running");
+});
+
 function dialog() {
   return {
     open: false,
@@ -172,7 +201,8 @@ test("bulk review and paper enrichment send the scope displayed at confirmation"
 
   const papers = makeWorkbench();
   const extract = papers.startPaperTask();
-  assert.match(papers.confirmation.message, /1 篇论文/);
+  assert.match(papers.confirmation.message, /执行时符合当前筛选条件的全部论文/);
+  assert.doesNotMatch(papers.confirmation.message, /1 篇/);
   papers.appliedFilter.q = "后续变化";
   papers.answerConfirm(true);
   await extract;
@@ -355,8 +385,9 @@ test("cancelling unlink or switching records during confirmation sends no write"
   const requests = [];
   globalThis.fetch = async (url, init) => { requests.push([url, init.method]); return noContent(); };
   const state = makeWorkbench();
-  Object.assign(state, { modal: "record", editingId: 17, editKind: "papers", relationSession: state.recordSession });
-  const row = { id: 4, title: "李老师" };
+  Object.assign(state, { modal: "record", editingId: 17, editKind: "papers", relationSession: state.recordSession,
+    original: { created_at: "paper-17" } });
+  const row = { id: 4, title: "李老师", created_at: "teacher-4" };
   const cancelled = state.changeRelated("faculty", row, "exclude");
   assert.match(state.confirmation.message, /自动刷新科研关联不会再重新挂回/);
   state.answerConfirm(false);
@@ -375,13 +406,14 @@ test("late add and unlink responses leave the newer drawer untouched", async () 
   for (const remove of [false, true]) {
     const state = makeWorkbench();
     Object.assign(state, { modal: "record", page: "units", editingId: 17, editKind: "papers",
-      relationSession: state.recordSession });
+      relationSession: state.recordSession, original: { created_at: "paper-17" } });
     let reply;
     const requests = [];
     globalThis.fetch = (url, init) => new Promise(resolve => { requests.push([url, init.method]); reply = resolve; });
-    const promise = state.changeRelated("faculty", { id: 4, title: "李老师" }, remove ? "exclude" : "include");
+    const promise = state.changeRelated("faculty", { id: 4, title: "李老师", created_at: "teacher-4" },
+      remove ? "exclude" : "include");
     if (remove) { state.answerConfirm(true); await Promise.resolve(); }
-    assert.deepEqual(requests, [[remove ? "/api/records/papers/17/related/faculty/4" :
+    assert.deepEqual(requests, [[remove ? "/api/records/papers/17/related/faculty/4?source_created_at=paper-17&target_created_at=teacher-4" :
       "/api/records/papers/17/related", remove ? "DELETE" : "POST"]]);
     state.closeRecordSession();
     Object.assign(state, { modal: "record", editingId: 22, relationSession: state.recordSession,
@@ -424,7 +456,8 @@ test("unlink uses the actual faculty profile, backs up from an empty page and re
   globalThis.document = { activeElement: null };
   const state = makeWorkbench("faculty");
   Object.assign(state, { modal: "record", page: "units", editingId: 17, editKind: "faculty",
-    relationSession: state.recordSession, related: { papers: { offset: 10, total: 11, items: [{ id: 12 }] } } });
+    relationSession: state.recordSession, original: { created_at: "primary-17" },
+    related: { papers: { offset: 10, total: 11, items: [{ id: 12 }] } } });
   let unitRefresh = 0;
   state.loadUnitAssets = async () => { unitRefresh++; };
   const requests = [];
@@ -432,16 +465,17 @@ test("unlink uses the actual faculty profile, backs up from an empty page and re
     requests.push([url, init.method]);
     if (init.method === "DELETE") return noContent();
     const offset = new URL(url, "http://localhost").searchParams.get("offset");
-    return json({ total: 10, items: offset === "0" ? [{ id: 21 }] : [] });
+    return json({ source_created_at: "primary-17", total: 10, items: offset === "0" ? [{ id: 21 }] : [] });
   };
-  const promise = state.changeRelated("papers", { id: 12, title: "论文", faculty_id: 8 }, "exclude");
+  const promise = state.changeRelated("papers", { id: 12, title: "论文", faculty_id: 8,
+    faculty_created_at: "actual-8", created_at: "paper-12" }, "exclude");
   state.answerConfirm(true);
   await promise;
   assert.equal(unitRefresh, 1);
   assert.equal(state.related.papers.offset, 0);
   assert.equal(state.related.papers.total, 10);
   assert.deepEqual(requests, [
-    ["/api/records/faculty/8/related/papers/12", "DELETE"],
+    ["/api/records/faculty/8/related/papers/12?source_created_at=actual-8&target_created_at=paper-12", "DELETE"],
     ["/api/records/faculty/17/related?offset=10&limit=10&target=papers", "GET"],
     ["/api/records/faculty/17/related?offset=0&limit=10&target=papers&excluded=true", "GET"],
     ["/api/records/faculty/17/related?offset=0&limit=10&target=papers", "GET"],
@@ -471,12 +505,13 @@ test("reason requests use the actual linked profile and discard late results acr
 test("excluded decisions can be relinked or restored to automatic after confirmation, while cancelling never writes", async () => {
   globalThis.document = { activeElement: null };
   const state = makeWorkbench("faculty");
-  Object.assign(state, { modal: "record", editingId: 17, editKind: "faculty", relationSession: state.recordSession });
-  const row = { id: 6, faculty_id: 18, title: "样本论文" };
+  Object.assign(state, { modal: "record", editingId: 17, editKind: "faculty", relationSession: state.recordSession,
+    original: { created_at: "primary-17" } });
+  const row = { id: 6, faculty_id: 18, faculty_created_at: "actual-18", created_at: "paper-6", title: "样本论文" };
   const calls = [];
   globalThis.fetch = async (url, init) => {
     calls.push([url, init.method, init.body ? JSON.parse(init.body) : null]);
-    return init.method === "DELETE" ? noContent() : json({ total: 0, items: [] });
+    return init.method === "DELETE" ? noContent() : json({ source_created_at: "primary-17", total: 0, items: [] });
   };
   const cancelled = state.changeRelated("papers", row, "restore");
   assert.match(state.confirmation.message, /下次科研关联刷新/);
@@ -484,12 +519,14 @@ test("excluded decisions can be relinked or restored to automatic after confirma
   await cancelled;
   assert.deepEqual(calls, []);
   await state.changeRelated("papers", row, "relink");
-  assert.deepEqual(calls[0], ["/api/records/faculty/18/related", "POST", { target: "papers", target_id: 6 }]);
+  assert.deepEqual(calls[0], ["/api/records/faculty/18/related", "POST", { target: "papers", target_id: 6,
+    source_created_at: "actual-18", target_created_at: "paper-6" }]);
   assert.equal(calls.length, 3);
   const restored = state.changeRelated("papers", row, "restore");
   state.answerConfirm(true);
   await restored;
-  assert.deepEqual(calls[3], ["/api/records/faculty/18/related-overrides/papers/6", "DELETE", null]);
+  assert.deepEqual(calls[3], ["/api/records/faculty/18/related-overrides/papers/6?source_created_at=actual-18&target_created_at=paper-6",
+    "DELETE", null]);
   assert(calls[5][0].endsWith("excluded=true"));
 });
 
@@ -792,19 +829,42 @@ test("unit collection labels ignore stale hints for independently collectable un
   assert.equal(state.unitCollectionLabel, "学者来自关联成果");
 });
 
+test("Excel confirmation sends the current preview plan and clears it after a conflict", async () => {
+  const state = makeWorkbench();
+  const requests = [];
+  state.importPolicy = { can_preview: true, can_write: true };
+  state.chooseImportFile(new File(["workbook fixture"], "sample.xlsx"));
+  globalThis.fetch = async (_url, init) => {
+    requests.push(Object.fromEntries(init.body));
+    return requests.length === 1 ? json({ dry_run: true, errors: [], plan: "preview-plan" }) :
+      new Response(JSON.stringify({ detail: "资料已变化，请重新预检" }), { status: 409 });
+  };
+  await state.submitImport(false);
+  assert.equal(requests.length, 0);
+  await state.submitImport(true);
+  assert.equal(requests[0].expected_plan, undefined);
+  await state.submitImport(false);
+  assert.equal(requests[1].expected_plan, "preview-plan");
+  assert.match(state.importError, /重新预检/);
+  await state.submitImport(false);
+  assert.equal(requests.length, 2);
+});
+
 test("download prevents duplicate requests and strict mode applies only to Excel and ZIP", async t => {
   const state = makeWorkbench();
   assert.equal(state.excelKind, "research");
   assert.equal(state.includeOriginals, true);
   Object.assign(state, { strictExport: true, exportReview: "approved", exportScope: "school" });
-  let clicks = 0;
-  globalThis.document = { createElement: () => ({ click() { clicks++; } }) };
+  const links = [];
+  globalThis.document = { createElement: () => ({ click() { links.push(this.href); } }) };
   t.mock.method(globalThis, "setTimeout", callback => { callback(); });
   const requests = [];
   let reply;
   globalThis.fetch = url => new Promise(resolve => {
     requests.push(url);
-    reply = () => resolve(new Response("file"));
+    reply = () => resolve(url.includes("prepare=true") ? json({
+      url: "/api/export/download/" + "a".repeat(32), filename: "交付文件", truncated: 0,
+    }) : new Response("file"));
   });
   for (const path of ["xlsx", "bundle", "jsonl/papers"]) {
     const before = requests.length;
@@ -818,17 +878,19 @@ test("download prevents duplicate requests and strict mode applies only to Excel
   }
   assert.deepEqual(requests, [
     "/api/export/xlsx?review=approved&kind=research&strict=true",
-    "/api/export/bundle?review=approved&scope=school&include_originals=true&strict=true",
-    "/api/export/jsonl/papers?review=approved",
+    "/api/export/bundle?review=approved&scope=school&include_originals=true&strict=true&prepare=true",
+    "/api/export/jsonl/papers?review=approved&prepare=true",
   ]);
-  assert.equal(clicks, 3);
+  assert.equal(links.length, 3);
+  assert.match(links[0], /^blob:/);
+  for (const link of links.slice(1)) assert.match(link, /^\/api\/export\/download\/[a-f0-9]{32}$/);
   assert.equal(state.error, "");
   state.includeOriginals = false;
   state.exportScope = "all";
   const lightweight = state.download("bundle");
   reply();
   await lightweight;
-  assert.equal(requests.at(-1), "/api/export/bundle?review=approved&scope=all&include_originals=false&strict=true");
+  assert.equal(requests.at(-1), "/api/export/bundle?review=approved&scope=all&include_originals=false&strict=true&prepare=true");
 });
 
 test("module assembly keeps fresh state and rejects conflicting data, methods and computed keys", () => {

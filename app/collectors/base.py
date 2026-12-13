@@ -1,20 +1,33 @@
 import gzip
 import hashlib
+import json
 import os
 import random
 import re
 import time
+import zlib
 from abc import ABC, abstractmethod
 from contextlib import closing, contextmanager
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
+from ..network import GuardedClient
 from bs4 import BeautifulSoup
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
-from ..db import digest, now, snapshots
+from ..db import digest, now, request_refresh, snapshots
 from ..network import CheckedHTTPTransport, NetworkBoundary, ReadBudget, ResponseTooLarge, host_allowed
+from ..paper_evidence import AUTHORSHIP_SOURCES, faculty_snapshot_evidence, index_authorships, read_authorship_snapshot
+
+
+def lens_cache_valid(raw):
+    try:
+        page = json.loads(raw)
+        return (isinstance(page, dict) and isinstance(page.get("data"), list)
+                and all(isinstance(item, dict) and item.get("lens_id") for item in page["data"]))
+    except (ValueError, TypeError):
+        return False
 
 
 def public_url(url):
@@ -76,9 +89,13 @@ class BaseCollector(ABC):
         }
         if proxy:
             kwargs["proxy"] = proxy
-        elif not use_env_proxy:
+        else:
             kwargs["transport"] = CheckedHTTPTransport(self.http)
-        self.client = httpx.Client(**kwargs)
+            if use_env_proxy:
+                from httpx._utils import get_environment_proxies
+                kwargs["mounts"] = {pattern: httpx.HTTPTransport(proxy=value) if value else None
+                                    for pattern, value in get_environment_proxies().items()}
+        self.client = GuardedClient(**kwargs)
         return self
 
     def __exit__(self, *_):
@@ -97,7 +114,9 @@ class BaseCollector(ABC):
             self.ctx.heartbeat()
             if budget is not None:
                 request.extensions["timeout"] = budget.timeout(self.http["timeout_seconds"])
-            with closing(self.client.send(request, stream=True, follow_redirects=False)) as response:
+            opened = (budget.send(self.client, request, follow_redirects=False) if budget is not None else
+                      self.client.send(request, stream=True, follow_redirects=False))
+            with closing(opened) as response:
                 if not follow_redirects or response.next_request is None:
                     yield response
                     return
@@ -112,7 +131,7 @@ class BaseCollector(ABC):
         raise FetchError("采集请求重定向次数过多")
 
     def fetch(self, url, *, params=None, data=None, json_body=None, headers=None, follow_redirects=True,
-              cache_response=True, https_redirect_host=None, cache_if=None):
+              cache_response=True, https_redirect_host=None, cache_if=None, require_body=False):
         method = "GET" if data is None and json_body is None else "POST"
         host = urlsplit(url).netloc
         retries = self.http["retries"]
@@ -135,27 +154,35 @@ class BaseCollector(ABC):
                     self.response_url = public_url(response.url)
                     self.response_location = response.headers.get("location")
                     body = b"".join(budget.chunks(response))
-                    if cache_response and (cache_if is None or not response.is_success or cache_if(body)):
+                    content_type = response.headers.get("content-type", "")
+                    if self.ctx.source_id == "ecnu_openalex_papers" and not response.is_success:
+                        # The provider can echo the authenticated request. Retain only vetted diagnostics.
+                        detail = "OpenAlex Daily Sync 权限不足" if response.status_code == 403 and b"daily sync" in body.lower() else ""
+                        body = json.dumps({"message": detail}, ensure_ascii=False).encode()
+                        content_type = "application/json"
+                        self.response_url = request_url
+                    empty = response.is_success and require_body and not body.strip()
+                    if cache_response and not empty and (cache_if is None or not response.is_success or cache_if(body)):
                         request = [method, request_url, data]
                         if json_body is not None:
                             request.append(json_body)
                         self.snapshot(self.response_url, digest(request), body,
-                                      response.headers.get("content-type", ""), response.status_code,
+                                      content_type, response.status_code,
                                       request_url=request_url)
-                    if response.is_success:
+                    if response.is_success and not empty:
                         return body
                     status = response.status_code
                     hint = ""
-                    if cache_response and "json" in response.headers.get("content-type", ""):
+                    if cache_response and "json" in content_type:
                         try:
-                            import json
                             payload = json.loads(body)
                             if isinstance(payload, dict):
                                 hint = str(payload.get("message", payload.get("error", "")))[:240]
                         except ValueError:
                             pass
-                    error = FetchError(f"HTTP {status}" + (f" · {hint}" if hint else ""), status)
-                    if status not in {408, 425, 429, 500, 502, 503, 504}:
+                    error = (FetchError("来源返回空响应体") if empty else
+                             FetchError(f"HTTP {status}" + (f" · {hint}" if hint else ""), status))
+                    if not empty and status not in {408, 425, 429, 500, 502, 503, 504}:
                         raise error
                     retry = response.headers.get("retry-after", "")
                     if retry.isdigit():
@@ -177,20 +204,39 @@ class BaseCollector(ABC):
             return
         stamp = now()
         fingerprint = hashlib.sha256(body).hexdigest()
+        source_id = self.ctx.source_id
+        compressed = gzip.compress(body)
+        authorship = source_id in AUTHORSHIP_SOURCES and status == 200 and content_type.startswith("application/json")
+        profile = source_id == "ecnu_faculty" and status == 200 and content_type.startswith("text/html")
         with self.ctx.db.write() as conn:
             self.ctx.active(conn)
-            stmt = insert(snapshots).values(source_id=self.ctx.source_id, url=url, request_key=request_key,
+            previous = None
+            if profile:
+                previous = conn.execute(select(snapshots.c.content_hash, snapshots.c.content_gzip).where(
+                    snapshots.c.source_id == source_id, snapshots.c.request_key == request_key, snapshots.c.http_status == 200
+                ).order_by(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc()).limit(1)).first()
+            stmt = insert(snapshots).values(source_id=source_id, url=url, request_key=request_key,
                 request_url=request_url or url,
                 content_hash=fingerprint, content_type=content_type, http_status=status,
-                fetched_at=stamp, last_seen_at=stamp, content_gzip=gzip.compress(body))
-            conn.execute(stmt.on_conflict_do_update(
+                fetched_at=stamp, last_seen_at=stamp, content_gzip=compressed)
+            snapshot_id = conn.scalar(stmt.on_conflict_do_update(
                 index_elements=["source_id", "request_key", "content_hash"],
-                set_={"last_seen_at": stamp, "request_url": request_url or url, "url": url}))
+                set_={"last_seen_at": stamp, "request_url": request_url or url, "url": url}).returning(snapshots.c.id))
+            if authorship and index_authorships(conn, source_id, stamp, snapshot_id,
+                                                read_authorship_snapshot(source_id, compressed) or ()):
+                request_refresh(conn)
+            elif profile and (previous is None or previous.content_hash != fingerprint):
+                try:
+                    original = gzip.decompress(previous.content_gzip) if previous else b""
+                except (OSError, EOFError, zlib.error):
+                    original = b""
+                if faculty_snapshot_evidence(original) != faculty_snapshot_evidence(body):
+                    request_refresh(conn)
 
     def html(self, url):
         return BeautifulSoup(self.fetch(url), "lxml")
 
-    def cached(self, content_type, *, with_request_url=False):
+    def cached(self, content_type, *, with_request_url=False, cache_if=None):
         query = select(snapshots.c.url, snapshots.c.request_url, snapshots.c.request_key, snapshots.c.content_gzip).where(
             snapshots.c.source_id == self.ctx.source_id, snapshots.c.http_status == 200,
             snapshots.c.content_type.startswith(content_type)).order_by(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc())
@@ -198,8 +244,15 @@ class BaseCollector(ABC):
         with self.ctx.db.engine.connect() as conn:
             for url, request_url, key, compressed in conn.execute(query):
                 if key not in seen:
+                    try:
+                        raw = gzip.decompress(compressed)
+                    except (OSError, EOFError, zlib.error):
+                        self.ctx.log("warning", "跳过无法解压的来源快照", url)
+                        continue
+                    if cache_if is not None and not cache_if(raw):
+                        self.ctx.log("warning", "跳过结构无效的来源快照", url)
+                        continue
                     seen.add(key)
-                    raw = gzip.decompress(compressed)
                     yield (url, request_url or url, raw) if with_request_url else (url, raw)
 
     @abstractmethod

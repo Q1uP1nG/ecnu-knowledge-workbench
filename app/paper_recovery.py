@@ -14,6 +14,15 @@ from .school_data_backfill import ensure_idle
 from .store import doi_key, research_inputs_changed
 
 
+def restored_notation(raw, current, render):
+    corrected = render(raw)
+    if current == corrected:
+        return None
+    if current in (render(raw, preserve_mathml=False), render(raw, preserve_scripts=False)):
+        return corrected
+    return None
+
+
 def recovery_plan(conn, evidence):
     table = records["papers"]
     rows = {row["id"]: row for row in conn.execute(select(table)).mappings()}
@@ -26,9 +35,8 @@ def recovery_plan(conn, evidence):
         values = json.loads(values)
         for field in PAPER_TEXT_FIELDS[:2]:
             raw = values.get(field)
-            old = clean_paper_text(raw, preserve_scripts=False)
-            new = clean_paper_text(raw)
-            if raw != row["values"].get(field) and old != new and old == row["values"].get(field):
+            current = row["values"].get(field)
+            if raw != current and (new := restored_notation(raw, current, clean_paper_text)) is not None:
                 if field in row["locked_fields"]:
                     locked.add((ident, field))
                 else:
@@ -46,7 +54,7 @@ def recovery_plan(conn, evidence):
     for source, compressed in conn.execute(query):
         for work in works_in_snapshot(source, compressed):
             if source == OPENALEX:
-                key = (work.get("id") or "").rstrip("/").rsplit("/", 1)[-1].upper()
+                key = str(work.get("id") or "").rstrip("/").rsplit("/", 1)[-1].upper()
                 candidates = owners["openalex:" + key] if key else set()
                 if not candidates:
                     candidates = owners.get(doi_key(work.get("doi")), set())
@@ -61,12 +69,11 @@ def recovery_plan(conn, evidence):
                 if (ident, field) in pending:
                     continue
                 if field == "技术摘要" and source == OPENALEX:
-                    index = work.get("abstract_inverted_index")
-                    old, new = abstract_text(index, preserve_scripts=False), abstract_text(index)
+                    value, render = work.get("abstract_inverted_index"), abstract_text
                 else:
                     value = raw if field == "论文标题" else work.get("abstract")
-                    old, new = clean_paper_text(value, preserve_scripts=False), clean_paper_text(value)
-                if old != new and row["values"].get(field) == old:
+                    render = clean_paper_text
+                if (new := restored_notation(value, row["values"].get(field), render)) is not None:
                     if field in row["locked_fields"]:
                         locked.add((ident, field))
                     else:

@@ -3,6 +3,7 @@ import os
 import re
 import time
 import unicodedata
+from contextlib import closing
 from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .collectors.faculty import balanced_brackets, is_campus_url, is_generated_research_detail, is_research_keyword, keyword_key
+from .network import ReadBudget, ResponseTooLarge
 
 
 MODEL = "deepseek-flash"
@@ -23,15 +25,16 @@ CONTACT_LABEL = re.compile(
     r"传真|微信|QQ|e-?mail|tel(?:ephone)?|phone|fax)\s*[:：]", re.I,
 )
 CONTACT_TEXT = re.compile(
-    r"https?://[^\s，；。、]+|[\w.+-]+[@＠][\w.-]+\.[a-z]{2,}|"
+    r"https?://[^\s,;，；。、)\]]+|[\w.+-]+[@＠][\w.-]+\.[a-z]{2,}|"
     r"(?<![0-9])(?:[+＋]?86[-\s]?)?1[3-9]\d(?:[-\s]?\d){8}(?![0-9])|"
     r"(?<![0-9])(?:[（(]0\d{2,3}[）)]\s*|0\d{2,3}[-\s])\d{7,8}(?![0-9])", re.I,
 )
 OBFUSCATED_CONTACT = re.compile(r"[\[(]\s*(?:at|dot|艾特)\s*[\])]", re.I)
 BARE_LINK = re.compile(
     r"(?<![\w.])(?:[a-z][a-z0-9-]*\.)+(?:edu\.cn|com|org|net|cn|io|edu)"
-    r"(?=[:/\s)\]。；，,]|$)(?::\d+)?(?:/[^\s；。，、]+)?", re.I,
+    r"(?=[:/\s)\]…。；，,;]|$)(?::\d+)?(?:/[^\s,;；。，、)\]]+)?", re.I,
 )
+INLINE_CONTACT = re.compile(f"(?:{CONTACT_TEXT.pattern})|(?:{BARE_LINK.pattern})", re.I)
 RETRY_STATUS = {429, 500, 502, 503, 504}
 NAME_CONTEXT = r"(?:(?<=我叫)|(?<=本人)|(?<=姓名[:：])|(?<=教授)|(?<=老师)|(?<=博士))"
 WORKS_PROMPT = (
@@ -58,13 +61,32 @@ def deepseek_keyword_key():
     return ""
 
 
+def redact_matching(value, pattern):
+    clusters = [i for i, char in enumerate(value) if not i or not unicodedata.combining(char)]
+    bounds = list(zip(clusters, clusters[1:] + [len(value)]))
+    pieces = [unicodedata.normalize("NFKC", value[a:b]) if value[a:b] != "…" else "…" for a, b in bounds]
+    normalized = "".join(pieces)
+    spans = [index for index, part in enumerate(pieces) for _ in part]
+    matches = []
+    for match in pattern.finditer(normalized):
+        if match.start() == match.end():
+            continue
+        start, end = bounds[spans[match.start()]][0], bounds[spans[match.end()-1]][1]
+        if matches and start < matches[-1][1]:
+            start = matches.pop()[0]
+        matches.append((start, end))
+    for start, end in reversed(matches):
+        value = value[:start] + REDACTED + value[end:]
+    return value
+
+
 def redact_contacts(detail):
     safe_lines = []
     for raw in detail.splitlines():
         normalized = unicodedata.normalize("NFKC", raw)
         if CONTACT_LABEL.match(normalized) or OBFUSCATED_CONTACT.search(normalized):
             continue
-        safe_lines.append(BARE_LINK.sub(REDACTED, CONTACT_TEXT.sub(REDACTED, raw)))
+        safe_lines.append(redact_matching(raw, INLINE_CONTACT))
     return "\n".join(safe_lines)
 
 
@@ -76,15 +98,15 @@ def public_research_source(values, source_url):
     sanitized = redact_contacts(detail)
     email = str(values.get("联系邮箱") or "").strip()
     if email:
-        sanitized = re.sub(re.escape(email), REDACTED, sanitized, flags=re.I)
+        sanitized = redact_matching(sanitized, re.compile(re.escape(unicodedata.normalize("NFKC", email)), re.I))
     name = str(values.get("姓名") or "").strip()
     variants = {name, *(part.strip() for part in re.split(r"[()（）/／,，]", name))}
     for variant in sorted(variants, key=len, reverse=True):
         if len(variant) >= 2:
-            token = re.escape(variant)
+            token = re.escape(unicodedata.normalize("NFKC", variant))
             pattern = (rf"(?<!\w){token}(?!\w)|{NAME_CONTEXT}{token}|(?<=我是){token}(?!\w)|"
                        rf"{token}(?=\s*(?:教授|老师|博士|先生|女士))")
-            sanitized = re.sub(pattern, REDACTED, sanitized, flags=re.I)
+            sanitized = redact_matching(sanitized, re.compile(pattern, re.I))
     sanitized = sanitized.strip()
     return sanitized if len(sanitized) <= 6000 and sanitized.replace(REDACTED, "").strip() else None
 
@@ -110,9 +132,11 @@ def validate_topics(source_fields, content, *, maximum=12, minimum=1):
     accepted = {}
     for topic in topics:
         if not isinstance(topic, dict) or topic.keys() != {"term", "evidence"}:
-            continue
+            raise ValueError("模型主题结构无效")
         term, quote = topic["term"], topic["evidence"]
-        if not isinstance(term, str) or not isinstance(quote, str) or term != term.strip() or not 2 <= len(term) <= 60:
+        if not isinstance(term, str) or not isinstance(quote, str):
+            raise ValueError("模型主题字段类型无效")
+        if term != term.strip() or not 2 <= len(term) <= 60:
             continue
         if (not quote or term not in quote or not any(quote in field for field in source_fields)
                 or REDACTED in term or balanced_brackets(term) != term):
@@ -128,9 +152,11 @@ class KeywordProviderError(ValueError):
 
 
 class KeywordModel:
-    def __init__(self, client, key):
+    def __init__(self, client, key, *, cancel=None, wait=None):
         self.client = client
         self.key = key
+        self.cancel = cancel
+        self.wait = wait or time.sleep
 
     def extract(self, source):
         return self._extract(prompt_v3(), {"研究方向详述": source}, (source,))
@@ -162,25 +188,22 @@ class KeywordModel:
                     raise KeywordProviderError("DeepSeek 关键词服务超时") from None
             except httpx.RequestError:
                 raise KeywordProviderError("DeepSeek 关键词服务连接失败") from None
-            time.sleep(1)
+            self.wait(1)
         try:
             choice = json.loads(raw)["choices"][0]
             if choice.get("finish_reason") != "stop":
-                return None
+                raise ValueError("模型响应未完整结束")
             return validate_topics(source_fields, choice["message"]["content"], **limits)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError):
-            return None
+            raise KeywordProviderError("DeepSeek 关键词响应未按约定返回主题") from None
 
     def _request(self, payload):
-        deadline = time.monotonic() + TIMEOUT
-        with self.client.stream("POST", ENDPOINT, json=payload,
-                                headers={"Authorization": f"Bearer {self.key}"}, timeout=TIMEOUT) as response:
-            response.raise_for_status()
-            raw = bytearray()
-            for chunk in response.iter_bytes():
-                if time.monotonic() > deadline:
-                    raise httpx.ReadTimeout("DeepSeek 关键词响应超时")
-                if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
-                    raise KeywordProviderError("DeepSeek 关键词响应过大")
-                raw.extend(chunk)
-        return raw
+        budget = ReadBudget(TIMEOUT, MAX_RESPONSE_BYTES, self.cancel)
+        request = self.client.build_request("POST", ENDPOINT, json=payload, headers={"Authorization": f"Bearer {self.key}"})
+        request.extensions["timeout"] = budget.timeout(TIMEOUT)
+        try:
+            with closing(budget.send(self.client, request)) as response:
+                response.raise_for_status()
+                return b"".join(budget.chunks(response))
+        except ResponseTooLarge:
+            raise KeywordProviderError("DeepSeek 关键词响应过大") from None

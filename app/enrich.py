@@ -4,10 +4,11 @@ import os
 import re
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from urllib.parse import urlsplit
 
 import httpx
+from .network import GuardedClient
 from sqlalchemy import select, update
 
 from .collectors.faculty import clean_faculty_keywords, is_generated_research_detail, keyword_key, split_keyword_terms
@@ -298,9 +299,10 @@ class LLMEnricher(BaseEnricher):
             body.pop("temperature")
         try:
             budget = ReadBudget(45, 1024 * 1024, self.cancel)
-            with self.client.stream("POST", self.base.rstrip("/") + "/chat/completions", json=body,
-                                    headers={"Authorization": f"Bearer {self.key}"},
-                                    timeout=httpx.Timeout(**budget.timeout(30))) as response:
+            request = self.client.build_request("POST", self.base.rstrip("/") + "/chat/completions", json=body,
+                                               headers={"Authorization": f"Bearer {self.key}"})
+            request.extensions["timeout"] = budget.timeout(30)
+            with closing(budget.send(self.client, request)) as response:
                 response.raise_for_status()
                 raw = b"".join(budget.chunks(response))
         except httpx.HTTPStatusError as exc:
@@ -313,7 +315,10 @@ class LLMEnricher(BaseEnricher):
         except ResponseTooLarge:
             raise ValueError("模型响应超出大小上限") from None
         try:
-            reply = json.loads(json.loads(raw)["choices"][0]["message"]["content"])
+            choice = json.loads(raw)["choices"][0]
+            if not isinstance(choice, dict) or choice.get("finish_reason", "stop") != "stop":
+                raise ValueError("模型响应不完整")
+            reply = json.loads(choice["message"]["content"])
         except (KeyError, IndexError, TypeError, ValueError):
             raise ValueError("模型服务未返回约定的 JSON 对象") from None
         if not isinstance(reply, dict) or reply.keys() - fields:
@@ -373,7 +378,7 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
     table = records[kind]
     fields = FACULTY_FIELDS if kind == "faculty" else (PAPER_FIELD,)
     keyword_key_value = deepseek_keyword_key() if kind == "faculty" and mode == "llm" else ""
-    with httpx.Client(timeout=30, trust_env=False) if mode == "llm" else nullcontext() as client:
+    with GuardedClient(timeout=30, trust_env=False, limits=httpx.Limits(max_keepalive_connections=0)) if mode == "llm" else nullcontext() as client:
         generic_configured = all(os.environ.get(key, "").strip() for key in ("LLM_API_BASE", "LLM_API_KEY", "LLM_MODEL"))
         model = LLMEnricher(client) if mode == "llm" and (generic_configured or not keyword_key_value) else None
         keyword_model = KeywordModel(client, keyword_key_value) if keyword_key_value else None
@@ -394,6 +399,7 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
             works = teacher_works(conn, [row["id"] for row, _ in eligible]) if kind == "faculty" else {}
         changes = []
         attempts = 0
+        failed_ids = []
         offline = OfflineEnricher()
         batch_limit = (limit or (len(ids) if ids else 20)) if mode == "llm" else limit
         for row, missing in eligible:
@@ -410,24 +416,33 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
                 if not faculty_works and not source:
                     continue
                 result = offline.enrich(kind, {"works": faculty_works})
-                if model and faculty_works and FACULTY_DETAIL in missing:
-                    value = model.enrich(kind, {"works": faculty_works[:18]}).get(FACULTY_DETAIL)
-                    if value:
-                        model_result[FACULTY_DETAIL] = value
-                if mode == "llm":
-                    result.pop(FACULTY_KEYWORDS, None)
-                if keyword_model and FACULTY_KEYWORDS in missing:
-                    detail = str(values.get(FACULTY_DETAIL) or "").strip()
-                    keywords = None
-                    if source:
-                        keywords = keyword_model.extract(source)
-                        keyword_note = MODEL_KEYWORDS_NOTE
-                    elif faculty_works and (not detail or is_generated_research_detail(detail)):
-                        keywords = keyword_model.extract_works(faculty_works)
-                        keyword_note = MODEL_WORK_KEYWORDS_NOTE
-                    keywords = clean_faculty_keywords(keywords, values.get("姓名"), model_output=True)
-                    if keywords:
-                        model_result[FACULTY_KEYWORDS] = keywords
+                try:
+                    if model and faculty_works and FACULTY_DETAIL in missing:
+                        value = model.enrich(kind, {"works": faculty_works[:18]}).get(FACULTY_DETAIL)
+                        if value:
+                            model_result[FACULTY_DETAIL] = value
+                    if mode == "llm":
+                        result.pop(FACULTY_KEYWORDS, None)
+                    if keyword_model and FACULTY_KEYWORDS in missing:
+                        detail = str(values.get(FACULTY_DETAIL) or "").strip()
+                        keywords = None
+                        if source:
+                            keywords = keyword_model.extract(source)
+                            keyword_note = MODEL_KEYWORDS_NOTE
+                        elif faculty_works and (not detail or is_generated_research_detail(detail)):
+                            keywords = keyword_model.extract_works(faculty_works)
+                            keyword_note = MODEL_WORK_KEYWORDS_NOTE
+                        keywords = clean_faculty_keywords(keywords, values.get("姓名"), model_output=True)
+                        if keywords:
+                            model_result[FACULTY_KEYWORDS] = keywords
+                except (ValueError, httpx.RequestError):
+                    if not changes:
+                        raise
+                    failed_ids.append(id)
+                    attempts += 1
+                    if batch_limit and attempts >= batch_limit:
+                        break
+                    continue
             elif kind == "papers" and (evidence := paper_evidence(values)):
                 result = {}
                 model_result = model.enrich(kind, evidence)
@@ -455,7 +470,7 @@ def enrich_records(db, *, kind="faculty", mode="offline", dry_run=True, bare_onl
                 break
     applied, conflicts = (changes, []) if dry_run else save_enrichment(db, kind, changes, overwrite=overwrite)
     return {"kind": kind, "mode": mode, "dry_run": dry_run, "matched": len(rows),
-            "updated": len(applied), "conflicts": conflicts,
+            "updated": len(applied), "conflicts": conflicts, "failed_ids": failed_ids,
             "fields": dict(Counter(field for _, proposed in applied for field in proposed)),
             "items": [{"id": row["id"], "title": row["values"].get("姓名" if kind == "faculty" else "论文标题"),
                        "values": proposed, "paper_count": sum(item["kind"] == "papers" for item in works.get(row["id"], ())),
