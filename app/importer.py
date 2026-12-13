@@ -22,7 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, patent_publications, patent_revoked_keys, records
 from .export import EXCEL_SHEETS, FACULTY_UNIT_COLUMN, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
 from .patent_identity import patent_key, patent_lookup_keys
-from .schema import DATES, PATENT_NUMBER_FIELDS, RESEARCH, SPECS, clean_values
+from .schema import POLICY_CALCULATED, DATES, PATENT_NUMBER_FIELDS, RESEARCH, SPECS, clean_values
 from .store import Conflict, doi_key, find_patent_number, unit_links, write_record
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -230,7 +230,7 @@ def parse_workbook(payload, errors, ignored_columns=None):
                     errors.append(row.issue("请先填写科研分区名及字段表头"))
                     continue
                 if headers is None:
-                    allowed = set(column_names(kind)) | (AUX_COLUMNS if kind in SCHOOL_KINDS else set())
+                    allowed = set(column_names(kind, include_calculated=True)) | (AUX_COLUMNS if kind in SCHOOL_KINDS else set())
                     if SPECS[kind].sections:
                         allowed.add(DETAIL_ACTION)
                     display_only = LEGACY_SCHOOL_DISPLAY_COLUMNS - allowed if kind in SCHOOL_KINDS else set()
@@ -257,6 +257,8 @@ def parse_workbook(payload, errors, ignored_columns=None):
                 has_data = False
                 for index, cell in enumerate(cells):
                     field = headers[index] if index < len(headers) else ""
+                    if kind == "policies" and field in POLICY_CALCULATED:
+                        continue
                     if field is None or cell.value is None or isinstance(cell.value, str) and not cell.value.strip():
                         continue
                     has_data = True

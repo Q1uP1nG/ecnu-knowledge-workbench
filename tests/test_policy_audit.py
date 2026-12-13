@@ -1,0 +1,411 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from bs4 import BeautifulSoup
+from sqlalchemy import select
+
+from app.attachments import Original, store_content
+from app.collectors.base import FetchError
+from app.collectors.notices import NoticeCollector
+from app.collectors.policies import PolicyCollector, REPRINT_STATUS, WECHAT_IMPORT_TYPE, policy_lines, policy_validity
+from app.db import Database, attachments, policy_keys, records
+from app.policy_identity import policy_aliases
+from app.store import Entry, upsert_entry
+
+
+class PolicyAudit(TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.db = Database(Path(directory) / "audit.sqlite3")
+        self.addCleanup(self.db.engine.dispose)
+        self.db.initialize()
+        self.ctx = SimpleNamespace(config=self.db.config["sources"]["shanghai_policies"], db=self.db,
+                                   options={}, source_id="shanghai_policies", log=Mock(), failure=Mock(),
+                                   emit=Mock(), heartbeat=Mock(), wait=Mock(), dry_run=True)
+        self.collector = PolicyCollector(self.ctx)
+        self.title = "关于开展科技创新企业扶持项目申报的通知"
+        self.url = "https://www.shpt.gov.cn/zhengwu/2030/111/policy.html"
+        self.item = {"name": self.title, "code": "cloud-one", "originalURL": self.url,
+                     "publishTime": "2030-11-02", "newsCategory": "申报通知",
+                     "content": '<p>本次扶持“互联网 ”科技企业，给予最高3万元补助。</p>'}
+        self.raw = (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1><article class="wp_articlecontent">'
+                    '<p>本次扶持符合条件、信用良好且正常经营的“互联网+”科技企业，给予最高10万元补助。</p>'
+                    '<p>上海市普陀区科学技术委员会</p><p>2030年11月1日</p></article>').encode()
+
+    def cloud(self, raw=None, **overrides):
+        with patch.object(self.collector, "fetch", return_value=self.raw if raw is None else raw):
+            return list(self.collector.cloud_entries(self.item | overrides, "application"))
+
+    def test_official_body_precedes_corrupted_cloud_copy(self):
+        entry, = self.cloud()
+        self.assertIn("互联网+", entry.values["资助金额/力度"])
+        self.assertIn("10万元", entry.values["资助金额/力度"])
+        self.assertNotIn("3万元", entry.values["资助金额/力度"])
+        self.assertEqual(entry.values["政策发布时间"], "2030-11-01")
+        self.assertEqual(entry.attachments[0].content, self.raw)
+        self.assertIn("policy-cloud:cloud-one", entry.aliases)
+
+    def test_sheitc_published_layout_uses_official_body_date_and_attachment(self):
+        url = "https://www.sheitc.sh.gov.cn/cyfz/20301102/policy.html"
+        official = (f'<meta charset="utf-8"><div class="secondary-wrap"><div class="sw-left">'
+                    f'<div class="text-tit"><div class="flex-tit">{self.title}</div>'
+                    '<span id="ivs_date">发布日期：2030-11-01</span></div><div class="text-main fs-2">'
+                    '<p>本次支持在本区依法设立、信用良好且符合相关申报资格的科技型企业，给予最高10万元补助。</p>'
+                    '<a href="form.docx">项目申请表</a></div></div></div>').encode()
+        entry, = self.cloud(raw=official, originalURL=url)
+        self.assertEqual(entry.url, url)
+        self.assertEqual(entry.evidence_date, "2030-11-01")
+        self.assertIn("10万元", entry.values["资助金额/力度"])
+        self.assertEqual(entry.attachments[0].content, official)
+        self.assertEqual(entry.attachments[1].filename, "项目申请表.docx")
+
+    def test_same_official_policy_ignores_portal_footers_and_preserves_the_joint_signature_date(self):
+        body = ("<p>各单位请按本通知办理，并对照正文列明的支持措施和办理要求开展相关工作。</p>"
+                "<p>上海市经济和信息化委员会</p><p>上海市发展和改革委员会</p><p>2026年10月21日</p>"
+                "<p>产业行动方案</p><p>加快科技成果转化，支持符合条件的中小企业开展研发创新并提升核心竞争力。</p>"
+                "<p>加强重点企业服务，完善产业链对接和项目管理，提升申报流程透明度和服务保障质量。</p>"
+                "<p>各有关单位应按职责分工组织实施，重大情况及时报告，推动形成协同创新机制。</p>")
+        city = (f'<meta charset="utf-8"><h1>{self.title}</h1><article>{body}</article>').encode()
+        agency = (f'<meta charset="utf-8"><div class="secondary-wrap"><div class="text-tit">'
+                  f'<span class="flex-tit">{self.title}</span></div><div class="text-main">{body}'
+                  '<div class="Message-consultation"><p>只接收对该政策性文件的相关咨询。</p></div>'
+                  '<div class="tac"><a class="back" href="/">[返回]</a></div></div></div>').encode()
+        first, = self.collector.entries("https://jrj.sh.gov.cn/notice.html", city, "2026-10-28")
+        second, = self.collector.entries("https://www.sheitc.sh.gov.cn/notice.html", agency, "2026-10-26")
+        self.assertEqual(first.evidence_date, "2026-10-21")
+        self.assertEqual(second.evidence_date, first.evidence_date)
+        self.assertTrue(any(x.startswith("policy-body:") and x in second.aliases for x in first.aliases))
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", first)
+            upsert_entry(conn, "shanghai_policies", second)
+            self.assertEqual(len(conn.execute(select(records["policies"])).all()), 1)
+
+    def test_policy_downloads_outside_body_use_document_boxes_only(self):
+        link = '<a href="/cmsres/document.pdf" title="政策原件.pdf">点击查看</a>'
+        layouts = {
+            "rsj.sh.gov.cn": ('<div id="main"><div class="col-md-3">{}</div></div>', link),
+            "www.sheitc.sh.gov.cn": ('<div class="secondary-wrap"><div class="pdf-cover"><div class="wjxz">{}</div></div></div>', link),
+            "fgw.sh.gov.cn": ('<div class="pdf-box"><div class="pdf-content">{}</div></div>',
+                               link.replace("<a ", '<a class="Gover-file0301" ')),
+            "www.shpt.gov.cn": ('<div class="pdf-box"><div class="pdf-content">{}</div></div>',
+                                 link.replace("<a ", '<a class="Gover-file0301" ')),
+            "jrj.sh.gov.cn": ('<ul id="xgfj"><li>{}</li></ul>', link),
+            "jtw.sh.gov.cn": ('<div class="xgfj-upload"><div class="xgfj-upload-btn">{}</div></div>', link),
+        }
+        for host, (box, document) in layouts.items():
+            with self.subTest(host=host):
+                url = f"https://{host}/notice.html"
+                outside = '<aside><a href="/different-policy.pdf">关联政策</a></aside>'
+                foreign = document.replace("/cmsres/document.pdf", "https://example.org/unrelated.pdf")
+                raw = self.raw + (outside + box.format(document + document + foreign)).encode()
+                entry, = self.collector.entries(url, raw, "2030-11-02")
+                page, attachment = entry.attachments
+                self.assertEqual(page.role, "page_html")
+                self.assertEqual(attachment.url, f"https://{host}/cmsres/document.pdf")
+                self.assertIn("政策原件.pdf", attachment.filename)
+
+    def test_an_archived_file_does_not_hide_the_qr_attachment_hint(self):
+        raw = self.raw.replace(b"</article>",
+            '<p>请扫码下载附件。</p><a href="/document.pdf">政策原件.pdf</a></article>'.encode())
+        entry, = self.collector.entries(self.url, raw, "2030-11-02")
+        self.assertEqual(entry.values["政策附件"], "政策原件.pdf、见原文附件清单（二维码）")
+
+    def test_official_probe_saves_a_replayable_snapshot(self):
+        with patch.object(self.collector, "fetch", return_value=self.raw) as fetch:
+            list(self.collector.cloud_entries(self.item, "application"))
+        fetch.assert_called_once_with(self.url, cache_response=True)
+
+    def test_official_body_is_used_when_cloud_content_is_empty(self):
+        entry, = self.cloud(content="")
+        self.assertIn("10万元", entry.values["资助金额/力度"])
+
+    def test_403_falls_back_to_cloud_and_records_the_status(self):
+        with patch.object(self.collector, "fetch", side_effect=FetchError("HTTP 403", 403)):
+            entry, = self.collector.cloud_entries(self.item, "application")
+        self.assertIn("cloud-one", entry.url)
+        self.assertIn("3万元", entry.values["资助金额/力度"])
+        self.assertTrue(any("HTTP 403" in call.args[1] for call in self.ctx.log.call_args_list))
+
+    def test_broken_official_layout_preserves_cloud_fallback(self):
+        entry, = self.cloud(raw=b"<html><title>service unavailable</title></html>")
+        self.assertIn("3万元", entry.values["资助金额/力度"])
+        self.assertIn("cloud-one", entry.url)
+        self.assertEqual(entry.values["状态"], REPRINT_STATUS)
+        self.assertIn("企业服务云转载", entry.values["来源"])
+        self.assertEqual(entry.attachments[0].role, "policy_reprint")
+        self.assertIn(self.url, entry.attachments[0].content.decode())
+        self.ctx.log.assert_called()
+
+    def test_reprint_evidence_contains_text_without_active_markup(self):
+        entry, = self.cloud(raw=b"<html><title>service unavailable</title></html>", content=(
+            '<p>本次扶持科技企业，给予最高3万元补助。</p>'
+            '<script>document.title="external"</script><img src="https://example.org/pixel.gif" onload="alert(1)">'))
+        html = entry.attachments[0].content.decode()
+        self.assertIn("最高3万元", html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn("pixel.gif", html)
+
+    def test_mismatched_official_title_uses_the_cloud_source_identifier(self):
+        entry, = self.cloud(raw=self.raw.replace(self.title.encode(), "另一份完全不同的政策通知".encode()))
+        self.assertIn("cloud-one", entry.url)
+        self.assertIn("3万元", entry.values["资助金额/力度"])
+        self.assertFalse(entry.aliases)
+
+    def test_mismatched_title_is_archived_separately_from_a_verified_official_record(self):
+        official, = self.cloud()
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", official)
+            fallback, = self.collector.cloud_entries(self.item, "application", replay_urls=set())
+            upsert_entry(conn, "shanghai_policies", fallback)
+        mismatched, = self.cloud(raw=self.raw.replace(self.title.encode(), "另一份完全不同的政策通知".encode()))
+        with self.db.write() as conn:
+            self.assertEqual(upsert_entry(conn, "shanghai_policies", mismatched), "inserted")
+            table = records["policies"]
+            entries = dict(conn.execute(select(table.c.source_url, table.c["values"])).all())
+        self.assertEqual(entries[official.url]["状态"], "已采集")
+        self.assertEqual(entries[mismatched.url]["状态"], REPRINT_STATUS)
+
+    def test_identical_disputed_reprints_share_only_a_copy_key_for_the_same_document(self):
+        original_id = "ca10d092176d4e85a6c7ff181701513d"
+        office = f"https://www.shanghai.gov.cn/nw12344/20301102/{original_id}.html"
+        search = f"https://www.shanghai.gov.cn/gwk/search/content/{original_id}"
+        raw = self.raw.replace(self.title.encode(), "另一份完全不同的政策通知".encode())
+        content = "<p>申报企业须在上海市注册并提供完整的研发项目材料及真实经营数据。</p>" * 5
+        first, = self.cloud(raw=raw, originalURL=office, code="first", content=content)
+        second, = self.cloud(raw=raw, originalURL=search, code="second", content=content)
+        revised, = self.cloud(raw=raw, originalURL=search, code="third", content=content.replace("上海市", "普陀区"))
+        self.assertEqual(first.aliases, second.aliases)
+        self.assertTrue(first.aliases[0].startswith("policy-reprint-copy:"))
+        self.assertNotEqual(first.aliases, revised.aliases)
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", first)
+            upsert_entry(conn, "shanghai_policies", second)
+            self.assertEqual(len(conn.execute(select(records["policies"])).all()), 1)
+            self.assertEqual(upsert_entry(conn, "shanghai_policies", revised), "inserted")
+
+    def test_newly_verified_official_content_clears_unsupported_reprint_fields(self):
+        reprint, = self.collector.cloud_entries(self.item, "application", replay_urls=set())
+        self.assertIn("3万元", reprint.values["资助金额/力度"])
+        official, = self.cloud(raw=self.raw.replace("，给予最高10万元补助".encode(), "，具体条件请查看申报要求".encode()))
+        self.assertFalse(official.values["资助金额/力度"])
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", reprint)
+            upsert_entry(conn, "shanghai_policies", official)
+            row = conn.execute(select(records["policies"])).mappings().one()
+        self.assertEqual(row["source_url"], self.url)
+        self.assertFalse(row["values"]["资助金额/力度"])
+
+    def test_same_cloud_copy_reuses_record_when_original_link_status_changes(self):
+        disputed, = self.cloud(raw=self.raw.replace(self.title.encode(), "另一份完全不同的政策通知".encode()))
+        fallback, = self.collector.cloud_entries(self.item, "application", replay_urls=set())
+        self.assertNotEqual(disputed.key, fallback.key)
+        with self.db.write() as conn:
+            _, record_id = upsert_entry(conn, "shanghai_policies", disputed, return_id=True)
+            result, reopened_id = upsert_entry(conn, "shanghai_policies", fallback, return_id=True)
+            self.assertNotEqual(result, "inserted")
+            self.assertEqual(record_id, reopened_id)
+            self.assertEqual(len(conn.execute(select(records["policies"].c.id)).all()), 1)
+
+    def test_reprint_does_not_set_policy_validity_for_expired_course(self):
+        course_url = "https://kjy.ecnu.edu.cn/course.htm"
+        common = {"政策名称": "创业课程报名通知", "政策类型": "创业创新活动", "申报截止时间": "2025-12-10"}
+        official = Entry("policies", course_url, common, course_url, aliases=("course",))
+        copy = Entry("policies", "course-copy", common | {"政策有效性": "结束"}, "https://shpolicy.ssme.sh.gov.cn/course",
+                     aliases=("course",), policy_reprint=True)
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", official)
+            upsert_entry(conn, "shanghai_policies", copy)
+            values = conn.scalar(select(records["policies"].c["values"]))
+            self.assertIsNone(values.get("政策有效性"))
+            self.assertEqual(values["申报截止时间"], "2025-12-10")
+
+    def test_mismatched_title_without_a_cloud_identifier_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.cloud(raw=self.raw.replace(self.title.encode(), "另一份完全不同的政策通知".encode()), code=None)
+
+    def test_replay_never_replaces_the_official_snapshot_with_a_cloud_copy(self):
+        payload = json.dumps({"data": {"respData": {"dataList": [self.item]}}}).encode()
+        pages = [(self.url, self.url, self.raw)]
+        with patch.object(NoticeCollector, "replay"), \
+             patch.object(self.collector, "cached", side_effect=lambda mime, **_: pages if mime == "text/html" else [("https://shpolicy.ssme.sh.gov.cn/api", payload)]), \
+             patch.object(self.collector, "fetch", side_effect=AssertionError("不应请求网络")):
+            self.collector.replay()
+        entry = self.ctx.emit.call_args.args[0]
+        self.assertEqual(entry.url, self.url)
+        self.assertIn("互联网+", entry.values["资助金额/力度"])
+        self.assertEqual(entry.attachments[0].content, self.raw)
+        self.assertTrue(all(not original.fetchable for original in entry.attachments))
+
+    def test_wechat_replay_uses_latest_page_with_manual_source_authorization(self):
+        url = "https://mp.weixin.qq.com/s/learning-notice"
+        raw = ('<meta charset="utf-8"><h1 id="activity-name">创业培训班开班通知</h1>'
+               '<a id="js_name">实验室公众号</a><div id="js_content"><p>报名截止时间：2031年1月20日。</p></div>').encode()
+        self.ctx.dry_run = False
+        self.ctx.active = Mock()
+        self.collector.snapshot(url, "manual", raw, WECHAT_IMPORT_TYPE, 200)
+        self.collector.snapshot(url, "latest", raw.replace("1月20日".encode(), "1月22日".encode()), "text/html", 200)
+        self.collector.replay()
+        self.ctx.emit.assert_called_once()
+        entry = self.ctx.emit.call_args.args[0]
+        self.assertEqual(entry.values["申报截止时间"], "2031-01-22")
+        self.assertEqual(entry.values["发布部门"], "实验室公众号微信公众号")
+
+    def test_cloud_redirect_uses_final_attachment_base_on_collection_and_replay(self):
+        final = "https://www.shpt.gov.cn/zhengwu/relocated/page.html"
+        raw = self.raw.replace(b"</article>", b'<a href="form.pdf">PDF</a></article>')
+
+        def fetch(*args, **kwargs):
+            self.collector.response_url = final
+            return raw
+
+        with patch.object(self.collector, "fetch", side_effect=fetch):
+            live, = self.collector.cloud_entries(self.item, "application")
+        self.assertIn(self.url, live.aliases)
+        self.assertEqual(live.url, final)
+        self.assertEqual(live.attachments[1].url, "https://www.shpt.gov.cn/zhengwu/relocated/form.pdf")
+        replay, = self.collector.cloud_entries(self.item, "application", replay_urls=set(), replay_pages={self.url: (final, raw)})
+        self.assertEqual(replay.values, live.values)
+        self.assertEqual(replay.attachments[1].url, live.attachments[1].url)
+
+    def test_archived_document_looks_up_only_the_current_policy(self):
+        attachment = Original("policy_attachment", self.url + "/shared.pdf", "政策.pdf")
+        older = Entry("policies", "older", {"政策名称": "旧政策"}, self.url + "?old=1")
+        newer = Entry("policies", "newer", {"政策名称": "新政策"}, self.url)
+        identity = f"{attachment.role}:{attachment.url}"
+        with self.db.write() as conn:
+            _, old_id = upsert_entry(conn, "shanghai_policies", older, return_id=True)
+            _, new_id = upsert_entry(conn, "shanghai_policies", newer, return_id=True)
+            meta = store_content(self.db, [b"%PDF-1.4\n%%EOF\n"], "application/pdf")
+            for record_id, status, stored in ((old_id, "downloaded", meta), (new_id, "failed", {})):
+                conn.execute(attachments.insert().values(kind="policies", record_id=record_id, identity=identity,
+                    filename=attachment.filename, source_url=attachment.url, role=attachment.role, fetch_status=status, **stored))
+        self.assertIsNotNone(self.collector.archived_document(older, attachment))
+        self.assertIsNone(self.collector.archived_document(newer, attachment))
+
+    def test_replay_can_still_use_json_when_no_official_snapshot_exists(self):
+        entry, = self.collector.cloud_entries(self.item, "application", replay_urls=set(), replay_pages={})
+        self.assertIn("cloud-one", entry.url)
+        self.assertIn("3万元", entry.values["资助金额/力度"])
+
+    def test_plain_navigation_does_not_change_body_or_identity(self):
+        body = "<article>" + "<p>适用于本区依法设立的科技创新企业，支持符合条件的企业申报项目。</p>" * 6
+        clean = policy_lines(BeautifulSoup(body + "</article>", "lxml").article)
+        decorated = policy_lines(BeautifulSoup(body + '<p>图解：科技扶持政策</p><p>《科技扶持政策》政策解读</p>'
+                                             '<p>打印本页</p><p>关闭窗口</p><p>分享：</p></article>', "lxml").article)
+        self.assertEqual(clean, decorated)
+        aliases = [policy_aliases(url, self.title, lines, "2030-11-01") for url, lines in (("first", clean), ("second", decorated))]
+        self.assertEqual([a for a in aliases[0] if a.startswith("policy-body:")],
+                         [a for a in aliases[1] if a.startswith("policy-body:")])
+
+    def test_actual_interpretation_responsibility_clause_is_preserved(self):
+        text = "第十条 本政策由区科技主管部门负责政策解读"
+        self.assertEqual(policy_lines(BeautifulSoup(f"<article><p>{text}</p></article>", "lxml").article), [text])
+
+    def test_navigation_only_page_is_not_a_complete_policy(self):
+        raw = (f'<meta charset="utf-8"><h1>{self.title}</h1><article><p>图解：科技扶持政策</p>'
+               '<p>《科技扶持政策》政策解读</p><p>打印本页</p></article>').encode()
+        self.assertEqual(list(self.collector.entries(self.url, raw, "2030-11-01")), [])
+
+    def test_changed_registration_requirement_is_not_an_identical_body(self):
+        common = ["项目牵头单位须具备组织科研和推动项目实施的基础，按照规定提交申请材料。"] * 8
+        first = policy_aliases("one", self.title, ["项目牵头单位为上海市的法人组织。", *common], "2030-11-01")
+        second = policy_aliases("two", self.title, ["项目牵头单位须为注册在上海市的法人组织。", *common], "2030-11-01")
+        self.assertNotEqual([a for a in first if a.startswith("policy-body:")],
+                            [a for a in second if a.startswith("policy-body:")])
+
+    def test_project_client_uses_the_configured_request_headers(self):
+        with self.collector as client:
+            self.assertEqual(client.client.headers["User-Agent"], self.db.config["http"]["user_agent"])
+            self.assertNotIn("python-httpx", client.client.headers["User-Agent"])
+
+    def test_known_cloud_source_can_refresh_without_merging_a_historical_peer(self):
+        item = self.item | {"content": self.item["content"] * 8}
+        entry, = self.collector.cloud_entries(item, "application", replay_urls=set(), replay_pages={})
+        body_alias = next(alias for alias in entry.aliases if alias.startswith("policy-body:"))
+        table = records["policies"]
+        with self.db.write() as conn:
+            _, peer_id = upsert_entry(conn, "shanghai_policies", Entry("policies", self.url,
+                {"政策名称": self.title, "政策摘要": "另一来源保留的原文摘要"}, self.url, aliases=(body_alias,)), return_id=True)
+            _, own_id = upsert_entry(conn, "shanghai_policies", Entry("policies", entry.key,
+                entry.values | {"状态": "待补全文"}, entry.url, aliases=(entry.key, "policy-cloud:cloud-one")), return_id=True)
+            result = upsert_entry(conn, "shanghai_policies", entry)
+            self.assertEqual(result, "updated")
+            self.assertEqual(len(conn.execute(select(table.c.id)).all()), 2)
+            self.assertEqual(conn.scalar(select(table.c["values"]).where(table.c.id == own_id))["状态"], REPRINT_STATUS)
+            self.assertEqual(conn.scalar(select(table.c["values"]).where(table.c.id == peer_id))["政策摘要"], "另一来源保留的原文摘要")
+            self.assertEqual(conn.scalar(select(policy_keys.c.record_id).where(policy_keys.c.key == body_alias)), peer_id)
+
+    def test_certificate_end_date_does_not_override_policy_period(self):
+        with patch("app.collectors.policies.local_date", return_value="2026-12-04"):
+            lines = ["本办法自2026年1月1日起施行，有效期至2028年12月31日。", "企业认定证书有效期至2025年12月31日。"]
+            self.assertEqual(policy_validity(lines, "2026-01-01", ""), "有效")
+
+    def test_certificate_start_date_does_not_override_policy_start(self):
+        with patch("app.collectors.policies.local_date", return_value="2026-12-04"):
+            lines = ["本办法自2026年1月1日起施行，有效期至2028年12月31日。", "企业认定证书自2027年1月1日起生效。"]
+            self.assertEqual(policy_validity(lines, "2026-01-01", ""), "有效")
+
+    def test_certificate_period_in_following_sentence_is_not_policy_period(self):
+        with patch("app.collectors.policies.local_date", return_value="2026-12-04"):
+            lines = ["本办法自2026年1月1日起施行，有效期至2028年12月31日。", "企业应提交认定证书。有效期至2025年12月31日。"]
+            self.assertEqual(policy_validity(lines, "2026-01-01", ""), "有效")
+
+    def test_explicit_policy_subject_can_extend_the_previous_period(self):
+        with patch("app.collectors.policies.local_date", return_value="2026-12-04"):
+            lines = ["本办法自2024年1月1日起施行，有效期至2025年12月31日。", "经评估，本办法继续施行，有效期延长至2028年12月31日。"]
+            self.assertEqual(policy_validity(lines, "2024-01-01", ""), "有效")
+
+    def test_cloud_fallback_does_not_downgrade_saved_official_fields(self):
+        official, = self.cloud()
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", official)
+        with patch.object(self.collector, "fetch", side_effect=FetchError("HTTP 403", 403)):
+            fallback, = self.collector.cloud_entries(self.item | {"content": self.item["content"] * 8}, "application")
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", fallback)
+            row = conn.execute(select(records["policies"])).mappings().one()
+            self.assertEqual(row["source_url"], self.url)
+            self.assertIn("10万元", row["values"]["资助金额/力度"])
+            self.assertEqual(row["values"]["状态"], "已采集")
+            self.assertEqual(row["evidence_date"], "2030-11-01")
+            fallback_body = next(a for a in fallback.aliases if a.startswith("policy-body:"))
+            self.assertNotIn(fallback_body, conn.scalars(select(policy_keys.c.key)))
+
+    def test_cloud_only_record_can_still_refresh_its_fields(self):
+        first, = self.collector.cloud_entries(self.item, "application", replay_urls=set())
+        second, = self.collector.cloud_entries(self.item | {"content": "<p>给予最高5万元补助。</p>"}, "application", replay_urls=set())
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", first)
+            upsert_entry(conn, "shanghai_policies", second)
+            self.assertIn("5万元", conn.scalar(select(records["policies"].c["values"]))["资助金额/力度"])
+
+    def test_saved_official_deadline_can_expire_during_cloud_fallback(self):
+        official, = self.cloud()
+        official.values.update({"申报截止时间": "2030-11-30", "政策有效性": "有效"})
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", official)
+        fallback, = self.collector.cloud_entries(self.item, "application", replay_urls=set())
+        with patch("app.store.local_date", return_value="2030-12-01"), self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", fallback)
+            values = conn.scalar(select(records["policies"].c["values"]))
+            self.assertEqual(values["政策有效性"], "结束")
+            self.assertEqual(values["申报截止时间"], "2030-11-30")
+            self.assertIn("10万元", values["资助金额/力度"])
+
+    def test_cloud_fallback_can_fill_a_missing_official_field(self):
+        official, = self.cloud()
+        official.values["支持对象"] = None
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", official)
+        item = self.item | {"content": "<p>一、支持对象</p><p>本区依法注册、经营正常的科技型中小企业。</p><p>二、申报流程</p><p>线上申报。</p>"}
+        fallback, = self.collector.cloud_entries(item, "application", replay_urls=set())
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", fallback)
+            row = conn.execute(select(records["policies"])).mappings().one()
+            self.assertIn("科技型中小企业", row["values"]["支持对象"])
+            self.assertIn("10万元", row["values"]["资助金额/力度"])
+            self.assertEqual(row["source_url"], self.url)

@@ -1429,7 +1429,7 @@ class SchoolCompletion(unittest.TestCase):
                     book = load_workbook(BytesIO(response.content), read_only=True)
                     self.addCleanup(book.close)
                     self.assertEqual(book.sheetnames, [EXCEL_SHEETS[kind]])
-                    self.assertEqual(tuple(cell.value for cell in book.active[1]), column_names(kind))
+                    self.assertEqual(tuple(cell.value for cell in book.active[1]), column_names(kind, include_calculated=True))
                     preview = client.post("/api/import/xlsx", files={"file": ("export.xlsx", response.content)}).json()
                     self.assertEqual(preview["errors"], [], preview)
                     self.assertEqual(preview["tables"][kind]["will_insert"], 0)

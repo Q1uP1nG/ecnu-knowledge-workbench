@@ -22,6 +22,7 @@ from .attachments import register_original
 from .db import finish_write, digest, faculty_keyword_states, faculty_profile_checks, logs, now, records, runs, sources
 from .enrich import BaseEnricher, FACULTY_DETAIL, FACULTY_KEYWORDS
 from .errors import Cancelled, NotFound
+from .policy_identity import wechat_batch
 from .faculty_keyword_model import KeywordModel, KeywordProviderError, TIMEOUT, deepseek_keyword_key, public_research_source
 from .research_refresh import refresh_links, refresh_status, request_refresh
 from .schema import SPECS
@@ -54,6 +55,13 @@ def options_for(source_id, raw, *, scoped=False):
             result[key] = list(dict.fromkeys(value))
         elif key == "replay_cache" and scoped:
             result[key] = bool(value)
+        elif key == "download_cached_attachments" and scoped and source_id == "shanghai_policies":
+            if type(value) is not bool:
+                raise ValueError("快照附件补下载需要选择开启或关闭")
+            result[key] = value
+        elif key == "wechat_links" and scoped and source_id == "shanghai_policies":
+            wechat_batch(value)
+            result[key] = value
         elif key == "supplement_only" and scoped and source_id == "ecnu_faculty":
             result[key] = bool(value)
         elif key not in allowed:
@@ -80,6 +88,10 @@ def options_for(source_id, raw, *, scoped=False):
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{key} 需要填写 {low}–{high} 的整数")
             result[key] = value
+    if result.get("download_cached_attachments") and not result.get("replay_cache"):
+        raise ValueError("补下载快照附件须同时开启快照重解析")
+    if "wechat_links" in result and result.get("replay_cache"):
+        raise ValueError("微信链接导入与快照重解析须分别运行")
     return result
 
 
@@ -342,10 +354,14 @@ class RunManager:
                 trigger="cli", claim=None):
         source = self.db.source(source_id)
         scoped = options_for(source_id, overrides or {}, scoped=True)
+        if "wechat_links" in scoped:
+            mode = "wechat"
         run_id, started = (None, now()) if dry_run else (claim or self.claim(source_id, mode, trigger))
         if not dry_run and claim is None:
             source = self.db.source(source_id)
         options = source["options"] | scoped
+        if "wechat_links" in options or options.get("download_cached_attachments"):
+            options["download_attachments"] = True
         if unlimited:
             options = {key: 0 if key.startswith("max_") else value for key, value in options.items()}
         ctx = RunContext(self, source, run_id, started, mode, options, dry_run)
@@ -353,7 +369,8 @@ class RunManager:
         fatal_error = None
         interrupted = False
         try:
-            ctx.log("info", f"开始{ '增量' if mode == 'incremental' else '全量' }采集" + (" · dry-run" if dry_run else ""))
+            label = "批量导入微信文章" if mode == "wechat" else "增量采集" if mode == "incremental" else "全量采集"
+            ctx.log("info", f"开始{label}" + (" · dry-run" if dry_run else ""))
             try:
                 keyword_key = (deepseek_keyword_key() if source_id == "ecnu_faculty" and not (
                     dry_run or options.get("replay_cache")) else "")
@@ -397,7 +414,7 @@ class RunManager:
                         message=f"{end_message} · {summary}"))
                     conn.execute(update(runs).where(runs.c.id == run_id).values(
                         **ctx.counts, status=status, elapsed_ms=elapsed, heartbeat_at=stamp, finished_at=stamp))
-                    if status in {"succeeded", "partial"} and not ctx.counts["failed"] and not options.get("replay_cache"):
+                    if status in {"succeeded", "partial"} and not ctx.counts["failed"] and not options.get("replay_cache") and "wechat_links" not in options:
                         timestamps = {"last_batch_at": stamp}
                         if status == "succeeded" and not options.get("unit_ids"):
                             timestamps["last_synced_at"] = stamp

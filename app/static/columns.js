@@ -2,7 +2,7 @@ export const coreLabels = { all: "全部", filled: "已填", pending: "待提取
 
 const fields = {
   services: ["分类", "标签"],
-  policies: ["发布部门", "申报截止时间"],
+  policies: ["发布部门", "申报截止时间", "申报状态"],
   companies: ["所属行业", "主营产品/技术方向"],
   faculty: ["主归属院系", "职称"],
   papers: ["第一作者", "发表年份", "核心问题"],
