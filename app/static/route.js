@@ -34,7 +34,7 @@ export function readRoute(hash) {
       pageSize: pageSizes.includes(size) ? size : 20,
       number: positive(q.get("page")) ? Math.min(Number(q.get("page")), 1000000000) : 1 };
   }
-  if (page === "sources") return { page, tab: q.get("tab") === "runs" ? "runs" : "plan",
+  if (page === "sources") return { page, ...(q.get("filter") === "running" ? { filter: "running" } : {}), tab: q.get("tab") === "runs" ? "runs" : "plan",
     run: positive(q.get("run")) ? Number(q.get("run")) : null };
   if (page === "export") return { page, tab: q.get("tab") === "export" ? "export" : "import" };
   return { page: page === "units" ? "units" : "dashboard" };

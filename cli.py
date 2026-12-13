@@ -1,20 +1,25 @@
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from app.collectors import COLLECTORS
-from app.db import Database
+from app.db import Database, detached_sqlite
 from app.demo import seed
 from app.enrich import enrich_records
 from app.faculty_identity import confirm_identity, detach_profile, identity_candidates
+from app.faculty_keyword_import import apply_faculty_keyword_results
 from app.faculty_merge import merge_faculty
 from app.importer import import_xlsx, require_excel_import_write_enabled
 from app.maintenance import cleanup
 from app.paper_faculty import link_faculty_papers
+from app.paper_recovery import recover_paper_notation
+from app.patent_backfill import backfill_patents
 from app.patent_faculty import link_faculty_patents
 from app.research_refresh import RESEARCH_SOURCES, refresh_links
 from app.runner import OPTIONS, STATUS_KEYS, RunManager, options_for
 from app.schema import SPECS
+from app.school_data_backfill import backfill_school_data
 from app.store import Conflict, list_tombstones, restore_tombstone
 
 
@@ -65,6 +70,20 @@ def parser():
     maintain.add_argument("--keep-snapshots", type=int, default=1, metavar="N")
     maintain.add_argument("--dry-run", action="store_true", help="仅统计待裁剪快照和孤儿文件")
     maintain.add_argument("--vacuum", action="store_true", help="清理后压缩 SQLite 文件")
+    backfill = commands.add_parser("backfill-patents", help="用本地快照补齐已有专利的编号与公开文献")
+    backfill.add_argument("--dry-run", action="store_true", help="使用临时副本预览回填数量和异常")
+    school_data = commands.add_parser("backfill-school-data", help="备份后定向清洗学校侧存量数据")
+    school_data.add_argument("--dry-run", action="store_true", help="只在临时一致副本预览")
+    faculty_keywords = commands.add_parser("backfill-faculty-keywords", help="回写已核验的 DeepSeek 师资关键词")
+    faculty_keywords.add_argument("--dry-run", action="store_true", help="使用临时一致副本预览改动")
+    faculty_keywords.add_argument("--model-results", required=True, metavar="DIRECTORY", help="已生成并核验的 DeepSeek 关键词批次")
+    notation = commands.add_parser("recover-paper-notation", help="从备份与原始快照定向恢复论文科学记法")
+    notation.add_argument("--backup", required=True, type=Path, help="清洗前 SQLite 备份，仅用于读取证据")
+    refresh = commands.add_parser("refresh-research", help="预览或重算论文、专利与师资关联")
+    for command in (notation, refresh):
+        mode = command.add_mutually_exclusive_group(required=True)
+        mode.add_argument("--dry-run", action="store_true")
+        mode.add_argument("--apply", action="store_true")
     run = commands.add_parser("run", help="执行一次采集")
     run.add_argument("--source", choices=tuple(COLLECTORS), required=True)
     run.add_argument("--mode", choices=("incremental", "full"), default="incremental")
@@ -120,8 +139,11 @@ def run_all(manager, scope, overrides):
         related = {key: {"status": "skipped", "reason": "批次已中止"}
                    for key in ("paper_faculty", "patent_faculty")}
     else:
-        related = refresh_links(manager.db, force=True)
+        related = refresh_links(manager.db)
         refresh_state = related.pop("status")
+        if refresh_state == "idle":
+            related = {key: {"status": "idle", "reason": "无待更新的科研关联"}
+                       for key in ("paper_faculty", "patent_faculty")}
         if refresh_state in {"failed", "cancelled"}:
             status = refresh_state
         if refresh_state in {"running", "pending"}:
@@ -135,11 +157,42 @@ def run_all(manager, scope, overrides):
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    args = parser().parse_args()
+    argument_parser = parser()
+    args = argument_parser.parse_args()
+    if args.command in {"recover-paper-notation", "refresh-research"} and not args.db:
+        argument_parser.error("请使用 --db 显式指定现有 SQLite 文件")
+    if args.command in {"backfill-patents", "backfill-faculty-keywords", "backfill-school-data"} and not (args.dry_run or args.db):
+        argument_parser.error("正式回填须使用 --db 显式指定现有 SQLite 文件")
     if args.command == "import" and not args.dry_run:
         require_excel_import_write_enabled()
 
     def execute(db):
+        if args.command in {"enrich", "backfill-school-data", "backfill-faculty-keywords", "recover-paper-notation"}:
+            if not db.path.is_file():
+                raise ValueError("数据库文件不存在")
+            if args.command == "enrich" or (args.apply if args.command == "recover-paper-notation" else not args.dry_run):
+                db.initialize()
+        if args.command == "recover-paper-notation":
+            return recover_paper_notation(db, args.backup, apply=args.apply)
+        if args.command == "refresh-research":
+            if not db.path.is_file():
+                raise ValueError("数据库文件不存在")
+            if args.apply:
+                db.initialize()
+                return {"dry_run": False, **refresh_links(db, force=True)}
+            with detached_sqlite(db.path) as target:
+                preview = Database(target, db.config_path)
+                try:
+                    preview.initialize()
+                    return {"dry_run": True, **refresh_links(preview, force=True)}
+                finally:
+                    preview.engine.dispose()
+        if args.command == "backfill-patents":
+            return backfill_patents(db, dry_run=args.dry_run)
+        if args.command == "backfill-faculty-keywords":
+            return apply_faculty_keyword_results(db, args.model_results, dry_run=args.dry_run)
+        if args.command == "backfill-school-data":
+            return backfill_school_data(db, dry_run=args.dry_run)
         if args.command == "faculty-identity":
             if args.action == "candidates":
                 with db.preview_copy(require_existing=True) as preview:
@@ -190,12 +243,17 @@ def main():
         result = RunManager(db).execute(args.source, args.mode, overrides=options,
                                         unlimited=args.unlimited, dry_run=args.dry_run)
         if not args.dry_run and args.source in RESEARCH_SOURCES and result["status"] != "cancelled":
-            result["research_refresh"] = refresh_links(db)
+            result["collection_status"] = result["status"]
+            refresh = result["research_refresh"] = refresh_links(db)
+            if refresh["status"] in {"failed", "cancelled"}:
+                result["status"] = refresh["status"]
+            elif refresh["status"] in {"cancelled", "running", "pending"} and result["status"] == "succeeded":
+                result["status"] = "cancelled" if refresh["status"] == "cancelled" else "partial"
         return result
     db = Database(args.db)
     try:
-        if args.command in {"import", "run"} and args.dry_run:
-            with db.preview_copy(require_existing=args.command == "run" and bool(args.replay_cache)) as preview:
+        if args.command in {"import", "run", "enrich"} and args.dry_run:
+            with db.preview_copy(require_existing=args.command == "enrich" or (args.command == "run" and bool(args.replay_cache))) as preview:
                 result = execute(preview)
         else:
             result = execute(db)

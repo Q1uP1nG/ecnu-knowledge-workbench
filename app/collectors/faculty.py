@@ -1,6 +1,7 @@
 import gzip
 import json
 import re
+import unicodedata
 from collections import defaultdict
 from copy import copy
 from dataclasses import dataclass
@@ -12,10 +13,11 @@ from bs4 import BeautifulSoup
 from sqlalchemy import func, select
 
 from ..attachments import Original
-from ..db import digest, faculty_profile_checks, logs, now, org, records, runs, snapshots, tombstones
+from ..db import digest, faculty_keyword_states, faculty_profile_checks, logs, now, org, records, runs, snapshots, tombstones
 from ..errors import Cancelled
+from ..faculty_sections import bibliography_tail, classify_sections, heading
 from ..store import FACULTY_DETAIL_FIELDS, Entry, Unit, append_notes, descendants, norm, sync_units, units
-from .base import BaseCollector, FetchError, clean, link, preferred, text_of
+from .base import BaseCollector, FetchError, clean, link, preferred, public_url, text_of
 
 SCHOOL = "华东师范大学"
 ROOT_KEY = "ecnu"
@@ -95,11 +97,7 @@ RECRUITMENT_LINE = re.compile(
     r"(?:招收\s*(?:20\d{2}\s*级\s*)?(?:本科生|硕士生|博士生|研究生)|欢迎[^。！？]{0,55}(?:报考|申请)|非常欢迎)",
     re.I,
 )
-KEYWORD_LEAD = re.compile(
-    r"^(?:近年来(?:的)?研究兴趣主要涉及|研究兴趣主要涉及|(?:主要)?(?:研究方向|研究兴趣|研究领域)|"
-    r"目前主要研究|一直致力于|主要从事|主要研究|具体方向涉及|重点关注|"
-    r"依托[^，,；;。]{0,35}?团队)\s*(?:[：:]|为|包括)?\s*"
-)
+GENERATED_RESEARCH_DETAIL = re.compile(r"^\s*本地关联(?:论文和专利|论文|专利)(?:涉及|包括)")
 
 
 @dataclass
@@ -108,6 +106,7 @@ class ProfileBatch:
     attempted: int = 0
     failed: int = 0
     truncated: bool = False
+    directory_page_failed: bool = False
 
 
 def balanced_brackets(text):
@@ -248,25 +247,55 @@ def supplement_rank(body, name, stated_role):
     return next(iter(ranks)) if len(ranks) == 1 else None
 
 
-def research_keywords(research):
-    keywords = []
-    separator = (r"[、，,；;。\n]|(?<=[\u3400-\u9fff])[/／](?=[\u3400-\u9fff])"
-                 r"|(?<=\S)\s*聚焦\s*(?=\S)|(?<=的研究)(?:\s*[（(]\s*|\s+(?=[\u3400-\u9fff]))")
-    for term in re.split(separator, research):
-        term = KEYWORD_LEAD.sub("", clean(term).lstrip("·•- "))
-        term = re.sub(r"^(?:[（(]\d+[)）]|\d+[.、．)]|[①-⑳]|[一二三四五六七八九十]+、)\s*", "", term)
-        term = KEYWORD_LEAD.sub("", balanced_brackets(term).strip())
-        term = re.sub(r"\s*(?:等研究(?:研究)*|等等|等方向|研究方向|的研究|等)$", "", term).strip()
-        if term.startswith(("依托", "基于学校", "近年来", "目前", "本团队", "具体方向",
-                            "随着", "其中", "紧跟", "围绕", "采用", "面向", "开展", "详情", "和 ", "尤其是")) or re.search(
-                                r"重大需求|越来越|场景中需要|器件的环境|行为公共管理的研究", term):
+def split_keyword_terms(text):
+    text = balanced_brackets(text)
+    depth = start = 0
+    for index, char in enumerate(text):
+        if char in "(（":
+            depth += 1
+        elif char in ")）":
+            depth -= 1
+        if depth or char in "()（）":
             continue
-        limit = 36 if re.search(r"[A-Za-z]", term) else 18
-        if 2 <= len(term) <= limit and re.fullmatch(
-            r"[\u3400-\u9fffA-Za-z0-9][\u3400-\u9fffA-Za-z0-9 &/()（）+.-]*", term
-        ) and term not in keywords:
-            keywords.append(term)
-    return ",".join(keywords[:5]) or None
+        if char in "、，,；;‚\n":
+            yield text[start:index]
+            start = index + 1
+    yield text[start:]
+
+
+def keyword_key(term):
+    return " ".join(unicodedata.normalize("NFKC", term).casefold().split())
+
+
+BIOGRAPHICAL_KEYWORD = re.compile(
+    r"(?:(?:(?:文学|理学|工学|法学|教育学|医学|管理学|经济学|历史学|哲学|农学|艺术学)"
+    r")?(?:博士|硕士|学士)|(?:博士|硕士)生导师|博导|硕导|(?:讲席|特聘|副|助理)?教授|"
+    r"(?:高级|青年|副|助理)?研究员|讲师|博士后)"
+)
+TOPIC_FRAGMENT = re.compile(r"^(?:[a-z0-9][a-z0-9 &/+.-]*-(?:based|driven)?|optimization|analysis|modeling|研究|方法)$", re.I)
+
+
+def is_biographical_keyword(term):
+    return bool(BIOGRAPHICAL_KEYWORD.fullmatch(keyword_key(term)))
+
+
+def is_research_keyword(term):
+    return not (is_biographical_keyword(term) or TOPIC_FRAGMENT.fullmatch(keyword_key(term)))
+
+
+def clean_faculty_keywords(value, name, *, model_output=False):
+    if not isinstance(value, str):
+        return value
+    terms = list(split_keyword_terms(value))
+    name_key = keyword_key(name or "")
+    drop_name = model_output or len(name_key) >= 3 or any(is_biographical_keyword(term) for term in terms)
+    keep = [term.strip() for term in terms if is_research_keyword(term)
+            and not (drop_name and name_key and keyword_key(term) == name_key)]
+    return (",".join(filter(None, keep)) or None) if len(keep) != len(terms) else value
+
+
+def is_generated_research_detail(text):
+    return bool(GENERATED_RESEARCH_DETAIL.match(text))
 
 
 def subsection_text(nodes, *, research):
@@ -283,6 +312,23 @@ def subsection_text(nodes, *, research):
         if text not in seen:
             seen.add(text)
             parts.append(text)
+    return parts
+
+
+def panel_text(blocks, *, research):
+    """Handle nonstandard panels without widening extraction beyond the panel."""
+    parts = subsection_text(blocks, research=research)
+    if not parts:
+        lines = list(dict.fromkeys(filter(None, map(text_of, blocks))))
+        if not lines:
+            return []
+        if research and RECRUITMENT_LINE.match(lines[0]):
+            return classify_sections("\n".join(lines), "").research.splitlines()
+        if not research:
+            if lines[0].casefold().strip(":： ") in {"news", "新闻", "新闻动态"}:
+                return bibliography_tail(lines)
+            if heading(lines[0])[0] == "profile":
+                return classify_sections("", "\n".join(lines)).results.splitlines()
     return parts
 
 
@@ -315,7 +361,7 @@ def adjacent_section(node, *, research):
 
 
 def expanded_sections(body, *, want_research, want_results):
-    research, results = "", {}
+    research, inline_paragraph, results = "", "", {}
     for node in body.select("h1, h2, h3, h4, h5, h6, p, dt, td"):
         if node.find(["p", "td", "dt"], recursive=True):
             continue
@@ -323,7 +369,10 @@ def expanded_sections(body, *, want_research, want_results):
         label = section_label(text)
         if want_research and not research:
             if match := INLINE_RESEARCH.fullmatch(text):
-                research = match[1]
+                if node.name == "p":
+                    inline_paragraph = inline_paragraph or match[1]
+                else:
+                    research = match[1]
             elif STANDALONE_RESEARCH.fullmatch(label):
                 parts = adjacent_section(node, research=True)
                 if parts:
@@ -339,7 +388,7 @@ def expanded_sections(body, *, want_research, want_results):
                 for part in parts:
                     inline = INLINE_RESULTS.fullmatch(part)
                     results.setdefault(inline[1] if inline else part, part)
-    return research, "\n".join(results.values())
+    return research or inline_paragraph, "\n".join(results.values())
 
 
 def unit_type(name, group=""):
@@ -366,46 +415,87 @@ class FacultyCollector(BaseCollector):
         return self.config["selectors"]
 
     def directory_api(self, data, referer):
+        cache_options = ({"cache_if": self.cacheable_teacher_directory}
+                         if data.get("pageEvent") == "dataSearchByPageIndex" else {})
         response = self.fetch(self.config["faculty_query"], data=data, headers={
             "Referer": referer, "Origin": "https://faculty.ecnu.edu.cn", "X-Requested-With": "XMLHttpRequest",
-        })
+        }, **cache_options)
         payload = json.loads(response)
         if not isinstance(payload.get("data"), list):
             raise ValueError("教师主页系统响应缺少 data 列表")
         return payload
 
+    def teacher_directory_has_shells_only(self, items):
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            if isinstance(row.get("title"), str) and clean(row["title"]):
+                return False
+            value = row.get("cnUrl")
+            if isinstance(value, str) and clean(value):
+                try:
+                    if link(self.config["faculty_unit"], value, "faculty.ecnu.edu.cn"):
+                        return False
+                except ValueError:
+                    continue
+        return bool(items)
+
+    def cacheable_teacher_directory(self, body):
+        try:
+            items = json.loads(body).get("data")
+        except (ValueError, AttributeError):
+            return False
+        return isinstance(items, list) and not self.teacher_directory_has_shells_only(items)
+
     def official_units(self, soup):
-        found = {}
+        found = defaultdict(dict)
         for block in soup.select(self.selectors["groups"]):
             group = text_of(block.select_one(self.selectors["group_name"]))
             for anchor in block.select(self.selectors["unit_link"]):
                 name = text_of(anchor)
                 if name:
-                    found[name] = link(self.config["org_url"], anchor.get("href")), ROOT_KEY, group
+                    website = link(self.config["org_url"], anchor.get("href"))
+                    found[name].setdefault(website or group, (website, group))
         if not found:
             raise ValueError("院系设置页没有匹配到组织节点")
+        parents = defaultdict(list)
         for parent, children in self.config["parents"].items():
             if parent not in found:
                 continue
             for name in children:
-                website, _, group = found.get(name, ("", ROOT_KEY, ""))
-                found[name] = website, f"ecnu:{parent}", group
-        for name, website in self.config.get("website_overrides", {}).items():
-            if name in found:
-                _, parent, group = found[name]
-                found[name] = website, parent, group
-        return found
+                parents[name].append(parent)
+                if name not in found:
+                    found[name][parent] = ("", parent)
+        result = {}
+        for name, locations in found.items():
+            for identity, (website, group) in locations.items():
+                choices = parents[name]
+                parent = group if group in choices else choices[0] if len(choices) == len(locations) == 1 else None
+                if parent is None and len(locations) > 1 and len(found.get(group, ())) == 1 and group != name:
+                    parent = group
+                if len(locations) == 1:
+                    website = self.config.get("website_overrides", {}).get(name, website)
+                parent_key = f"ecnu:{parent}" if parent and len(found[parent]) == 1 else ROOT_KEY
+                if len(locations) > 1 or parent_key != ROOT_KEY:
+                    key = "ecnu:org:" + digest([parent_key, name, identity if len(locations) > 1 else ""])
+                else:
+                    key = f"ecnu:{name}"
+                result[key] = Unit(key, name, unit_type(name, group), parent_key, website)
+        return result
 
     def discover(self):
         official = self.official_units(self.html(self.config["org_url"]))
-        alternatives = {norm(name): name for name in official}
+        by_name = defaultdict(list)
+        for unit in official.values():
+            by_name[unit.name].append(unit)
+        alternatives = {norm(name): name for name in by_name}
         for children in self.config["parents"].values():
             for name, aliases in children.items():
                 alternatives.update({norm(alias): name for alias in aliases})
         for name, aliases in self.config.get("faculty_aliases", {}).items():
             alternatives.update({norm(alias): name for alias in aliases})
         websites = self.config.get("website_overrides", {})
-        faculty = {}
+        directory_ids = set()
         try:
             for page in range(1, 101):
                 params = {
@@ -422,17 +512,35 @@ class FacultyCollector(BaseCollector):
                         raise ValueError("公开教师目录列表为空")
                 for item in payload["data"]:
                     label = clean(item.get("fullDepartName") or item.get("collegeName"))
-                    directory_id = item.get("collegeId")
-                    if not label or not directory_id:
+                    directory_id = str(item.get("collegeId") or "")
+                    if not label or not directory_id or directory_id in directory_ids:
                         continue
-                    name = alternatives.get(norm(label)) or alternatives.get(norm(label.split("、")[0])) or label
-                    if name not in official:
-                        official[name] = (websites.get(name, ""), ROOT_KEY, "")
-                    if item.get("count"):
+                    directory_ids.add(directory_id)
+                    short = clean(item.get("collegeName"))
+                    name = (alternatives.get(norm(label)) or alternatives.get(norm(short))
+                            or alternatives.get(norm(label.split("、")[0])) or short or label)
+                    label_key, name_key = norm(label), norm(name)
+                    parents = [unit for unit in official.values() if unit.name != name
+                               and label_key.startswith(norm(unit.name) + name_key)]
+                    parent = parents[0] if len(parents) == 1 else None
+                    candidates = by_name[name]
+                    if parent is not None:
+                        candidates = [unit for unit in candidates if unit.parent_key == parent.key]
+                    elif len(candidates) > 1:
+                        candidates = [unit for unit in candidates if unit.parent_key in official
+                                      and norm(official[unit.parent_key].name) in label_key]
+                    if len(candidates) == 1:
+                        unit = candidates[0]
+                    else:
+                        key = f"ecnu:directory:{directory_id}"
+                        unit = Unit(key, name, unit_type(name), parent.key if parent else ROOT_KEY,
+                                    websites.get(name, ""))
+                        official[key] = unit
+                    if item.get("count") and not unit.faculty_url:
                         query = urlencode({"wp_tw_orgId": directory_id, "wp_tw_orgName": label,
                                           "wp_tw_displayStyle": 1, "wp_tw_complete": 0,
                                           "wp_tw_language": 1, "wp_tw_teachStatus": 1, "wp_tw_deptTecOrder": 1})
-                        faculty.setdefault(name, f'{self.config["faculty_unit"]}?{query}')
+                        unit.faculty_url = f'{self.config["faculty_unit"]}?{query}'
                 if not payload["data"] or page * 100 >= int(payload.get("total") or 0):
                     break
         except Cancelled:
@@ -440,17 +548,14 @@ class FacultyCollector(BaseCollector):
         except Exception as exc:
             self.ctx.failure(f"教师主页目录读取失败：{exc}", self.config["faculty_directory"])
         internal = set(map(norm, self.config.get("affiliation_aliases", {}).get("教育学部", ())))
-        official = {name: details for name, details in official.items() if norm(name) not in internal}
-        for name, site in self.config.get("department_sources", {}).items():
-            if name in official:
-                faculty[name] = site["url"]
         result = [Unit(ROOT_KEY, SCHOOL, "学校", website_url="https://www.ecnu.edu.cn/")]
-        for name, (website, parent, group) in official.items():
-            if parent == ROOT_KEY:
-                result.append(Unit(f"ecnu:{name}", name, unit_type(name, group), parent, website, faculty.get(name, "")))
-        for name, (website, parent, group) in official.items():
-            if parent != ROOT_KEY:
-                result.append(Unit(f"ecnu:{name}", name, unit_type(name, group), parent, website, faculty.get(name, "")))
+        for unit in sorted(official.values(), key=lambda item: item.parent_key != ROOT_KEY):
+            if norm(unit.name) in internal:
+                continue
+            site = self.config.get("department_sources", {}).get(unit.name)
+            if site and len(by_name[unit.name]) <= 1:
+                unit.faculty_url = site["url"]
+            result.append(unit)
         return result
 
     def collect(self):
@@ -513,8 +618,9 @@ class FacultyCollector(BaseCollector):
                 retry = True
             else:
                 self.ctx.partial |= details.truncated
-                retry = details.attempted > 0 and details.attempted == details.failed
-                if retry:
+                all_details_failed = details.attempted > 0 and details.attempted == details.failed
+                retry = details.directory_page_failed or all_details_failed
+                if all_details_failed:
                     self.ctx.log("warning", f'{unit["name"]}：本批 {details.attempted} 个教师详情均失败，将退避重试',
                                  unit["faculty_url"])
             if retry:
@@ -543,6 +649,105 @@ class FacultyCollector(BaseCollector):
                 target = link(self.config["faculty_unit"], row.get("cnUrl"), "faculty.ecnu.edu.cn")
                 if target in failed_urls and (unit := names.get(norm(row.get("department")))):
                     self.failed_campus_profile(unit, row, target)
+
+    def collect_college_roster(self, unit, site, batch):
+        listing = site["url"]
+        host = urlsplit(listing).hostname
+
+        def allowed(url):
+            return is_campus_url(url) and urlsplit(url).hostname in {host, "faculty.ecnu.edu.cn"}
+
+        self.ctx.log("info", f'读取 {unit["name"]} 学院官网名录', listing)
+        raw, final = self.fetch_campus_page(listing, allowed=allowed)
+        cards = BeautifulSoup(raw, "lxml").select(site["roster_cards"])
+        entries = {}
+        for card in cards:
+            anchor = card.select_one("p a[href]")
+            if not anchor or not re.match(r"^姓名\s*[：:]", text_of(card.select_one("p"))):
+                continue
+            name = re.sub(r"\s*[（(]兼(?:职)?[）)]\s*$", "", text_of(anchor))
+            name = self.supplement_name(site.get("roster_names", {}).get(name, name))
+            if not name:
+                continue
+            text = text_of(card)
+            email = EMAIL.search(text)
+            role = re.search(r"职称\s*[：:]\s*([^$]+)", text)
+            rank = clean(role[1]) if role else None
+            profile = link(final, anchor["href"])
+            if profile == final or not allowed(profile):
+                profile = ""
+            entries.setdefault(norm(name), []).append((name, email[0].lower() if email else "", rank, profile))
+        if not entries:
+            raise ValueError("学院官网未识别到教师名录")
+
+        table = records["faculty"]
+        stored_names, stored_emails = defaultdict(list), defaultdict(set)
+        with self.ctx.db.engine.connect() as conn:
+            for row in conn.execute(select(table.c.id, table.c.org_unit_id, table.c.unique_key,
+                                           table.c.source_url, table.c["values"], table.c.locked_fields)).mappings():
+                stored_names[norm(row["values"].get("姓名"))].append(row)
+                email = clean(row["values"].get("联系邮箱")).casefold()
+                if email:
+                    stored_emails[email].add(row["id"])
+        original = Original("page_html", listing, "学院教师名录.html", raw)
+        recent = self.recent_profiles(profile for candidates in entries.values() for _, _, _, profile in candidates if profile)
+        covered, unavailable = set(), 0
+        reviewed = 0
+        for key, candidates in entries.items():
+            self.ctx.heartbeat()
+            matches = stored_names.get(key, ())
+            if len(candidates) != 1 or len(matches) > 1 or matches and matches[0]["org_unit_id"] != unit["id"]:
+                covered.add(key)
+                continue
+            name, email, rank, profile = candidates[0]
+            existing = matches[0] if matches else None
+            if stored_emails.get(email, set()) - ({existing["id"]} if existing else set()):
+                covered.add(key)
+                continue
+            if not existing and not (email or profile):
+                continue
+            values = {"姓名": name, "所属学院/系": unit["name"], "联系邮箱": email or None, "职称": rank}
+            previous = existing["values"] if existing else {}
+            locks = existing["locked_fields"] if existing else ()
+            need_detail = profile and profile_key(profile) not in recent and any(
+                not previous.get(field) and field not in locks for field in ("研究方向详述", "代表性成果"))
+            if existing and not need_detail and not any(
+                    values[field] and not previous.get(field) and field not in locks for field in ("联系邮箱", "职称")):
+                covered.add(key)
+                self.ctx.count("skipped")
+                continue
+            if batch.limit is not None and batch.attempted >= batch.limit:
+                batch.truncated = True
+                break
+            batch.attempted += 1
+            originals, checked, detail_source = (original,), (), None
+            verified_url = ""
+            if need_detail:
+                try:
+                    detail, target = self.fetch_campus_page(profile, allowed=allowed)
+                    parsed = self.supplement_values(unit, {"title": name}, detail, site)
+                    if parsed and target != final:
+                        verified_url = target
+                        values = {**parsed, **{field: value for field, value in values.items() if value}}
+                        originals += (Original("page_html", target, f"{name}.html", detail),)
+                        checked = tuple(dict.fromkeys(map(profile_key, (profile, target))))
+                        if values.get("研究方向详述"):
+                            detail_source = (target, values["研究方向详述"])
+                except (FetchError, ValueError):
+                    unavailable += 1
+            if not existing and not (email or verified_url):
+                continue
+            source = (existing["source_url"] if existing else "") or verified_url or listing
+            identity = existing["unique_key"] if existing else (
+                profile_key(verified_url) if verified_url else f"{listing}#teacher-{digest(email)}")
+            self.ctx.emit(Entry("faculty", identity, values, source, org_id=unit["id"], attachments=originals,
+                                faculty_supplement=True, faculty_roster=True, allow_new_faculty=True,
+                                checked_profile_keys=checked, faculty_research_source=detail_source))
+            covered.add(key)
+            reviewed += 1
+        self.ctx.log("info", f'{unit["name"]} 学院官网名录 {len(entries)} 人，本轮核对 {reviewed} 人'
+                     f'，主页不可用 {unavailable} 人', listing)
+        return covered | {norm(alias) for alias, name in site.get("roster_names", {}).items() if norm(name) in covered}
 
     def collect_supplements(self, rows, *, replay=False):
         configured = self.config.get("supplement_sources", {})
@@ -603,15 +808,15 @@ class FacultyCollector(BaseCollector):
             seen.add(key)
             name, fields = options[0]
             title, email = RANK.search(fields["职称"]), EMAIL.search(fields["联系邮箱"])
-            research = fields["研究方向详述"].strip("—-")
+            research = classify_sections(fields["研究方向详述"].strip("—-"), "").research
             values = {"姓名": name, "所属学院/系": unit["name"], "职称": title.group() if title else None,
-                      "研究方向详述": research, "研究方向关键词": research_keywords(research),
-                      "联系邮箱": email.group() if email else None}
+                      "研究方向详述": research, "联系邮箱": email.group() if email else None}
             if any(values.get(field) for field in FACULTY_DETAIL_FIELDS):
                 url = site["url"]
                 original = Original("page_html", url, "在职教师名录.html", raw)
                 self.ctx.emit(Entry("faculty", profile_key(url), values, url, org_id=unit["id"],
-                                    attachments=(original,), faculty_supplement=True))
+                                    attachments=(original,), faculty_supplement=True,
+                                    faculty_research_source=(url, research) if research else None))
         self.ctx.log("info", f'{unit["name"]} 二级表格匹配 {len(seen)} 人', site["url"])
 
     def supplement_candidates(self, unit_id):
@@ -733,7 +938,8 @@ class FacultyCollector(BaseCollector):
         roster = bool(site.get("subjects"))
         self.ctx.emit(Entry("faculty", profile_key(campus or url), values, campus or url, org_id=unit["id"],
                             aliases=(profile_key(url),), attachments=(original,), faculty_supplement=True,
-                            allow_new_faculty=bool(campus) or roster, checked_profile_keys=checked, faculty_roster=roster))
+                            allow_new_faculty=bool(campus) or roster, checked_profile_keys=checked, faculty_roster=roster,
+                            faculty_research_source=(url, values["研究方向详述"]) if values.get("研究方向详述") else None))
         return True
 
     def supplement_values(self, unit, item, raw, site):
@@ -774,10 +980,14 @@ class FacultyCollector(BaseCollector):
 
     def replay(self):
         table = records["faculty"]
+        college_rosters = {site["url"] for site in self.config.get("department_sources", {}).values()
+                           if site.get("roster_cards")}
         profiles = {}
         with self.ctx.db.engine.connect() as conn:
             for row in conn.execute(select(table).where(table.c.source_id == self.ctx.source_id)).mappings():
                 url = row["source_url"] or row["unique_key"]
+                if url in college_rosters:
+                    continue
                 profiles[url] = row
                 profiles.setdefault(profile_key(url), row)
         api_ranks = {self.config["faculty_query"]: ("career", ())}
@@ -787,6 +997,8 @@ class FacultyCollector(BaseCollector):
                 api_ranks[api["url"]] = (api["rank_field"], site.get("https_hosts", ()))
         careers, pages = {}, {}
         for url, request_url, raw in self.cached("", with_request_url=True):
+            if url in college_rosters or request_url in college_rosters:
+                continue
             directory = api_ranks.get(url) or api_ranks.get(request_url)
             if directory:
                 rank_field, https_hosts = directory
@@ -832,8 +1044,23 @@ class FacultyCollector(BaseCollector):
         directory_id = (parse_qs(target.query).get("wp_tw_orgId", [""])[0]
                         if target.hostname == "faculty.ecnu.edu.cn" else "")
         cap = self.options.get("max_teachers_per_unit") or None
-        self.ctx.log("info", f'读取 {unit["name"]} 师资目录', directory_url)
         department = self.config.get("department_sources", {}).get(unit["name"])
+        if department and department.get("roster_cards") and (
+                directory_url == department["url"] or directory_id == department["campus_org_id"]):
+            batch = ProfileBatch(cap)
+            campus_id = department["campus_org_id"]
+            campus_url = directory_url if directory_id else f'{self.config["faculty_unit"]}?{urlencode({"wp_tw_orgId": campus_id})}'
+            try:
+                covered = self.collect_college_roster(unit, department, batch)
+            except (FetchError, ValueError) as exc:
+                self.ctx.log("warning", f'{unit["name"]} 学院官网名录不可用，改查学校目录：{exc}', department["url"])
+                covered = set()
+            else:
+                if batch.truncated or self.ctx.mode != "full":
+                    return batch
+                self.ctx.log("info", f'{unit["name"]} 补查学校师资目录', campus_url)
+            return self.collect_faculty_directory(unit, campus_url, campus_id, batch, covered=covered)
+        self.ctx.log("info", f'读取 {unit["name"]} 师资目录', directory_url)
         if department and directory_url == department["url"]:
             return self.collect_department(unit, department, cap)
         batch = ProfileBatch(cap)
@@ -844,19 +1071,37 @@ class FacultyCollector(BaseCollector):
             urls = dict.fromkeys(link(directory_url, a.get("href"), "faculty.ecnu.edu.cn")
                                  for a in soup.select(self.selectors["teacher_link"]))
             return self.profiles(unit, [{"cnUrl": url} for url in filter(None, urls)], batch=batch)
+        return self.collect_faculty_directory(unit, directory_url, directory_id, batch)
+
+    def collect_faculty_directory(self, unit, directory_url, directory_id, batch, *, covered=()):
         size = 52
         for page in range(1, 501):
             conditions = [{"field": field, "value": value, "judge": judge} for field, value, judge in
                           (("language", 1, "="), ("ownDepartment", directory_id, "="),
                            ("title", "", "like"), ("published", 1, "="))]
-            payload = self.directory_api({
+            params = {
                 "siteId": directory_id, "pageIndex": page, "rows": size, "conditions": json.dumps(conditions),
                 "orders": "", "articleType": 1, "level": 1, "deptTecOrder": "1_1",
                 "pageEvent": "dataSearchByPageIndex",
                 "returnInfos": return_fields("title career visitCount headerPic cnUrl department publishStatus"),
-            }, directory_url)
-            items = payload["data"]
-            self.profiles(unit, items, batch=batch)
+            }
+            page_label = f'{unit["name"]} 师资目录第 {page} 页'
+            for attempt in range(3):
+                payload = self.directory_api(params, directory_url)
+                items = payload["data"]
+                if not self.teacher_directory_has_shells_only(items):
+                    candidates = [row for row in items if norm(row.get("title")) not in covered] if covered else items
+                    self.profiles(unit, candidates, batch=batch)
+                    break
+                if attempt == 0:
+                    self.ctx.log("warning", f"{page_label}返回空壳条目（共 {len(items)} 条），将重试当前页", directory_url)
+                if attempt < 2:
+                    self.ctx.wait(attempt + 1)
+                    self.ctx.heartbeat()
+            else:
+                self.ctx.failure(f"{page_label}多次返回缺少主页地址和姓名的空壳条目（共 {len(items)} 条），已跳过该页",
+                                 directory_url)
+                batch.directory_page_failed = True
             total = payload.get("total")
             last_page = page * size >= int(total) if total not in (None, "") else len(items) < size
             if batch.truncated or not items or last_page:
@@ -932,13 +1177,25 @@ class FacultyCollector(BaseCollector):
                 return
         url = initial
         host = urlsplit(initial).hostname
+        https_redirect_host = config.get("pagination_https_redirect_host")
         chain = set()
         while url and url not in chain and len(chain) < 50:
             if url in seen_pages:
                 return
             chain.add(url)
             seen_pages.add(url)
-            page = first_page if url == initial and first_page is not None else self.html(url)
+            if url == initial:
+                page = first_page if first_page is not None else self.html(url)
+            elif https_redirect_host and host == https_redirect_host:
+                try:
+                    page = BeautifulSoup(self.fetch(url, https_redirect_host=host), "lxml")
+                except FetchError as exc:
+                    page_label = public_url(url)
+                    if self.upgraded_redirect_url:
+                        page_label += f" → {self.upgraded_redirect_url}"
+                    raise FetchError(f"分页 {page_label}：{exc}", exc.status) from exc
+            else:
+                page = self.html(url)
             rows = []
             for anchor in page.select(config["links"]):
                 name = anchor.select_one(config["link_name"]) if config.get("link_name") else anchor
@@ -1016,8 +1273,13 @@ class FacultyCollector(BaseCollector):
             return set()
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="microseconds")
         with self.ctx.db.engine.connect() as conn:
-            return set(conn.scalars(select(faculty_profile_checks.c.profile_key).where(
-                faculty_profile_checks.c.profile_key.in_(keys), faculty_profile_checks.c.checked_at > cutoff)))
+            query = select(faculty_profile_checks.c.profile_key).where(
+                faculty_profile_checks.c.profile_key.in_(keys), faculty_profile_checks.c.checked_at > cutoff)
+            if getattr(self.ctx, "keyword_model", None):
+                query = query.where(~select(faculty_keyword_states.c.faculty_id).where(
+                    faculty_keyword_states.c.faculty_id == faculty_profile_checks.c.faculty_id,
+                    faculty_keyword_states.c.pending.is_(True)).exists())
+            return set(conn.scalars(query))
 
     def profiles(self, unit, items, *, department=False, batch=None, campus_only=False):
         if batch is None:
@@ -1092,6 +1354,7 @@ class FacultyCollector(BaseCollector):
 
     def emit_profile(self, values, url, unit_id, raw, *, match_alias=True, checked_profile_keys=(), hinted=None, declared=()):
         key, primary_url = profile_key(url), url
+        detail = values.get("研究方向详述")
         if match_alias and unit_id:
             table = records["faculty"]
             with self.ctx.db.engine.connect() as conn:
@@ -1114,12 +1377,14 @@ class FacultyCollector(BaseCollector):
                         existing = candidates[0]
                         unit_id = existing["org_unit_id"]
                         key, primary_url = existing["unique_key"], existing["source_url"] or primary_url
-                        values = {**values, **{field: value for field, value in existing["values"].items() if value}}
+                        values = {**values, **{field: value for field, value in existing["values"].items()
+                                              if value and field != "研究方向关键词"}}
                         if unit_id in (hinted or {}):
                             values["所属学院/系"] = existing["values"].get("所属学院/系") or hinted[unit_id]["name"]
         original = Original("page_html", url, f'{values["姓名"]}.html', raw, fetchable=raw is not None)
         self.ctx.emit(Entry("faculty", key, values, primary_url, org_id=unit_id, attachments=(original,),
-                            checked_profile_keys=checked_profile_keys))
+                            checked_profile_keys=checked_profile_keys,
+                            faculty_research_source=(url, detail) if raw and detail else None))
 
     def profile_values(self, soup, row, unit_name, department=False, *, supplement=False, rank_override=None):
         body = soup if supplement else preferred(soup, self.selectors["profile"]) or soup
@@ -1150,34 +1415,49 @@ class FacultyCollector(BaseCollector):
         research, results = self.section_values(body)
         return {
             "姓名": name, "职称": rank, "所属学院/系": unit_name, "研究方向详述": research or None,
-            "研究方向关键词": research_keywords(research),
             "代表性成果": results or None, "联系邮箱": email.group() if email else None,
         } | ({"备注": title_note} if title_note else {})
 
     def section_values(self, body):
-        research, results = "", ""
+        research, results, hint = "", "", ""
         for node in body.select(self.selectors["research_head"]):
             label = text_of(node)
             is_research, is_results = bool(RESEARCH.search(label)), bool(RESULTS.search(label))
             if len(label) > 30 or not (is_research or is_results):
                 continue
             blocks = []
-            for sibling in node.next_siblings:
+            # Bilingual section headers contain a subtitle, not the field value.
+            header = node.find_parent("header")
+            anchor = header if header and header.parent.name == "section" else node
+            for sibling in anchor.next_siblings:
                 if not getattr(sibling, "name", None):
                     continue
                 if sibling.name in {"h1", "h2", "h3", "h4", "h5", "h6"} or set(sibling.get("class", [])) & {"tit", "title", "col_title"}:
                     break
-                blocks.extend(sibling.select("li, p") or [sibling])
+                children = "li, p, h3, h4" if anchor is not node else "li, p"
+                blocks.extend(sibling.select(children) or [sibling])
             if not any(text_of(block) for block in blocks) and node.parent:
                 adjacent = node.parent.find_next_sibling()
                 if adjacent and len(text_of(adjacent)) > len(label):
                     blocks = adjacent.select("li, p") or [adjacent]
-            parts = subsection_text(blocks, research=is_research)
+                    if is_research and not research:
+                        for block in adjacent.select("h1, h2, h3, h4, h5, h6"):
+                            match = re.fullmatch(r"(?:主要)?研究(?:方向|领域|兴趣)\s*(?:为|是|[:：])\s*(.+)", text_of(block))
+                            if match:
+                                hint = match[1].strip(" 。")
+                                break
+            parts = panel_text(blocks, research=is_research)
             if parts and is_research and not research:
                 research = "\n".join(parts)
             if parts and is_results and not results:
-                entries = [part for part in dict.fromkeys(parts) if not re.fullmatch(r"[\u3400-\u9fff]{2,12}[：:]?", part)]
+                entries = [part for part in dict.fromkeys(parts)
+                           if part in {"通讯地址及联系方式", "通信地址及联系方式"}
+                           or not re.fullmatch(r"[\u3400-\u9fff]{2,12}[：:]?", part)]
                 results = "\n".join(entries)
+        research = research or hint
+        if not research or not results:
+            extra_research, extra_results = expanded_sections(body, want_research=not research, want_results=not results)
+            research, results = research or extra_research, results or extra_results
         if not research:
             for item in body.select("p, li"):
                 text = text_of(item)
@@ -1185,7 +1465,5 @@ class FacultyCollector(BaseCollector):
                 if match:
                     research = match.group(1)
                     break
-        if not research or not results:
-            extra_research, extra_results = expanded_sections(body, want_research=not research, want_results=not results)
-            research, results = research or extra_research, results or extra_results
-        return research, results
+        sections = classify_sections(research or hint, results, topic_hint=hint)
+        return sections.research, sections.results

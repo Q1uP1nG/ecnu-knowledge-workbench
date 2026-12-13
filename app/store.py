@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from urllib.parse import unquote, urlsplit
@@ -10,15 +11,22 @@ from sqlalchemy import Integer, String, and_, case, cast, delete, func, or_, sel
 from sqlalchemy.dialects.sqlite import insert
 
 from .db import (attachments, digest, faculty_person_profiles, now, org, paper_doi_conflicts, paper_faculty, paper_keys, paper_org,
-                 patent_faculty, patent_keys, patent_revoked_keys, policy_keys, records, request_refresh, research_link_overrides,
+                 paper_org_sources,
+                 patent_faculty, patent_keys, patent_publications, patent_revoked_keys, policy_keys, records, request_refresh, research_link_overrides,
                  sequences, tombstones)
 from .errors import NotFound
 from .paper_authors import (AUTHOR_FIELDS, UNIQUE_SCHOOL_NAME, author_name_updates, linked_author_names,
                             remember_source_authors)
-from .patent_identity import patent_key, patent_lookup_keys
+from .patent_documents import publication_document, publication_summary
+from .patent_identity import (PUBLICATION_NUMBER, application_parts, patent_key, patent_lookup_keys,
+                              patent_number_text, patent_search_numbers)
+from .patent_storage import (PATENT_METADATA_FIELDS, application_checksum_conflicts, application_key,
+                             document_revocation, revoked_patent_numbers,
+                             save_patent_documents, save_patent_keys, source_patent_metadata)
 from .policy_identity import WECHAT_ACCOUNT_SUFFIX, wechat_article_url
 from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
-                     POLICY_EVIDENCE, REVIEW, SPECS, clean_values)
+                     POLICY_EVIDENCE, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
+from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
 
 
 class Conflict(ValueError):
@@ -32,7 +40,7 @@ class Entry:
     values: dict
     url: str
     org_id: int | None = None
-    org_ids: tuple[int, ...] = ()
+    org_ids: tuple[int, ...] | None = None
     aliases: tuple[str, ...] = ()
     evidence_date: str = ""
     attachments: tuple = ()
@@ -41,6 +49,10 @@ class Entry:
     org_unit_basis: str = "source"
     checked_profile_keys: tuple[str, ...] = ()
     faculty_roster: bool = False
+    patent_documents: tuple[dict, ...] = ()
+    patent_application_jurisdiction: str = ""
+    patent_application_number_derived: bool = False
+    faculty_research_source: tuple[str, str] | None = None
     policy_document_update: bool = False
     policy_reprint: bool = False
     policy_evidence: dict | None = None
@@ -54,9 +66,13 @@ YEAR_FIELDS = {"papers": "发表年份", "patents": "授权年份"}
 RECORD_SORTS = ("updated_desc", "year_desc", "year_asc")
 RESEARCH_INPUTS = {
     "faculty": {"姓名", "联系邮箱", "代表性成果", "研究方向关键词", "研究方向详述"},
-    "papers": {"论文标题", "DOI/链接", "技术领域关键词"},
+    "papers": {"论文标题", "DOI/链接", "技术领域关键词", "作者", "第一作者", "通讯作者/联系人"},
     "patents": {"专利名称", "发明人", "技术摘要", "技术领域关键词"},
 }
+
+
+def research_inputs_changed(kind, old, new):
+    return any(old.get(field) != new.get(field) for field in RESEARCH_INPUTS.get(kind, ()))
 
 
 def norm(name):
@@ -85,7 +101,7 @@ def company_name_key(name):
     return "name:" + re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(name or ""))).casefold()
 
 
-def supplement_faculty(conn, source_id, entry, values):
+def supplement_faculty(conn, source_id, entry, values, prior_faculty):
     table = records["faculty"]
     candidates = [row for row in conn.execute(select(table).where(table.c.org_unit_id == entry.org_id)).mappings()
                   if norm(row["values"].get("姓名")) == norm(values["姓名"])]
@@ -100,12 +116,14 @@ def supplement_faculty(conn, source_id, entry, values):
         if not entry.allow_new_faculty:
             return "skipped", None
         return upsert_entry(conn, source_id, Entry("faculty", entry.key, values, entry.url,
-                            org_id=entry.org_id, aliases=entry.aliases), return_id=True)
+                            org_id=entry.org_id, aliases=entry.aliases), return_id=True, prior_faculty=prior_faculty)
     row = candidates[0]
     if conn.scalar(select(tombstones.c.key).where(tombstones.c.kind == "faculty",
                                                  tombstones.c.key == row["unique_key"])):
         return "skipped", None
     old = row["values"]
+    if prior_faculty is not None:
+        prior_faculty["detail"] = old.get("研究方向详述")
     changes = {field: values[field] for field in FACULTY_DETAIL_FIELDS
                if values.get(field) and not old.get(field) and field not in row["locked_fields"]
                and (field != "研究方向关键词" or not old.get("研究方向详述")
@@ -296,10 +314,14 @@ def find_paper(conn, table, entry_key, lookup, found):
     return found
 
 
-def upsert_entry(conn, source_id, entry, *, return_id=False):
+def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None):
     spec, table = SPECS[entry.kind], records[entry.kind]
     values = clean_values(entry.kind, entry.values)
     preserve_policy_original = False
+    if entry.kind == "papers":
+        values.update(paper_text_changes(values))
+        if source_id == CNKI_SOURCE and not values.get("第一作者") and (first := first_cnki_author(values.get("作者"))):
+            values["第一作者"] = first
     if not values.get(spec.title):
         raise ValueError(f"缺少{spec.title}")
     if spec.code:
@@ -307,9 +329,18 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
     lookup = (entry.key, *entry.aliases)
     aliases_table = {"papers": paper_keys, "patents": patent_keys, "policies": policy_keys}.get(entry.kind)
     stable_patent = None
+    structured_patent = entry.kind == "patents" and (entry.patent_documents or any(
+        entry.values.get(field) for field in PATENT_METADATA_FIELDS))
+    application = application_key(entry) if structured_patent else None
     if entry.kind == "patents":
+        primary = patent_record_number(values.get("专利号"))
+        if structured_patent:
+            lookup = (entry.key, primary, application, *(doc["normalized_key"] for doc in entry.patent_documents),
+                      *(key for key in entry.aliases if key.startswith("lens:")))
         lookup, stable_patent = patent_source_lookup(conn, patent_lookup_keys(lookup),
-                                                      patent_record_number(values.get("专利号")))
+                                                      primary)
+        for field in PATENT_METADATA_FIELDS:
+            values.pop(field, None)
     elif entry.kind == "papers":
         lookup = tuple(dict.fromkeys(doi_key(key) or key for key in lookup))
         if doi := doi_key(values.get("DOI/链接")):
@@ -320,14 +351,23 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
     if conn.scalar(select(tombstones.c.key).where(tombstones.c.kind == entry.kind, or_(*blocked)).limit(1)):
         return ("skipped", None) if return_id else "skipped"
     if entry.kind == "faculty" and entry.faculty_supplement:
-        result, record_id = supplement_faculty(conn, source_id, entry, values)
+        result, record_id = supplement_faculty(conn, source_id, entry, values, prior_faculty)
         return (result, record_id) if return_id else result
     if entry.kind == "policies":
         conn.execute(delete(policy_keys).where(~policy_keys.c.record_id.in_(select(table.c.id))))
-    fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids), entry.evidence_date])
+    fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids or ()), entry.evidence_date])
     found = stable_patent or conn.execute(select(table).where(table.c.unique_key == entry.key)).mappings().one_or_none()
     if entry.kind == "patents":
         found = find_patent(conn, lookup, values[spec.title], found)
+        if found:
+            if application_checksum_conflicts(conn, found, application or primary):
+                if stable_patent is None:
+                    raise Conflict("来源申请号与已保存申请号的校验位冲突")
+                return ("skipped", found["id"]) if return_id else "skipped"
+            revoked = revoked_patent_numbers(conn, found["id"])
+            lookup = tuple(key for key in lookup if key not in revoked)
+            if revoked.intersection(patent_lookup_keys((patent_record_number(values.get("专利号")),))):
+                values.pop("专利号", None)
     elif entry.kind == "papers":
         found = find_paper(conn, table, entry.key, lookup, found)
     elif entry.kind == "policies":
@@ -368,6 +408,10 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
                 result = "updated"
             else:
                 result = "skipped"
+            if entry.org_ids is not None and "@org_unit_id" not in found["locked_fields"]:
+                if sync_paper_source_units(conn, found["id"], source_id, entry.org_ids):
+                    conn.execute(update(table).where(table.c.id == found["id"]).values(updated_at=now()))
+                    result = "updated"
             return (result, found["id"]) if return_id else result
         if not values.get("技术摘要") and previous.get("技术摘要"):
             values.pop("技术摘要", None)
@@ -377,6 +421,8 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
             revisions, _ = author_name_updates(values, found["locked_fields"], linked)
             values.update(revisions)
     if entry.kind == "faculty" and found:
+        if prior_faculty is not None:
+            prior_faculty["detail"] = found["values"].get("研究方向详述")
         for field in FACULTY_DETAIL_FIELDS:
             if not values.get(field) and found["values"].get(field):
                 values.pop(field, None)
@@ -423,17 +469,29 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
                     evidence[field] = item
         if evidence or "_policy_evidence" in previous:
             values["_policy_evidence"] = evidence
-            fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids), entry.evidence_date])
+            fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids or ()), entry.evidence_date])
     if preserve_policy_original:
         source_url, evidence_date = found["source_url"], found["evidence_date"]
-        fingerprint = digest([found["values"] | values, source_url, entry.org_id, sorted(entry.org_ids), evidence_date])
+        fingerprint = digest([found["values"] | values, source_url, entry.org_id, sorted(entry.org_ids or ()), evidence_date])
     if found and entry.kind == "projects" and source_id == "ecnu_kjc_transfer" and org_id is None:
         org_id = found["org_unit_id"]
     patent_basis = entry.org_unit_basis if org_id is not None else None
+    patent_metadata, documents, document_keys = {}, [], set()
+    if structured_patent:
+        patent_metadata, documents, document_keys, _ = source_patent_metadata(
+            conn, found, entry, source_id, allowed_keys=lookup)
     if entry.kind == "patents" and found:
         previous = found["values"]
         same_source = source_id == found["source_id"]
         if same_source and found["evidence_date"] > entry.evidence_date:
+            # Keep the latest bibliographic record, but retain separately identified older documents.
+            if structured_patent:
+                save_patent_keys(conn, found["id"], document_keys | {key for key in lookup if key.startswith("lens:")})
+            if entry.patent_documents and (patent_metadata or documents):
+                conn.execute(update(table).where(table.c.id == found["id"]).values(
+                    values=previous | patent_metadata, updated_at=now()))
+                save_patent_documents(conn, found["id"], documents)
+                return ("updated", found["id"]) if return_id else "updated"
             return ("skipped", found["id"]) if return_id else "skipped"
         values = {key: value for key, value in values.items() if value is not None or not previous.get(key)}
         if source_id == "ecnu_lens_patents" and not same_source:
@@ -454,8 +512,11 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         if previous.get("专利号") and values.get("专利号"):
             old_key = patent_key("", previous["专利号"])
             new_key = patent_key("", values["专利号"])
-            if old_key != new_key and ("." in old_key or "." not in new_key):
+            if ((old_key != new_key and ("." in old_key or "." not in new_key))
+                    or (str(previous["专利号"]).upper().startswith("ZL")
+                        and not str(values["专利号"]).upper().startswith("ZL"))):
                 values.pop("专利号")
+    values.update(patent_metadata)
     if entry.kind == "patents" and found:
         locked = set(found["locked_fields"])
         merged = found["values"] | {key: value for key, value in values.items() if key not in locked}
@@ -497,8 +558,17 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
         result = "inserted"
     if source_authors:
         remember_source_authors(conn, record_id, source_authors)
+    if documents:
+        save_patent_documents(conn, record_id, documents)
+        if result == "skipped":
+            conn.execute(update(table).where(table.c.id == record_id).values(updated_at=now()))
+            result = "updated"
     if aliases_table is not None:
-        aliases = lookup if entry.kind == "patents" else tuple(doi_key(key) or key for key in entry.aliases)
+        if structured_patent:
+            primary_keys = set(patent_lookup_keys((patent_record_number(values.get("专利号")),)))
+            aliases = document_keys | {key for key in lookup if key in primary_keys or key.startswith("lens:")}
+        else:
+            aliases = lookup if entry.kind == "patents" else tuple(doi_key(key) or key for key in entry.aliases)
         if entry.kind == "papers" and (doi := doi_key(values.get("DOI/链接"))):
             aliases = tuple(dict.fromkeys((*aliases, doi)))
         for alias in aliases:
@@ -509,19 +579,52 @@ def upsert_entry(conn, source_id, entry, *, return_id=False):
                 continue
             if not alias.startswith("title:"):
                 conn.execute(insert(aliases_table).values(key=alias, record_id=record_id).on_conflict_do_nothing())
-    if entry.kind == "papers" and entry.org_ids and not (
+    if entry.kind == "papers" and entry.org_ids is not None and not (
             found and "@org_unit_id" in found["locked_fields"]):
-        desired = dict.fromkeys(entry.org_ids, "source")
-        current = dict(conn.execute(select(paper_org.c.unit_id, paper_org.c.basis)
-                                    .where(paper_org.c.paper_id == record_id)).all())
-        if current != desired:
-            conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id))
-            conn.execute(insert(paper_org), [dict(paper_id=record_id, unit_id=unit, basis=basis)
-                                             for unit, basis in desired.items()])
-            if result == "skipped":
-                conn.execute(update(table).where(table.c.id == record_id).values(updated_at=now()))
-                result = "updated"
+        if sync_paper_source_units(conn, record_id, source_id, entry.org_ids) and result == "skipped":
+            conn.execute(update(table).where(table.c.id == record_id).values(updated_at=now()))
+            result = "updated"
     return (result, record_id) if return_id else result
+
+
+def sync_paper_source_units(conn, record_id, source_id, unit_ids):
+    desired = set(unit_ids)
+    if source_id is None:
+        if not desired:
+            return False
+        added = conn.execute(insert(paper_org).on_conflict_do_nothing(),
+                             [{"paper_id": record_id, "unit_id": unit_id, "basis": "legacy"}
+                              for unit_id in sorted(desired)])
+        return added.rowcount > 0
+    evidence = paper_org_sources
+    scope = (evidence.c.paper_id == record_id, evidence.c.source_id == source_id)
+    prior = set(conn.scalars(select(evidence.c.unit_id).where(*scope)))
+    if prior == desired:
+        return False
+    if removed := prior - desired:
+        conn.execute(delete(evidence).where(*scope, evidence.c.unit_id.in_(removed)))
+        still_supported = select(evidence.c.unit_id).where(evidence.c.paper_id == record_id)
+        conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id, paper_org.c.basis == "source",
+                                             paper_org.c.unit_id.in_(removed), paper_org.c.unit_id.not_in(still_supported)))
+    if added := desired - prior:
+        conn.execute(insert(evidence), [{"paper_id": record_id, "source_id": source_id, "unit_id": unit_id}
+                                        for unit_id in sorted(added)])
+        conn.execute(insert(paper_org).on_conflict_do_update(index_elements=["paper_id", "unit_id"],
+                     set_={"basis": "source"}, where=paper_org.c.basis != "manual"),
+                     [{"paper_id": record_id, "unit_id": unit_id, "basis": "source"} for unit_id in sorted(added)])
+    return True
+
+
+def backfill_patent_fields(conn, record_id, entry, source_id):
+    table = records["patents"]
+    found = conn.execute(select(table).where(table.c.id == record_id)).mappings().one()
+    patch, documents, keys, reasons = source_patent_metadata(conn, found, entry, source_id)
+    if patch or documents:
+        save_patent_documents(conn, record_id, documents)
+        save_patent_keys(conn, record_id, keys | {key for key in entry.aliases if key.startswith("lens:")})
+        conn.execute(update(table).where(table.c.id == record_id).values(
+            values=found["values"] | patch, updated_at=now()))
+    return {"updated": bool(patch or documents), "skipped": bool(reasons), "reasons": reasons}
 
 
 def unit_links(conn, rows):
@@ -540,6 +643,96 @@ def save_record(db, kind, record_id, body):
         if kind == "policies":
             row["missing_policy_attachment"] = conn.scalar(select(policy_attachment_missing(row["id"])))
         return row
+
+
+def manual_patent_change(conn, found, values, merged):
+    old = found["values"] if found else {}
+    record_id = found["id"] if found else None
+    locked = set(found["locked_fields"] if found else ())
+    changed = {field for field in (*PATENT_NUMBER_FIELDS, "公开/公告日")
+               if field in values and old.get(field) != merged.get(field)}
+    if not changed:
+        return set(), set(), None
+
+    def keys_for(data, names):
+        return set(patent_lookup_keys(tuple(patent_record_number(data.get(field)) for field in names)))
+
+    old_primary = keys_for(old, ("专利号",))
+    revoked_primary = old_primary - keys_for(merged, ("专利号",)) if "专利号" in changed else set()
+    if "专利号" not in changed and "专利号" not in locked and not str(old.get("专利号")).upper().startswith("ZL"):
+        mirrored = next((field for field in ("申请号", "公开/公告号")
+                         if field in changed and old_primary.intersection(keys_for(old, (field,)))), None)
+        if mirrored:
+            merged["专利号"] = merged.get(mirrored)
+            changed.add("专利号")
+            revoked_primary = old_primary - keys_for(merged, ("专利号",))
+
+    if revoked_primary:
+        for field, dated in (("申请号", "申请日"), ("公开/公告号", "公开/公告日")):
+            if field not in changed and field in locked and keys_for(old, (field,)) & revoked_primary:
+                raise Conflict(f"{field}已锁定，请同时核对并修改关联号码")
+            if field not in changed and field not in locked and keys_for(old, (field,)) & revoked_primary:
+                merged[field] = None
+                if dated not in locked and (dated not in values or values[dated] == old.get(dated)):
+                    merged[dated] = None
+
+    primary_parts = application_parts(merged.get("专利号"))
+    app_parts = application_parts(merged.get("申请号"))
+    if (primary_parts and app_parts and primary_parts[1] == app_parts[1]
+            and primary_parts[2] and app_parts[2] and primary_parts[2] != app_parts[2]):
+        raise Conflict("专利号和申请号的校验位不一致，请同时核对")
+
+    if "申请号" in changed and "申请日" not in values:
+        if old.get("申请号") and not keys_for(old, ("申请号",)).intersection(keys_for(merged, ("申请号",))):
+            if "申请日" in locked:
+                raise Conflict("申请号已变更，请同时确认人工锁定的申请日")
+            merged["申请日"] = None
+
+    doc = (publication_document(merged.get("公开/公告号"), pub_date=merged.get("公开/公告日"))
+           if changed & {"公开/公告号", "公开/公告日"} else None)
+    old_doc = publication_document(old.get("公开/公告号")) if "公开/公告号" in changed else None
+    if old_doc and doc and old_doc["full_number"] == doc["full_number"]:
+        old_doc = None
+    if old_doc and "公开/公告日" not in values:
+        if "公开/公告日" in locked:
+            raise Conflict("公开/公告号已变更，请同时确认人工锁定的公开/公告日")
+        merged["公开/公告日"] = None
+        if doc:
+            doc["pub_date"] = ""
+
+    removed = set()
+    remaining = []
+    if found:
+        documents = patent_publications.c
+        discard = documents.normalized_key.in_(revoked_primary)
+        if old_doc:
+            discard = or_(discard, documents.full_number == old_doc["full_number"])
+        removed = set(conn.scalars(delete(patent_publications).where(documents.patent_id == record_id, discard)
+                                   .returning(documents.normalized_key)))
+        remaining = list(conn.execute(select(patent_publications).where(
+            documents.patent_id == record_id)).mappings())
+        if doc:
+            previous_document = next((item for item in remaining if item["full_number"] == doc["full_number"]), None)
+            if previous_document:
+                doc["stage"] = previous_document["stage"]
+        if (removed and "公开/公告号" not in changed and "公开/公告号" not in locked
+                and not merged.get("公开/公告号") and remaining):
+            for field, value in publication_summary(remaining).items():
+                if field not in locked and (field not in values or values[field] == old.get(field)):
+                    merged[field] = value or None
+
+    kept = keys_for(merged, PATENT_NUMBER_FIELDS) | {item["normalized_key"] for item in remaining}
+    revoked = revoked_primary | ((removed | keys_for(old, changed & set(PATENT_NUMBER_FIELDS))) - kept)
+    if old_doc:
+        revoked.add(document_revocation(old_doc))
+    new_keys = keys_for(merged, changed & set(PATENT_NUMBER_FIELDS))
+    if doc:
+        new_keys.update((doc["normalized_key"], document_revocation(doc)))
+    new_keys -= revoked
+    for key in new_keys:
+        if key.startswith("patent:") and (hit := find_patent_number(conn, patent_lookup_keys((key,)))) and hit["id"] != record_id:
+            raise Conflict("专利号码已关联另一条记录")
+    return revoked, new_keys, doc
 
 
 def write_record(conn, kind, record_id, body, *, import_key=None):
@@ -586,7 +779,9 @@ def write_record(conn, kind, record_id, body, *, import_key=None):
     else:
         doi = None
     number = None
+    revoked_numbers, new_number_keys, manual_document = set(), set(), None
     if kind == "patents":
+        revoked_numbers, new_number_keys, manual_document = manual_patent_change(conn, found, values, merged)
         number = patent_record_number(merged.get("专利号"))
         if "专利号" in values and number:
             hit = find_patent_number(conn, patent_lookup_keys((number,)))
@@ -630,29 +825,25 @@ def write_record(conn, kind, record_id, body, *, import_key=None):
                                                           paper_doi_conflicts.c.key == old_doi))
             if found["unique_key"] in old_keys or doi_key(found["unique_key"]) == old_doi:
                 row["unique_key"] = f"manual:{uuid4().hex}"
-        if kind == "patents" and "专利号" in values:
-            old_number = patent_record_number(old.get("专利号"))
-            if old_number and old_number != number:
-                revoked = set(patent_lookup_keys((old_number,))) - set(patent_lookup_keys((number,)))
-                if revoked:
-                    conn.execute(delete(patent_keys).where(patent_keys.c.record_id == record_id,
-                                                          patent_keys.c.key.in_(revoked)))
-                    conn.execute(insert(patent_revoked_keys).on_conflict_do_nothing(),
-                                 [{"record_id": record_id, "key": key} for key in sorted(revoked)])
-                if found["unique_key"] in revoked:
-                    row["unique_key"] = f"manual:{uuid4().hex}"
+        if revoked_numbers:
+            conn.execute(delete(patent_keys).where(patent_keys.c.record_id == record_id,
+                                                  patent_keys.c.key.in_(revoked_numbers)))
+            conn.execute(insert(patent_revoked_keys).on_conflict_do_nothing(),
+                         [{"record_id": record_id, "key": key} for key in sorted(revoked_numbers)])
+            if found["unique_key"] in revoked_numbers:
+                row["unique_key"] = f"manual:{uuid4().hex}"
         conn.execute(update(table).where(table.c.id == record_id).values(**row))
     else:
         record_id = conn.execute(insert(table).values(**row, unique_key=import_key or f"manual:{uuid4().hex}",
                      content_hash=digest(merged), created_at=stamp)).inserted_primary_key[0]
     if doi:
         conn.execute(insert(paper_keys).values(key=doi, record_id=record_id).on_conflict_do_nothing())
-    if number and "专利号" in values:
-        keys = patent_lookup_keys((number,))
+    if new_number_keys:
         conn.execute(delete(patent_revoked_keys).where(patent_revoked_keys.c.record_id == record_id,
-                                                       patent_revoked_keys.c.key.in_(keys)))
-        for key in keys:
-            conn.execute(insert(patent_keys).values(key=key, record_id=record_id).on_conflict_do_nothing())
+                                                       patent_revoked_keys.c.key.in_(new_number_keys)))
+        save_patent_keys(conn, record_id, {key for key in new_number_keys if key.startswith("patent:")})
+    if manual_document:
+        save_patent_documents(conn, record_id, [manual_document | {"source_id": "manual"}])
     if edit_paper_units:
         if import_key is None:
             conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id))
@@ -663,7 +854,7 @@ def write_record(conn, kind, record_id, body, *, import_key=None):
     if kind in RESEARCH_INPUTS and (
             found is None or edit_paper_units or found["org_unit_id"] != unit_id or found["source_url"] != source_url
             or kind == "patents" and found["org_unit_basis"] != row["org_unit_basis"]
-            or any(old.get(key) != merged.get(key) for key in RESEARCH_INPUTS[kind])):
+            or research_inputs_changed(kind, old, merged)):
         request_refresh(conn, retry=True)
     result = dict(conn.execute(select(table).where(table.c.id == record_id)).mappings().one())
     return unit_links(conn, [result])[0] if kind == "papers" else result
@@ -759,11 +950,83 @@ def ambiguous_research_links(table):
     return table.c.id.in_(candidates)
 
 
+def patent_number_search(table, number):
+    visible = [func.upper(func.replace(func.coalesce(table.c["values"][field].as_string(), ""), " ", ""))
+               for field in PATENT_NUMBER_FIELDS]
+
+    def allowed(*keys):
+        return ~table.c.id.in_(select(patent_revoked_keys.c.record_id).where(patent_revoked_keys.c.key.in_(keys)))
+
+    if parsed := application_parts(number):
+        stem, checksum = parsed.groups()
+        bare = [stem, "CN" + stem, "ZL" + stem]
+        key = "patent:" + stem
+        aliases = select(patent_keys.c.record_id)
+        foreign = table.c.id.in_(aliases.where(or_(patent_keys.c.key.like("patent:__" + stem),
+                                                  patent_keys.c.key.like("patent:__" + stem + "._"))))
+        domestic = or_(*(column.in_(bare[1:]) for column in visible),
+                       table.c.id.in_(aliases.where(or_(patent_keys.c.key == key,
+                                                        patent_keys.c.key.like(key + "._")))))
+        country_match = or_(~foreign, domestic)
+        same_stem = [column.like(base + "._") for column in visible for base in bare]
+        if checksum:
+            known = [base + "." + checksum for base in bare]
+            conflicting = [and_(column.like(base + "._"), column.not_in(known))
+                           for column in visible for base in bare]
+            conflict_aliases = aliases.where(patent_keys.c.key.like(key + "._"),
+                                             patent_keys.c.key != key + "." + checksum)
+            exact = [column.in_(known) for column in visible]
+            exact.append(table.c.id.in_(aliases.where(patent_keys.c.key == key + "." + checksum)))
+            fallback = [column.in_(bare) for column in visible]
+            fallback.append(table.c.id.in_(aliases.where(patent_keys.c.key == key)))
+            return and_(country_match, allowed(key, key + "." + checksum), or_(*exact, *fallback),
+                        ~or_(*conflicting, table.c.id.in_(conflict_aliases)))
+        return and_(country_match, allowed(key), or_(*(column.in_(bare) for column in visible), *same_stem,
+                                      table.c.id.in_(aliases.where(or_(patent_keys.c.key == key,
+                                                                      patent_keys.c.key.like(key + "._"))))))
+    if parsed := PUBLICATION_NUMBER.fullmatch(number):
+        country, doc_number, kind = parsed.groups()
+        documents = patent_publications.c
+        document_matches = [documents.doc_number == doc_number]
+        if country:
+            document_matches.append(documents.jurisdiction == country)
+        if kind:
+            document_matches.append(documents.kind_code == kind)
+        key = patent_key("", (country or "") + doc_number)
+        display_allowed = allowed(key, "patent-document:" + number)
+        conditions = [table.c.id.in_(select(documents.patent_id).where(*document_matches)),
+                      and_(display_allowed, or_(*(column == number for column in visible)))]
+        if not country and not kind:
+            conditions.append(and_(allowed(key), table.c.id.in_(select(patent_keys.c.record_id).where(
+                patent_keys.c.key == key))))
+        return or_(*conditions)
+    if re.fullmatch(r"(?:CN|ZL)?\d{8}\.[0-9X]", number):
+        bare = patent_number_text(number).removeprefix("CN").removeprefix("ZL")
+        key = patent_key("", bare)
+        return and_(allowed(key), or_(*(column.in_((bare, "CN" + bare, "ZL" + bare)) for column in visible),
+                                      table.c.id.in_(select(patent_keys.c.record_id).where(patent_keys.c.key == key))))
+
+
 def record_filters(table, query, review, *, unit_scope="all", profile_state="all", core_problem_state="all",
                    year_from=None, year_to=None, link_review="all"):
     filters = []
     if query:
-        filters.append(cast(table.c["values"], String).contains(query, autoescape=True))
+        values = func.json_tree(table.c["values"]).table_valued("type", "atom").alias()
+        value_match = select(1).select_from(values).where(values.c.type.in_(("text", "integer", "real")),
+                    cast(values.c.atom, String).contains(query, autoescape=True)).correlate(table).exists()
+        text_match = or_(value_match, table.c.record_code.contains(query, autoescape=True))
+        numbers = patent_search_numbers(query) if table is records["patents"] else ()
+        checks = [condition for number in numbers if (condition := patent_number_search(table, number)) is not None]
+        exact_number = len(numbers) == 1 and patent_number_text(query) == numbers[0]
+        if not checks or not exact_number:
+            checks.append(text_match)
+        else:
+            checks.append(func.upper(table.c.record_code) == numbers[0])
+            if numbers[0].isdigit():
+                key = patent_key("", numbers[0])
+                revoked = select(patent_revoked_keys.c.record_id).where(patent_revoked_keys.c.key == key)
+                checks.append(and_(text_match, ~table.c.id.in_(revoked)))
+        filters.append(or_(*checks))
     if review:
         filters.append(table.c.review_status == review)
     if unit_scope != "all" or profile_state != "all":
@@ -892,19 +1155,41 @@ def list_records(db, kind, *, query="", review=None, unit_id=None, limit=25, off
                     later_year = year < cursor_year if sort == "year_desc" else year > cursor_year
                     older = or_(later_year, year.is_(None), and_(year == cursor_year, older))
             filters.append(older)
-        total = conn.scalar(select(func.count()).select_from(table).where(*filters))
-        query = select(table).where(*filters).order_by(*order).offset(offset).limit(limit)
+        if query:
+            # Compute the count in the same pass over the matching IDs. Only hydrate a page.
+            page = select(table.c.id, func.count().over()).where(*filters).order_by(*order).offset(offset).limit(limit)
+            matches = conn.execute(page).all()
+            total = matches[0][1] if matches else (
+                conn.scalar(select(func.count()).select_from(table).where(*filters)) if offset else 0)
+            filters = [table.c.id.in_([row[0] for row in matches])]
+            offset = 0
+        else:
+            total = conn.scalar(select(func.count()).select_from(table).where(*filters))
+        statement = select(table).where(*filters).order_by(*order).offset(offset).limit(limit)
         if kind == "policies":
-            query = policy_archive_status(query)
+            statement = policy_archive_status(statement)
         as_of = local_date() if kind == "policies" else None
-        rows = [record_view(kind, row, as_of=as_of) for row in conn.execute(query).mappings()]
+        rows = [record_view(kind, row, as_of=as_of) for row in conn.execute(statement).mappings()]
         result = {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
         return result | {"platform_scholars": True} if aggregated else result
 
 
-def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scope="all", profile_state="all",
+def check_bulk_targets(targets, rows):
+    expected = {row["id"]: (row["created_at"], row["updated_at"]) for row in targets}
+    if len(expected) != len(targets):
+        raise ValueError("选中的记录 ID 重复")
+    found = {ident: (created, updated) for ident, created, updated in rows}
+    stale = [str(ident) for ident, version in expected.items() if found.get(ident) != version]
+    if stale:
+        display = "、".join(stale[:15])
+        raise Conflict(f"{len(stale)} 条选择已失效（ID {display}），请刷新列表后重新选择")
+
+
+def batch_review(db, kind, target, *, ids=None, targets=None, query="", review=None, unit_scope="all", profile_state="all",
                  core_problem_state="all", unit_id=None, year_from=None, year_to=None, link_review="all"):
     table = records[kind]
+    if targets is not None:
+        ids = [row["id"] for row in targets]
     if ids is not None:
         filters = [table.c.id.in_(ids), *record_filters(table, "", None, year_from=year_from,
                                                       year_to=year_to, link_review=link_review)]
@@ -916,6 +1201,9 @@ def batch_review(db, kind, target, *, ids=None, query="", review=None, unit_scop
         if unit_id is not None:
             match, _ = unit_record_filter(conn, kind, unit_id)
             filters.append(match)
+        if targets is not None:
+            rows = conn.execute(select(table.c.id, table.c.created_at, table.c.updated_at).where(table.c.id.in_(ids)))
+            check_bulk_targets(targets, rows)
         result = conn.execute(update(table).where(table.c.review_status != target, *filters).values(
             review_status=target, updated_at=now()))
         return result.rowcount
@@ -1005,19 +1293,36 @@ def descendants(rows, unit_id, *, respect_enabled=False):
 
 
 def sync_units(db, data, guard=None):
+    data = tuple(data)
     with db.write() as conn:
         if guard:
             guard(conn)
         lookup = {row["unit_key"]: row for row in conn.execute(select(org)).mappings()}
-        by_name = {row["name"]: row for row in lookup.values() if not row["archived"]}
+        assigned = {lookup[item.key]["id"] for item in data if item.key in lookup}
+        by_parent_name = defaultdict(dict)
+        for row in lookup.values():
+            by_parent_name[row["parent_id"], norm(row["name"])][row["id"]] = row
         changed = False
         for item in data:
-            old = lookup.get(item.key) or by_name.get(item.name)
+            parent = lookup.get(item.parent_key)
+            if item.parent_key and (parent is None or parent["archived"]):
+                continue
+            parent_id = parent["id"] if parent else None
+            identity = (parent_id, norm(item.name))
+            old = lookup.get(item.key)
+            if old is None:
+                candidates = [row for row in by_parent_name[identity].values() if row["id"] not in assigned]
+                active = [row for row in candidates if not row["archived"]]
+                if by_parent_name[identity] and all(row["archived"] for row in by_parent_name[identity].values()):
+                    continue
+                candidates = active or candidates
+                if len(candidates) == 1:
+                    old = candidates[0]
             if old and (old["manual"] or old["archived"]):
                 lookup[item.key] = old
+                assigned.add(old["id"])
                 continue
-            parent = lookup.get(item.parent_key)
-            row = dict(name=item.name, type=item.type, parent_id=parent["id"] if parent else None,
+            row = dict(name=item.name, type=item.type, parent_id=parent_id,
                        website_url=item.website_url or (old["website_url"] if old else ""),
                        faculty_url=item.faculty_url or (old["faculty_url"] if old else ""))
             if old:
@@ -1025,9 +1330,12 @@ def sync_units(db, data, guard=None):
                 if any(old[key] != value for key, value in row.items()):
                     conn.execute(update(org).where(org.c.id == unit_id).values(**row))
                     changed = True
+                by_parent_name[old["parent_id"], norm(old["name"])].pop(unit_id, None)
             else:
                 unit_id = conn.execute(insert(org).values(**row, unit_key=item.key)).inserted_primary_key[0]
                 changed = True
             lookup[item.key] = row | {"id": unit_id, "manual": False, "archived": False}
+            assigned.add(unit_id)
+            by_parent_name[identity][unit_id] = lookup[item.key]
         if changed:
             request_refresh(conn)

@@ -16,6 +16,35 @@ const { readRoute } = await import("../app/static/route.js");
 const json = value => Response.json(value);
 const noContent = () => new Response(null, { status: 204 });
 
+test("late failures from another page preserve the current error", async () => {
+  for (const [page, load] of [["library", "loadRecords"], ["dashboard", "loadDashboard"],
+                              ["sources", "loadSources"], ["units", "loadUnits"]]) {
+    const state = makeWorkbench();
+    state.page = page;
+    globalThis.fetch = async () => { throw new Error("late failure"); };
+    const pending = state[load]();
+    state.page = page === "dashboard" ? "library" : "dashboard";
+    state.error = "current";
+    await pending;
+    assert.equal(state.error, "current", page);
+  }
+});
+
+test("quick review forgets the changed record but retains other page selections", async () => {
+  const state = makeWorkbench();
+  state.selectAllMatches = false;
+  state.page = "library";
+  state.records = { total: 2, items: [{ id: 1, created_at: "a", updated_at: "b" }] };
+  state.selectedRecords = [...state.records.items, { id: 2, created_at: "c", updated_at: "d" }];
+  state.loadRecords = async () => {};
+  state.showNotice = () => {};
+  globalThis.fetch = async () => noContent();
+  await state.quickReview(state.records.items[0], "approved");
+  assert.equal(state.selectionCount, 1);
+  assert.equal(state.selectedRecords[0].id, 2);
+  assert.equal(readRoute("#sources?tab=runs&filter=running").filter, "running");
+});
+
 function dialog() {
   return {
     open: false,
@@ -160,26 +189,43 @@ test("bulk review and paper enrichment send the scope displayed at confirmation"
 
   const faculty = makeWorkbench("faculty");
   faculty.selectAllMatches = false;
-  faculty.selectedRecords = [17];
+  const chosen = { id: 17, created_at: "created", updated_at: "updated" };
+  faculty.selectedRecords = [chosen];
   faculty.loadRecords = async () => {};
   const review = faculty.bulkReview("approved");
   assert.match(faculty.confirmation.message, /1 条师资记录/);
-  faculty.selectedRecords.push(33);
+  faculty.selectedRecords.push({ ...chosen, id: 33 });
   faculty.answerConfirm(true);
   await review;
   assert.equal(faculty.error, "");
 
   const papers = makeWorkbench();
   const extract = papers.startPaperTask();
-  assert.match(papers.confirmation.message, /1 篇论文/);
+  assert.match(papers.confirmation.message, /执行时符合当前筛选条件的全部论文/);
+  assert.doesNotMatch(papers.confirmation.message, /1 篇/);
   papers.appliedFilter.q = "后续变化";
   papers.answerConfirm(true);
   await extract;
 
   assert.deepEqual(sent, [
-    ["/api/records/faculty/batch-review", { ids: [17], target: "approved" }],
+    ["/api/records/faculty/batch-review", { targets: [chosen], target: "approved" }],
     ["/api/enrich/papers/jobs", { q: "光学", review: "", core_problem_state: "all", filtered: true }],
   ]);
+});
+
+test("a reused record ID cannot inherit the old row's selected versions", () => {
+  const state = makeWorkbench();
+  state.selectAllMatches = false;
+  state.records.items = [{ id: 17, created_at: "old", updated_at: "v1" }];
+  state.selectRecord(17, true);
+  state.records.items = [{ id: 17, created_at: "new", updated_at: "v2" }];
+  assert.equal(state.recordSelected(17), false);
+  assert.deepEqual(state.captureBulkIntent("ignored").scope.targets,
+    [{ id: 17, created_at: "old", updated_at: "v1" }]);
+  state.toggleSelection();
+  assert.equal(state.recordSelected(17), true);
+  assert.deepEqual(state.captureBulkIntent("ignored").scope.targets,
+    [{ id: 17, created_at: "new", updated_at: "v2" }]);
 });
 
 test("loading a changed filter cancels a pending confirmation", async () => {
@@ -251,13 +297,97 @@ test("closing or replacing a drawer discards late record responses", async () =>
   assert.deepEqual(state.originals, []);
 });
 
+test("faculty keywords span the record drawer while short metadata stays in two columns", () => {
+  const state = makeWorkbench("faculty");
+  state.editKind = "faculty";
+  state.schema.faculty.fields = [{ name: "所属学院/系" }, { name: "职称" }, { name: "研究方向关键词" }];
+  state.original = { values: { "所属学院/系": "计算机科学与技术学院", 职称: "教授",
+    研究方向关键词: "数据管理与信息系统,Web数据管理,中文Web基础设施,Web搜索与挖掘" } };
+  assert.deepEqual(state.detailFields.map(({ name, wide }) => [name, wide]), [
+    ["所属学院/系", false], ["职称", false], ["研究方向关键词", true],
+  ]);
+});
+
+test("patent list columns and read-only drawer display identifiers and both publication stages", async () => {
+  globalThis.document = { activeElement: null };
+  const state = makeWorkbench("patents");
+  const names = ["专利号", "申请号", "申请日", "公开/公告号", "公开/公告日"];
+  state.schema.patents = { label: "专利", title: "专利名称", sections: [],
+    fields: ["专利名称", ...names, "授权年份"].map(name => ({ name })) };
+  const values = {
+    专利名称: "专利样本", 专利号: "202611232307", 申请号: "CN202611232307.3", 申请日: "2026-08-14",
+    "公开/公告号": "CN122799983B", "公开/公告日": "2026-10-30", 授权年份: 2026,
+  };
+  const row = { id: 80, values, locked_fields: ["申请号"] };
+  const publications = [
+    { stage: "grant_announcement", full_number: "CN122799983B", pub_date: "2026-10-30" },
+    { stage: "application_publication", full_number: "CN122799983A", pub_date: "2026-09-30" },
+  ];
+  const requests = [];
+  globalThis.fetch = async url => {
+    requests.push(url);
+    if (url === "/api/records/patents/80") return json({ ...row, publications });
+    if (url === "/api/units" || url.endsWith("/attachments")) return json([]);
+    return json({ total: 0, items: [] });
+  };
+  const columns = [
+    { label: "申请号", value: "CN202611232307.3" },
+    { label: "公开/公告号", value: "CN122799983B" },
+    { label: "授权年份", value: 2026 },
+  ];
+  assert.deepEqual(state.columnLabels("patents"), columns.map(column => column.label));
+  assert.deepEqual(state.rowColumns(row), columns);
+  assert.deepEqual(state.rowColumns({ values: { 专利号: "202611232307" } })[0], { label: "申请号", value: "" });
+  state.unitKind = "patents";
+  state.unitRecords = { items: [row], total: 1 };
+  assert.deepEqual(state.unitRecordRows[0].secondary, columns);
+  await state.openRecord(row, "patents", "read", true);
+  assert.equal(requests.filter(url => url === "/api/records/patents/80").length, 1);
+  assert.deepEqual(state.patentIdentifiers, names.map(name => ({ name, text: values[name] })));
+  assert.deepEqual(state.detailFields.map(field => field.name), ["授权年份"]);
+  assert.equal(state.isFieldLocked("申请号"), true);
+  assert.deepEqual(state.original.publications.map(publication =>
+    [state.publicationStage(publication.stage), publication.full_number, publication.pub_date]), [
+    ["授权公告", "CN122799983B", "2026-10-30"], ["申请公布", "CN122799983A", "2026-09-30"],
+  ]);
+  assert.equal(row.publications, undefined);
+});
+
+test("a stale patent-detail response cannot replace the next drawer's publications", async () => {
+  globalThis.document = { activeElement: null };
+  const state = makeWorkbench("patents");
+  state.schema.patents = { label: "专利", title: "专利名称", sections: [] };
+  let started, finish;
+  const pending = new Promise(resolve => { started = resolve; });
+  const detailRequests = [];
+  globalThis.fetch = async url => {
+    if (/^\/api\/records\/patents\/\d+$/.test(url)) {
+      detailRequests.push(url);
+      started();
+      return new Promise(resolve => { finish = resolve; });
+    }
+    if (url === "/api/units" || url.endsWith("/attachments")) return json([]);
+    return json({ total: 0, items: [] });
+  };
+  const first = state.openRecord({ id: 80, values: { 专利名称: "专利甲" } });
+  await pending;
+  const publications = [{ stage: "publication", full_number: "WO2026100001A1", pub_date: "" }];
+  await state.openRecord({ id: 81, values: { 专利名称: "专利乙" }, publications });
+  finish(json({ publications: [{ stage: "grant_announcement", full_number: "CN122799983B" }] }));
+  await first;
+  assert.deepEqual(detailRequests, ["/api/records/patents/80"]);
+  assert.equal(state.editingId, 81);
+  assert.deepEqual(state.original.publications, publications);
+});
+
 test("cancelling unlink or switching records during confirmation sends no write", async () => {
   globalThis.document = { activeElement: null };
   const requests = [];
   globalThis.fetch = async (url, init) => { requests.push([url, init.method]); return noContent(); };
   const state = makeWorkbench();
-  Object.assign(state, { modal: "record", editingId: 17, editKind: "papers", relationSession: state.recordSession });
-  const row = { id: 4, title: "李老师" };
+  Object.assign(state, { modal: "record", editingId: 17, editKind: "papers", relationSession: state.recordSession,
+    original: { created_at: "paper-17" } });
+  const row = { id: 4, title: "李老师", created_at: "teacher-4" };
   const cancelled = state.changeRelated("faculty", row, "exclude");
   assert.match(state.confirmation.message, /自动刷新科研关联不会再重新挂回/);
   state.answerConfirm(false);
@@ -276,13 +406,14 @@ test("late add and unlink responses leave the newer drawer untouched", async () 
   for (const remove of [false, true]) {
     const state = makeWorkbench();
     Object.assign(state, { modal: "record", page: "units", editingId: 17, editKind: "papers",
-      relationSession: state.recordSession });
+      relationSession: state.recordSession, original: { created_at: "paper-17" } });
     let reply;
     const requests = [];
     globalThis.fetch = (url, init) => new Promise(resolve => { requests.push([url, init.method]); reply = resolve; });
-    const promise = state.changeRelated("faculty", { id: 4, title: "李老师" }, remove ? "exclude" : "include");
+    const promise = state.changeRelated("faculty", { id: 4, title: "李老师", created_at: "teacher-4" },
+      remove ? "exclude" : "include");
     if (remove) { state.answerConfirm(true); await Promise.resolve(); }
-    assert.deepEqual(requests, [[remove ? "/api/records/papers/17/related/faculty/4" :
+    assert.deepEqual(requests, [[remove ? "/api/records/papers/17/related/faculty/4?source_created_at=paper-17&target_created_at=teacher-4" :
       "/api/records/papers/17/related", remove ? "DELETE" : "POST"]]);
     state.closeRecordSession();
     Object.assign(state, { modal: "record", editingId: 22, relationSession: state.recordSession,
@@ -325,7 +456,8 @@ test("unlink uses the actual faculty profile, backs up from an empty page and re
   globalThis.document = { activeElement: null };
   const state = makeWorkbench("faculty");
   Object.assign(state, { modal: "record", page: "units", editingId: 17, editKind: "faculty",
-    relationSession: state.recordSession, related: { papers: { offset: 10, total: 11, items: [{ id: 12 }] } } });
+    relationSession: state.recordSession, original: { created_at: "primary-17" },
+    related: { papers: { offset: 10, total: 11, items: [{ id: 12 }] } } });
   let unitRefresh = 0;
   state.loadUnitAssets = async () => { unitRefresh++; };
   const requests = [];
@@ -333,16 +465,17 @@ test("unlink uses the actual faculty profile, backs up from an empty page and re
     requests.push([url, init.method]);
     if (init.method === "DELETE") return noContent();
     const offset = new URL(url, "http://localhost").searchParams.get("offset");
-    return json({ total: 10, items: offset === "0" ? [{ id: 21 }] : [] });
+    return json({ source_created_at: "primary-17", total: 10, items: offset === "0" ? [{ id: 21 }] : [] });
   };
-  const promise = state.changeRelated("papers", { id: 12, title: "论文", faculty_id: 8 }, "exclude");
+  const promise = state.changeRelated("papers", { id: 12, title: "论文", faculty_id: 8,
+    faculty_created_at: "actual-8", created_at: "paper-12" }, "exclude");
   state.answerConfirm(true);
   await promise;
   assert.equal(unitRefresh, 1);
   assert.equal(state.related.papers.offset, 0);
   assert.equal(state.related.papers.total, 10);
   assert.deepEqual(requests, [
-    ["/api/records/faculty/8/related/papers/12", "DELETE"],
+    ["/api/records/faculty/8/related/papers/12?source_created_at=actual-8&target_created_at=paper-12", "DELETE"],
     ["/api/records/faculty/17/related?offset=10&limit=10&target=papers", "GET"],
     ["/api/records/faculty/17/related?offset=0&limit=10&target=papers&excluded=true", "GET"],
     ["/api/records/faculty/17/related?offset=0&limit=10&target=papers", "GET"],
@@ -372,12 +505,13 @@ test("reason requests use the actual linked profile and discard late results acr
 test("excluded decisions can be relinked or restored to automatic after confirmation, while cancelling never writes", async () => {
   globalThis.document = { activeElement: null };
   const state = makeWorkbench("faculty");
-  Object.assign(state, { modal: "record", editingId: 17, editKind: "faculty", relationSession: state.recordSession });
-  const row = { id: 6, faculty_id: 18, title: "样本论文" };
+  Object.assign(state, { modal: "record", editingId: 17, editKind: "faculty", relationSession: state.recordSession,
+    original: { created_at: "primary-17" } });
+  const row = { id: 6, faculty_id: 18, faculty_created_at: "actual-18", created_at: "paper-6", title: "样本论文" };
   const calls = [];
   globalThis.fetch = async (url, init) => {
     calls.push([url, init.method, init.body ? JSON.parse(init.body) : null]);
-    return init.method === "DELETE" ? noContent() : json({ total: 0, items: [] });
+    return init.method === "DELETE" ? noContent() : json({ source_created_at: "primary-17", total: 0, items: [] });
   };
   const cancelled = state.changeRelated("papers", row, "restore");
   assert.match(state.confirmation.message, /下次科研关联刷新/);
@@ -385,12 +519,14 @@ test("excluded decisions can be relinked or restored to automatic after confirma
   await cancelled;
   assert.deepEqual(calls, []);
   await state.changeRelated("papers", row, "relink");
-  assert.deepEqual(calls[0], ["/api/records/faculty/18/related", "POST", { target: "papers", target_id: 6 }]);
+  assert.deepEqual(calls[0], ["/api/records/faculty/18/related", "POST", { target: "papers", target_id: 6,
+    source_created_at: "actual-18", target_created_at: "paper-6" }]);
   assert.equal(calls.length, 3);
   const restored = state.changeRelated("papers", row, "restore");
   state.answerConfirm(true);
   await restored;
-  assert.deepEqual(calls[3], ["/api/records/faculty/18/related-overrides/papers/6", "DELETE", null]);
+  assert.deepEqual(calls[3], ["/api/records/faculty/18/related-overrides/papers/6?source_created_at=actual-18&target_created_at=paper-6",
+    "DELETE", null]);
   assert(calls[5][0].endsWith("excluded=true"));
 });
 
@@ -414,8 +550,9 @@ test("unit scope round-trips through the library URL and both bulk selection mod
     q: "光学", review: "", core_problem_state: "all", unit_id: 42, filtered: true,
   });
   state.selectAllMatches = false;
-  state.selectedRecords = [17];
-  assert.deepEqual(state.captureBulkIntent("ignored").scope, { ids: [17], unit_id: 42 });
+  const target = { id: 17, created_at: "created", updated_at: "updated" };
+  state.selectedRecords = [target];
+  assert.deepEqual(state.captureBulkIntent("ignored").scope, { targets: [target], unit_id: 42 });
   assert.deepEqual(state.unitOptions.map(unit => [unit.id, unit.depth]), [[41, 0], [42, 1]]);
 });
 
@@ -511,8 +648,9 @@ test("namesake review survives the route and stays in filtered and explicit batc
     assert(state.filterSummary.includes("同名待核对"));
     assert.equal(state.captureBulkIntent("approved").scope.link_review, "ambiguous");
     state.selectAllMatches = false;
-    state.selectedRecords = [17];
-    assert.deepEqual(state.captureBulkIntent("approved").scope, { ids: [17], year_from: 2020, link_review: "ambiguous" });
+    const target = { id: 17, created_at: "created", updated_at: "updated" };
+    state.selectedRecords = [target];
+    assert.deepEqual(state.captureBulkIntent("approved").scope, { targets: [target], year_from: 2020, link_review: "ambiguous" });
   }
   assert.equal(readRoute("#library?kind=faculty&link_review=ambiguous").linkReview, "all");
   assert.equal(readRoute("#library?kind=papers&link_review=invalid").linkReview, "all");
@@ -689,23 +827,74 @@ test("unit search reveals a matching descendant and clearing keeps the original 
   assert.deepEqual(state.collapsed, { 2: true });
 });
 
+test("unit collection labels ignore stale hints for independently collectable units", () => {
+  const state = makeWorkbench();
+  state.units = [
+    { id: 1, parent_id: null, name: "经济与管理学部", enabled: true, faculty_url: "https://sem.ecnu.edu.cn/" },
+    { id: 2, parent_id: 1, name: "公共管理学院", enabled: true, faculty_url: "https://spm.ecnu.edu.cn/", directory_hint: 1 },
+    { id: 3, parent_id: 1, name: "统计学院", enabled: true, directory_hint: 1 },
+    { id: 4, parent_id: 3, name: "统计研究中心", enabled: true, faculty_url: "https://stat.ecnu.edu.cn/" },
+    { id: 5, parent_id: 1, name: "交叉研究平台", enabled: true, research_platform: true, directory_hint: 1 },
+  ];
+  const template = readFileSync(new URL("../app/static/index.html", import.meta.url), "utf8");
+  assert.match(template, /v-else-if="unit\.directory_hint && !unitEligibility\.get\(unit\.id\)"[^>]*>由其他院系采集/);
+  assert.doesNotMatch(template, /unitCollectionLabel[^\n]*可独立采集/);
+  for (const id of [2, 3]) {
+    state.selectedUnit = id;
+    assert.equal(state.unitEligibility.get(id), true);
+    assert.equal(state.directoryHint, undefined);
+    assert.equal(state.unitCollectionLabel, "可独立采集");
+  }
+  state.units.find(unit => unit.id === 4).enabled = false;
+  assert.equal(state.unitEligibility.get(3), false);
+  assert.equal(state.directoryHint.id, 1);
+  assert.equal(state.unitCollectionLabel, "师资由 经济与管理学部 采集");
+  const pausedUnit = state.activeUnit;
+  pausedUnit.enabled = false;
+  assert.equal(state.directoryHint.id, 1);
+  assert.equal(state.unitCollectionLabel, "已暂停采集");
+  pausedUnit.enabled = true;
+  assert.equal(state.unitCollectionLabel, "师资由 经济与管理学部 采集");
+  state.selectedUnit = 5;
+  assert.equal(state.unitCollectionLabel, "学者来自关联成果");
+});
+
+test("Excel confirmation sends the current preview plan and clears it after a conflict", async () => {
+  const state = makeWorkbench();
+  const requests = [];
+  state.importPolicy = { can_preview: true, can_write: true };
+  state.chooseImportFile(new File(["workbook fixture"], "sample.xlsx"));
+  globalThis.fetch = async (_url, init) => {
+    requests.push(Object.fromEntries(init.body));
+    return requests.length === 1 ? json({ dry_run: true, errors: [], plan: "preview-plan" }) :
+      new Response(JSON.stringify({ detail: "资料已变化，请重新预检" }), { status: 409 });
+  };
+  await state.submitImport(false);
+  assert.equal(requests.length, 0);
+  await state.submitImport(true);
+  assert.equal(requests[0].expected_plan, undefined);
+  await state.submitImport(false);
+  assert.equal(requests[1].expected_plan, "preview-plan");
+  assert.match(state.importError, /重新预检/);
+  await state.submitImport(false);
+  assert.equal(requests.length, 2);
+});
+
 test("download prevents duplicate requests and strict mode applies only to Excel and ZIP", async t => {
   const state = makeWorkbench();
-  Object.assign(state, { strictExport: true, exportReview: "approved", excelKind: "papers", exportScope: "school" });
+  assert.equal(state.excelKind, "research");
+  assert.equal(state.includeOriginals, true);
+  Object.assign(state, { strictExport: true, exportReview: "approved", exportScope: "school" });
   const links = [];
   globalThis.document = { createElement: () => ({ click() { links.push(this.href); } }) };
   t.mock.method(globalThis, "setTimeout", callback => { callback(); });
   const requests = [];
   let reply;
-  globalThis.fetch = (url, init) => new Promise(resolve => {
-    requests.push([url, init?.method || "GET"]);
-    reply = () => {
-      if (url.includes("/bundle/prepare?")) {
-        const prepared = Response.json({ download_url: "/api/export/bundle/download/token", truncated: 0 });
-        prepared.blob = () => assert.fail("ZIP must use the native download");
-        resolve(prepared);
-      } else resolve(new Response("file"));
-    };
+  globalThis.fetch = url => new Promise(resolve => {
+    requests.push(url);
+    reply = () => resolve(url.includes("prepare=true") ? json({
+      url: "/api/export/download/" + "a".repeat(32), filename: "交付文件", truncated: 0,
+    }) : new Response("file"));
   });
   for (const path of ["xlsx", "bundle", "jsonl/papers"]) {
     const before = requests.length;
@@ -718,13 +907,20 @@ test("download prevents duplicate requests and strict mode applies only to Excel
     assert.equal(state.downloading.export, false);
   }
   assert.deepEqual(requests, [
-    ["/api/export/xlsx?review=approved&kind=papers&strict=true", "GET"],
-    ["/api/export/bundle/prepare?review=approved&scope=school&strict=true", "POST"],
-    ["/api/export/jsonl/papers?review=approved", "GET"],
+    "/api/export/xlsx?review=approved&kind=research&strict=true",
+    "/api/export/bundle?review=approved&scope=school&include_originals=true&strict=true&prepare=true",
+    "/api/export/jsonl/papers?review=approved&prepare=true",
   ]);
   assert.equal(links.length, 3);
-  assert.equal(links[1], "/api/export/bundle/download/token");
+  assert.match(links[0], /^blob:/);
+  for (const link of links.slice(1)) assert.match(link, /^\/api\/export\/download\/[a-f0-9]{32}$/);
   assert.equal(state.error, "");
+  state.includeOriginals = false;
+  state.exportScope = "all";
+  const lightweight = state.download("bundle");
+  reply();
+  await lightweight;
+  assert.equal(requests.at(-1), "/api/export/bundle?review=approved&scope=all&include_originals=false&strict=true&prepare=true");
 });
 
 test("module assembly keeps fresh state and rejects conflicting data, methods and computed keys", () => {

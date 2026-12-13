@@ -29,6 +29,9 @@ export default {
         if (excluded) query.excluded = true;
         const result = await api(`records/${editKind}/${editingId}/related?${new URLSearchParams(query)}`);
         if (!isCurrent()) return;
+        if (result.source_created_at !== this.original?.created_at) {
+          throw new Error("关联档案已变化，请重新打开档案后操作");
+        }
         if (offset && !result.items.length) {
           const last = Math.max(0, Math.floor((result.total - 1) / relationPageSize) * relationPageSize);
           return this.loadRelated(target, last, token, excluded);
@@ -110,6 +113,10 @@ export default {
       try {
         const response = await api(`records/${target}?${query}`);
         if (!isCurrent() || search.q.trim() !== q) return;
+        if (response.source_created_at !== this.original?.created_at) {
+          search.error = "关联档案已变化，请重新打开档案后操作";
+          return;
+        }
         if (offset && !response.items.length) {
           const last = Math.max(0, Math.floor((response.total - 1) / relationSearchPageSize) * relationSearchPageSize);
           if (last < offset) return await this.searchRelations(target, last);
@@ -131,6 +138,12 @@ export default {
           (action === "include" && row.already_related)) return;
       const kind = this.editKind, id = this.editingId, targetId = row.id;
       const owner = kind === "faculty" ? row.faculty_id || id : id;
+      const identities = { source_created_at: owner === id ? this.original?.created_at : row.faculty_created_at,
+        target_created_at: row.created_at };
+      if (!identities.source_created_at || !identities.target_created_at) {
+        this.relationEdits[target] = { busy: false, error: "关联档案已变化，请重新打开档案后操作" };
+        return;
+      }
       const offset = this.related[target]?.offset || 0;
       if (action === "exclude" && !await this.askConfirm("解除关联",
           `确定解除与「${row.title}」的关联？解除后，自动刷新科研关联不会再重新挂回这条记录。`, "解除关联")) return;
@@ -140,9 +153,10 @@ export default {
       this.relationEdits[target] = { busy: true, error: "" };
       try {
         const path = `records/${kind}/${owner}`;
-        if (action === "restore") await api(`${path}/related-overrides/${target}/${targetId}`, "DELETE");
-        else if (action === "exclude") await api(`${path}/related/${target}/${targetId}`, "DELETE");
-        else await api(`${path}/related`, "POST", { target, target_id: targetId });
+        const query = new URLSearchParams(identities);
+        if (action === "restore") await api(`${path}/related-overrides/${target}/${targetId}?${query}`, "DELETE");
+        else if (action === "exclude") await api(`${path}/related/${target}/${targetId}?${query}`, "DELETE");
+        else await api(`${path}/related`, "POST", { target, target_id: targetId, ...identities });
         if (!this.isRelationSession(token)) return;
         delete this.relationReasons[target];
         const updates = [this.loadRelated(target, offset, token),

@@ -1,0 +1,16 @@
+{
+  "探索与争鸣": {
+    "type": "issue",
+    "url": "https://www.tsyzm.cn/CN/Y{year}/V1/I{issue}",
+    "max_issue": 12,
+    "row": ".article-l",
+    "link": ".j-title-1 a[href]",
+    "author": ".j-author"
+  },
+  "地理学报": {
+    "type": "article",
+    "url": "https://www.geog.com.cn/CN/Y{year}/V{volume}/I{issue}/{page}",
+    "volume_offset": 1945,
+    "max_issue": 12
+  }
+}

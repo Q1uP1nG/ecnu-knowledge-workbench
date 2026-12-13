@@ -4,9 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>华东师大科技园｜知识库工作台</title>
-  <link rel="stylesheet" href="/static/style.css?v=audit-fixes">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23a62639'/%3E%3Cpath d='M7 12.5 18 6l11 6.5v12L18 31 7 24.5zM7 12.5 18 19l11-6.5M18 19v12M12.5 9.25l11 6.5' fill='none' stroke='%23fff5f6' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css?v=run-log-viewport">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=wechat-import"></script>
+  <script type="module" src="/static/workbench.js?v=policy-merged"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -194,7 +195,7 @@
                   <button class="tree-name" @click="selectUnit(unit.id)">{{ unit.name }}
                     <small v-if="!unit.enabled" class="tag-muted">停用</small>
                     <small v-else-if="unit.research_platform" class="tag-muted" title="跨院科研平台，师资按关联成果聚合展示">科研平台</small>
-                    <small v-else-if="unit.directory_hint" class="tag-muted">由其他院系采集</small>
+                    <small v-else-if="unit.directory_hint && !unitEligibility.get(unit.id)" class="tag-muted">由其他院系采集</small>
                     <small v-else-if="!unitEligibility.get(unit.id)" class="tag-muted">未配置独立教师目录</small>
                   </button>
                 </div>
@@ -212,7 +213,7 @@
               </template>
             </nav>
             <div class="panel-head"><div><h2>{{ activeUnit.name }}</h2>
-              <p>{{ activeUnit.type }} · <span>{{ unitCollectionLabel }}</span><span v-if="(activeUnit.research_platform || directoryHint) && unitEligibility.get(activeUnit.id)"> · 可独立采集</span></p>
+              <p>{{ activeUnit.type }} · <span>{{ unitCollectionLabel }}</span></p>
             </div>
               <div class="actions">
                 <button class="button" @click="openUnit(activeUnit)">{{ missingUnitDirectory ? '编辑补充目录' : '编辑' }}</button>
@@ -245,9 +246,9 @@
             <div v-if="unitRecordRows.length" class="unit-records">
               <button v-for="{ record, secondary } in unitRecordRows" :key="record.id" @click="openRecord(record, unitKind)">
                 <span class="unit-record-main">
-                  <span class="unit-record-title">{{ record.values[schema[unitKind].title] }}</span>
+                  <span class="unit-record-title">{{ record.values[schema[unitKind]?.title] }}</span>
                   <span v-if="secondary.length" class="unit-record-secondary">
-                    <span v-for="(column, index) in secondary" :key="column.label">{{ index ? ' · ' : '' }}{{ column.value }}</span>
+                    <span v-for="(column, index) in secondary" :key="column.label">{{ index ? ' · ' : '' }}{{ unitKind === 'patents' ? column.label + ' ' : '' }}{{ column.value }}</span>
                   </span>
                 </span>
                 <span class="unit-record-meta">
@@ -368,7 +369,7 @@
               <button v-if="sourceRunFilter" class="text-button" @click="navigate('sources', { tab: 'runs' })">显示全部</button></div>
             <div v-if="visibleRuns.length" class="run-list">
               <button v-for="run in visibleRuns" :key="run.id" :class="{ selected: run.id === activeRun }" @click="openRun(run.id)">
-                <span><b>{{ sourceName(run.source_id) }}</b><small class="tabular-nums">{{ formatTime(run.started_at) }} · #{{ run.id }}</small></span>
+                <span class="run-list-summary"><b>{{ sourceName(run.source_id) }}</b><small class="tabular-nums">{{ formatTime(run.started_at) }} · #{{ run.id }}</small></span>
                 <span class="badge" :class="runStatus(run).tone">{{ runStatus(run).label }}</span>
               </button>
             </div><div v-else class="empty">暂无运行记录。</div>
@@ -377,22 +378,24 @@
             <div class="panel-head"><div><h2>任务日志 <span v-if="runInfo" class="run-id">#{{ runInfo.id }}</span></h2>
               <p v-if="runInfo">{{ runInfo.mode === 'wechat' ? '微信链接导入' : runInfo.mode === 'full' ? '全量' : '增量' }} · <span class="badge" :class="runStatus(runInfo).tone">{{ runStatus(runInfo).label }}</span><span v-if="runInfo.elapsed_ms != null"> · {{ (runInfo.elapsed_ms / 1000).toFixed(1) }} 秒</span></p>
             </div><button v-if="runInfo?.status === 'running'" class="button danger-outline" :disabled="runInfo.cancel_requested_at" @click="cancelRun">{{ runInfo.cancel_requested_at ? '正在中止…' : '中止任务' }}</button></div>
-            <div v-if="runInfo" class="run-counts">
-              <span class="count-chip">新增 <b class="tabular-nums">{{ runInfo.inserted }}</b></span>
-              <span class="count-chip">更新 <b class="tabular-nums">{{ runInfo.updated }}</b></span>
-              <span class="count-chip">跳过 <b class="tabular-nums">{{ runInfo.skipped }}</b></span>
-              <span class="count-chip" :class="{ 'chip-danger': runInfo.failed > 0 }">失败 <b class="tabular-nums">{{ runInfo.failed }}</b></span>
-            </div>
-            <div v-if="runInfo" class="page-tools">
-              <label class="inline-field">日志级别
-                <select :value="runLogLevel" @change="setRunLogLevel($event.target.value)">
-                  <option value="">全部</option><option value="info">信息</option>
-                  <option value="warning">提示</option><option value="error">错误</option>
-                </select>
-              </label>
-              <button v-if="runLogHasOlder" type="button" class="button" :disabled="runLogLoading" @click="loadOlderLogs">更早日志</button>
-              <button v-if="runLogHistory" type="button" class="button" :disabled="runLogLoading"
-                      @click="loadLogs(activeRun, { latest: true })">返回最新</button>
+            <div v-if="runInfo" class="log-toolbar">
+              <div class="run-counts">
+                <span class="count-chip">新增 <b class="tabular-nums">{{ runInfo.inserted }}</b></span>
+                <span class="count-chip">更新 <b class="tabular-nums">{{ runInfo.updated }}</b></span>
+                <span class="count-chip">跳过 <b class="tabular-nums">{{ runInfo.skipped }}</b></span>
+                <span class="count-chip" :class="{ 'chip-danger': runInfo.failed > 0 }">失败 <b class="tabular-nums">{{ runInfo.failed }}</b></span>
+              </div>
+              <div class="page-tools">
+                <label class="inline-field">日志级别
+                  <select :value="runLogLevel" @change="setRunLogLevel($event.target.value)">
+                    <option value="">全部</option><option value="info">信息</option>
+                    <option value="warning">提示</option><option value="error">错误</option>
+                  </select>
+                </label>
+                <button v-if="runLogHasOlder" type="button" class="button" :disabled="runLogLoading" @click="loadOlderLogs">更早日志</button>
+                <button v-if="runLogHistory" type="button" class="button" :disabled="runLogLoading"
+                        @click="loadLogs(activeRun, { latest: true })">返回最新</button>
+              </div>
             </div>
             <div v-if="runLogs.length" class="logs" aria-label="任务日志明细" :aria-busy="runLogLoading">
               <div v-for="line in runLogs" :key="line.id">
@@ -518,13 +521,13 @@
                 <td class="check-col"><input type="checkbox" :aria-label="'选中 ' + item.values[schema[kind].title]" :checked="recordSelected(item.id)" :disabled="selectAllMatches || !selectionCurrent || reviewingBulk" @change="selectRecord(item.id, $event.target.checked)"></td>
                 <td>
                   <button class="row-link" @click="openRecord(item, kind, 'read', true)">{{ item.values[schema[kind].title] }}</button>
-                  <div class="record-secondary"><span v-for="column in rowColumns(item)" :key="column.label">{{ column.value }}</span></div>
+                  <div class="record-secondary"><span v-for="column in rowColumns(item)" :key="column.label">{{ kind === 'patents' && column.value ? column.label + ' ' + column.value : column.value }}</span></div>
                   <div class="row-sub" v-if="item.record_code || lockedFieldCount(item)">
                     <small v-if="item.record_code">{{ item.record_code }}</small>
                     <span v-if="lockedFieldCount(item)" class="lock-pill" :title="'已人工保护 ' + lockedFieldCount(item) + ' 个字段，爬虫不会覆盖'">已锁 {{ lockedFieldCount(item) }} 字段</span>
                   </div>
                 </td>
-                <td v-for="column in rowColumns(item)" :key="column.label" class="record-column">{{ column.value || '—' }}</td>
+                <td v-for="column in rowColumns(item)" :key="column.label" class="record-column" :class="{ 'record-code-col tabular-nums': kind === 'patents' }">{{ column.value || '—' }}</td>
                 <td><span class="badge" :class="item.review_status">{{ statusName(item.review_status) }}</span></td>
                 <td class="tabular-nums record-column">{{ formatTime(item.updated_at) }}</td>
                 <td class="row-actions"><div class="row-actions-inner">
@@ -578,7 +581,7 @@
               <svg class="drop-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span class="drop-copy">
                 <strong>{{ importFile ? importFile.name : '点击选择或将 .xlsx 工作簿拖放到此处' }}</strong>
-                <small>{{ importFile ? '点击可重新选择文件' : '支持完整 4 表工作簿或单张科研分区表（最大 25 MiB）' }}</small>
+                <small>{{ importFile ? '点击可重新选择文件' : '支持单表、多表和旧版科研分区工作簿（最大 25 MiB）' }}</small>
               </span>
             </label>
             <div class="import-controls">
@@ -592,7 +595,7 @@
               <div class="actions import-actions">
                 <button v-if="importFile && !importBusy" type="button" class="text-button muted" @click="chooseImportFile(null)">清除文件</button>
                 <button class="button" :disabled="!importFile || importBusy" @click="submitImport(true)">预检文件</button>
-                <button v-if="importPolicy.can_write" class="button primary" :disabled="importBusy || !importResult?.dry_run || !!importResult.errors.length"
+                <button v-if="importPolicy.can_write" class="button primary" :disabled="importBusy || !importResult?.dry_run || !importResult.plan || !!importResult.errors.length"
                   @click="submitImport(false)">确认导入</button>
               </div>
             </div>
@@ -605,6 +608,30 @@
               <p v-for="(columns, sheet) in importResult.ignored_columns" :key="sheet" class="form-hint">
                 {{ sheet }}已忽略辅助列 {{ columns.join('、') }}
               </p>
+              <details v-if="importResult.match_details?.length || importResult.detail_replacements?.length">
+                <summary>查看匹配目标、覆盖字段及移除的明细</summary>
+                <ul>
+                  <li v-for="(match, index) in importResult.match_details" :key="'match-' + index">
+                    {{ match.sheet }} 第 {{ match.row }} 行 · {{ match.target_code || '#' + match.target_id }}
+                    {{ match.target_title }} · {{ { weak_match_ignored: '同名记录保留', identity_conflict: '标识冲突', existing_update: '更新已有记录', new_record: '新增记录' }[match.message] }}
+                    {{ match.fields.join('、') }}
+                    <span v-if="match.cleared_fields?.length"> · 清空 {{ match.cleared_fields.join('、') }}</span>
+                    <ul v-if="match.related_changes?.length">
+                      <li v-for="change in match.related_changes" :key="change.kind + change.key">
+                        {{ change.operation }}{{ change.kind }} {{ change.key }}
+                        <span v-if="change.before"> · 原 {{ change.before.map((v, i) => ({grant_announcement:'授权公告', application_publication:'申请公布', publication:'公开'}[v] || v || (i === 0 && change.kind === '文献' ? '无日期' : ''))).filter(Boolean).join(' / ') || '无日期' }}</span>
+                        <span v-if="change.after"> · 新 {{ change.after.map((v, i) => ({grant_announcement:'授权公告', application_publication:'申请公布', publication:'公开'}[v] || v || (i === 0 && change.kind === '文献' ? '无日期' : ''))).filter(Boolean).join(' / ') || '无日期' }}</span>
+                      </li>
+                    </ul>
+                  </li>
+                  <li v-for="(item, index) in importResult.detail_replacements" :key="'detail-' + index">
+                    {{ item.sheet }} 第 {{ item.row }} 行 · {{ item.field }}整组替换
+                    <ul><li v-for="(removed, entry) in item.removed" :key="entry">
+                      {{ Object.values(removed.entry).filter(Boolean).join(' · ') }} · {{ removed.fields?.join('、') || '移除整条' }}
+                    </li></ul>
+                  </li>
+                </ul>
+              </details>
               <div class="table-scroll">
                 <table class="compact-table">
                   <thead><tr><th>记录类别</th><th class="num-col">新增</th><th class="num-col">更新</th><th class="num-col">跳过</th></tr></thead>
@@ -633,14 +660,14 @@
                 <input class="sr-only" type="radio" name="export-format" v-model="exportFormat" value="xlsx" aria-labelledby="export-xlsx-title" aria-describedby="export-xlsx-summary">
                 <span class="export-format-content">
                   <strong id="export-xlsx-title">Excel 工作簿</strong><span class="format-extension">.xlsx</span>
-                  <span id="export-xlsx-summary" class="format-summary">适合查阅、编辑和二次汇总。</span>
+                  <span id="export-xlsx-summary" class="format-summary">按单个知识库导出标准工作簿，科研成果库自动拆为 4 个工作表。</span>
                 </span>
               </label>
               <label class="export-format">
                 <input class="sr-only" type="radio" name="export-format" v-model="exportFormat" value="bundle" aria-labelledby="export-zip-title" aria-describedby="export-zip-summary">
                 <span class="export-format-content">
                   <strong id="export-zip-title">ZIP 交付包</strong><span class="format-extension">.zip</span>
-                  <span id="export-zip-summary" class="format-summary">打包工作簿与已归档文件。先解压，再打开包内 Excel。</span>
+                  <span id="export-zip-summary" class="format-summary">一键打包多份独立 Excel 工作簿，可选附带按分类整理的归档原件。</span>
                 </span>
               </label>
               <label class="export-format">
@@ -653,16 +680,31 @@
             </div>
             <div class="export-filter-row">
               <label v-if="exportFormat === 'bundle'" class="inline-field">导出范围
-                <select v-model="exportScope"><option value="all">全库</option><option value="policies">仅扶持政策</option><option value="school">仅学校侧（科研成果库）</option></select>
+                <select v-model="exportScope"><option value="all">全库（4 份独立 Excel）</option><option value="policies">仅扶持政策</option><option value="school">仅学校侧（科研成果库 4-Sheet）</option></select>
+              </label>
+              <label v-else-if="exportFormat === 'xlsx'" class="inline-field">导出范围
+                <select v-model="excelKind">
+                  <option value="research">师资与科研成果（4 个 Sheet）</option>
+                  <option value="companies">企业信息库</option>
+                  <option value="policies">扶持政策库</option>
+                  <option value="services">园区服务知识库</option>
+                  <optgroup label="科研成果分类">
+                    <option value="faculty">师资信息</option>
+                    <option value="patents">专利清单</option>
+                    <option value="papers">论文数据</option>
+                    <option value="projects">学院项目</option>
+                  </optgroup>
+                </select>
               </label>
               <label v-else class="inline-field">导出范围
-                <select :value="exportFormat === 'xlsx' ? excelKind : exportKind" @change="exportFormat === 'xlsx' ? excelKind = $event.target.value : exportKind = $event.target.value">
+                <select v-model="exportKind">
                   <option value="all">全库</option>
                   <optgroup label="知识库"><option v-for="group in libraries" :key="group.id" :value="group.id">{{ group.label }}</option></optgroup>
                   <optgroup label="科研成果分类"><option v-for="item in researchKinds" :key="item" :value="item">{{ schema[item]?.label }}</option></optgroup>
                 </select>
               </label>
               <label class="inline-field">审核状态<select v-model="exportReview"><option value="">全部</option><option v-for="item in reviews" :key="item" :value="item">{{ statusName(item) }}</option></select></label>
+              <label v-if="exportFormat === 'bundle'" class="checkbox export-originals"><input v-model="includeOriginals" type="checkbox">包含归档原件与附件</label>
               <label v-if="exportFormat !== 'jsonl'" class="checkbox"><input v-model="strictExport" type="checkbox">超长单元格时停止导出</label>
               <button class="button primary export-submit" :disabled="downloading.export" @click="download(exportFormat === 'jsonl' ? 'jsonl/' + exportKind : exportFormat)">
                 {{ downloading.export ? '生成中…' : '下载' + { xlsx: ' Excel', bundle: ' ZIP 交付包', jsonl: ' JSONL' }[exportFormat] }}
@@ -691,6 +733,26 @@
               <span v-if="editKind === 'faculty'">{{ unitName(original.org_unit_id) || original.values['所属学院/系'] }}</span>
               <span v-else-if="editKind === 'papers' && original.org_unit_ids?.length">{{ original.org_unit_ids.map(unitName).filter(Boolean).join('、') }}</span>
             </div>
+            <dl v-if="patentIdentifiers.length" class="read-grid patent-identifiers">
+              <div v-for="field in patentIdentifiers" :key="field.name">
+                <dt>{{ field.name }} <em v-if="isFieldLocked(field.name)" class="field-lock" title="重新采集时保留此值">已人工保护</em></dt>
+                <dd>{{ String(field.text ?? '').trim() ? field.text : '暂无' }}</dd>
+              </div>
+            </dl>
+            <section v-if="editKind === 'patents' && (patentPublicationsError || !original.publications || original.publications.length)"
+                     class="subform" aria-labelledby="patent-publications-title">
+              <h3 id="patent-publications-title">公开/公告文献清单</h3>
+              <p v-if="patentPublicationsError" class="form-hint" role="alert">文献清单加载失败 · {{ patentPublicationsError }}</p>
+              <p v-else-if="!original.publications" class="form-hint" role="status">正在读取文献…</p>
+              <ul v-else class="patent-publication-list" role="list">
+                <li v-for="publication in original.publications" :key="publication.full_number">
+                  <span>{{ publicationStage(publication.stage) }}</span>
+                  <strong class="tabular-nums">{{ publication.full_number }}</strong>
+                  <time v-if="publication.pub_date" :datetime="publication.pub_date" class="tabular-nums">{{ publication.pub_date }}</time>
+                  <span v-else>日期未记录</span>
+                </li>
+              </ul>
+            </section>
             <dl class="read-grid">
               <div v-if="editKind === 'policies'"><dt>申报状态</dt><dd>{{ original.values['申报状态'] }}</dd></div>
               <div v-if="editKind === 'policies' && original.values['待确认原因']"><dt>待确认原因</dt><dd>{{ original.values['待确认原因'] }}</dd></div>

@@ -6,9 +6,10 @@ from zoneinfo import ZoneInfo
 
 from ..db import digest
 from ..lens_credential import windows_saved_token
-from ..patent_identity import patent_key, patent_number_key
+from ..patent_documents import GRANT_ANNOUNCEMENT, PUBLICATION, patent_date, publication_document, publication_summary
+from ..patent_identity import application_parts, complete_cn_application_number, patent_key, patent_number_key
 from ..store import Entry
-from .base import BaseCollector, FetchError, clean
+from .base import lens_cache_valid, BaseCollector, FetchError, clean
 from .transfer import person_names
 
 SOURCE_ID = "ecnu_lens_patents"
@@ -63,16 +64,18 @@ class LensPatentCollector(BaseCollector):
             raise ValueError("Lens Patent API 地址无效")
         try:
             raw = self.fetch(url, json_body=payload, headers={"Authorization": "Bearer " + credential},
-                             follow_redirects=False, cache_response=False)
+                             follow_redirects=False, cache_response=False, require_body=True)
         except FetchError as exc:
             if exc.status in (401, 403):
                 raise ValueError("Lens 拒绝访问，请核对 LENS_API_TOKEN 与 Patent API 权限。") from None
             raise
         try:
-            page = json.loads(raw) if raw else {"data": [], "total": 0}
+            page = json.loads(raw)
         except (ValueError, UnicodeError):
             raise ValueError("Lens 返回了无效的 JSON") from None
-        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+        if (not isinstance(page, dict) or not isinstance(page.get("data"), list)
+                or type(page.get("total")) is not int or page["total"] < len(page["data"])
+                or any(not isinstance(item, dict) for item in page["data"])):
             raise ValueError("Lens 返回了无法识别的专利列表")
         # Save successful result data only. Scrub any credential echoed by the server.
         def scrub(value):
@@ -86,7 +89,7 @@ class LensPatentCollector(BaseCollector):
             return value
 
         page = scrub({"data": page["data"], "total": page.get("total")})
-        if type(page["total"]) is not int or page["total"] <= OFFSET_LIMIT:
+        if page["total"] <= OFFSET_LIMIT:
             self.snapshot(url, digest(payload), json.dumps(page, ensure_ascii=False).encode(), "application/json", 200)
         return page
 
@@ -105,21 +108,42 @@ class LensPatentCollector(BaseCollector):
                 "sort": [{"date_published": order}], "from": offset, "size": size}
 
     def emit_patent(self, patent):
+        self.ctx.emit(self.patent_entry(patent))
+
+    @staticmethod
+    def patent_entry(patent):
         biblio = patent.get("biblio") or {}
         published = biblio.get("publication_reference") or {}
         applied = biblio.get("application_reference") or {}
         jurisdiction = str(patent.get("jurisdiction") or published.get("jurisdiction") or "").upper()
         application_country = str(applied.get("jurisdiction") or jurisdiction).upper()
-        app = document_number(biblio.get("application_number") or applied.get("doc_number"), application_country)
-        app_ref = document_number(applied.get("doc_number"), application_country)
-        publication = document_number(published.get("doc_number") or patent.get("doc_number"), jurisdiction)
+        raw_reference = str(applied.get("doc_number") or "").strip()
+        raw_application = str(biblio.get("application_number") or raw_reference).strip()
+        app = document_number(raw_application, application_country)
+        app_ref = document_number(raw_reference, application_country)
+        application = application_parts(raw_application)
+        reference = application_parts(raw_reference)
+        if application and reference and application[1] == reference[1] and not application[2] and reference[2]:
+            raw_application = raw_reference
+        application_date = patent_date(applied.get("date"))
+        completed_application = None
+        if (application_country == "CN" and application
+                and (not raw_reference or reference and reference[1] == application[1])):
+            completed_application = complete_cn_application_number(raw_application, application_date)
+        raw_publication = published.get("doc_number") or patent.get("doc_number")
+        publication = document_number(raw_publication, jurisdiction)
         title = localized_text(biblio.get("invention_title"))
-        number = app or publication
+        number = raw_application if raw_application.upper().startswith("ZL") else app or publication
         if not title or not number:
             raise ValueError("Lens 专利缺少标题或编号")
         legal = patent.get("legal_status") or {}
         document_type = str(patent.get("publication_type") or "").upper()
         code = str(published.get("kind") or patent.get("kind") or "").upper()
+        document = publication_document(raw_publication, jurisdiction=published.get("jurisdiction") or jurisdiction,
+                                        kind_code=code, pub_date=published.get("date") or patent.get("date_published"))
+        if document and document["stage"] == PUBLICATION and document_type in (*GRANTED, "GRANTED"):
+            document["stage"] = GRANT_ANNOUNCEMENT
+        documents = (document,) if document else ()
         category = KINDS.get(app[4]) if jurisdiction == "CN" and re.fullmatch(r"20\d{2}[123]\d{7}(?:\.[\dX])?", app) else None
         if not category:
             if document_type == "DESIGN_RIGHT" or (jurisdiction == "CN" and code.startswith(("S", "D"))):
@@ -147,21 +171,26 @@ class LensPatentCollector(BaseCollector):
         status = str(legal.get("patent_status") or "").upper()
         lens_id = str(patent.get("lens_id") or "").upper()
         url = f"https://www.lens.org/lens/patent/{lens_id}" if LENS_ID.fullmatch(lens_id) else ""
-        aliases = tuple(dict.fromkeys(patent_key("", value) for value in (app, app_ref, publication) if value))
+        aliases = tuple(patent_key("", value) for value in (app, app_ref, publication) if value)
+        if document:
+            aliases += (document["normalized_key"],)
         if url:
             aliases += ("lens:" + lens_id,)
         # Lens inventor names alone do not establish an ECNU department.
         # The offline patent linkage uses independent evidence to assign one.
-        self.ctx.emit(Entry("patents", patent_key(title, number), {
+        return Entry("patents", patent_key(title, number), {
             "专利名称": title, "专利号": number, "专利类型": category,
+            "申请号": completed_application or raw_application, "申请日": application_date, **publication_summary(documents),
             "技术领域关键词": "、".join(list(keywords)[:8]),
             "技术摘要": localized_text(patent.get("abstract")), "授权年份": int(year[0]) if year else None,
             "发明人": inventors, "法律状态": STATUSES.get(status) if status else ("授权" if document_type in GRANTED else None),
-        }, url, aliases=aliases, evidence_date=evidence))
+        }, url, aliases=tuple(dict.fromkeys(aliases)), evidence_date=evidence, patent_documents=documents,
+            patent_application_jurisdiction=application_country,
+            patent_application_number_derived=completed_application is not None)
 
     def collect(self):
         if self.options.get("replay_cache"):
-            for _, raw in self.cached("application/json"):
+            for _, raw in self.cached("application/json", cache_if=lens_cache_valid):
                 for patent in json.loads(raw)["data"]:
                     self.ctx.heartbeat()
                     self.emit_patent(patent)
@@ -177,16 +206,24 @@ class LensPatentCollector(BaseCollector):
         previous = self.ctx.previous_cursor.get(key, {}) if self.ctx.mode == "incremental" else {}
         if previous.get("watermark"):
             start = max(start, date.fromisoformat(previous["watermark"]) - timedelta(days=30))
-        windows = previous.get("windows") or [[start.isoformat(), end.isoformat(), 0]]
+        windows = [list(window[:2]) for window in previous.get("windows", ())] or [[start.isoformat(), end.isoformat()]]
         ceiling = previous.get("ceiling") if previous.get("windows") else end.isoformat()
+        processed = set(previous.get("processed_ids", ()))
         limit = self.options.get("max_patents") or float("inf")
         count = 0
-        while windows and count < limit:
-            lower, upper, offset = windows[0]
+        offset = 0
+        scanned = set()
+
+        def checkpoint():
+            self.ctx.checkpoint(key, {"windows": windows, "ceiling": ceiling, "processed_ids": sorted(processed)}
+                                if windows else {"watermark": ceiling})
+
+        while windows:
+            lower, upper = windows[0]
             if lower > upper:
                 windows.pop(0)
                 continue
-            size = min(100, limit - count, OFFSET_LIMIT - offset)
+            size = min(100, OFFSET_LIMIT - offset)
             page = self.request(self.query(lower, upper, order, offset, size), credential) if size > 0 else None
             total = page.get("total") if page is not None else None
             if page is None or type(total) is int and total > OFFSET_LIMIT:
@@ -194,16 +231,37 @@ class LensPatentCollector(BaseCollector):
                 if begin == finish:
                     raise ValueError("Lens 同一天的结果超过分页上限，请缩小申请人或专利局范围")
                 pivot = begin + (finish - begin) // 2
-                parts = [[lower, pivot.isoformat(), 0], [(pivot + timedelta(days=1)).isoformat(), upper, 0]]
+                parts = [[lower, pivot.isoformat()], [(pivot + timedelta(days=1)).isoformat(), upper]]
                 windows[:1] = parts if order == "asc" else parts[::-1]
+                offset = 0
+                scanned.clear()
             else:
                 items = page["data"]
                 for patent in items:
+                    ident = patent.get("lens_id")
+                    if not ident and patent.get("doc_number"):
+                        ident = ":".join(str(patent.get(field) or "") for field in ("jurisdiction", "doc_number", "kind"))
+                    if not ident or ident in scanned:
+                        checkpoint()
+                        raise ValueError("Lens 分页出现不明或重复的专利标识，本窗口将重新核对")
+                    scanned.add(ident)
+                    if ident in processed:
+                        continue
+                    if count >= limit:
+                        checkpoint()
+                        self.ctx.partial = True
+                        return
                     self.emit_patent(patent)
-                count += len(items)
+                    processed.add(ident)
+                    count += 1
                 if len(items) < size or type(total) is int and offset + len(items) >= total:
+                    if type(total) is int and len(scanned) != total:
+                        checkpoint()
+                        raise ValueError("Lens 分页记录数与窗口总数不一致，本窗口将重新核对")
                     windows.pop(0)
+                    offset = 0
+                    scanned.clear()
                 else:
-                    windows[0][2] += len(items)
-            self.ctx.checkpoint(key, {"windows": windows, "ceiling": ceiling} if windows else {"watermark": ceiling})
+                    offset += len(items)
+            checkpoint()
         self.ctx.partial = bool(windows)

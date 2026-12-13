@@ -1,6 +1,6 @@
 import logging
 import re
-from asyncio import get_running_loop, to_thread
+from asyncio import to_thread
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from os import getenv
@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import distinct, func, insert, select, update
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.formparsers import MultiPartException
@@ -26,11 +27,14 @@ from .db import ROOT, Database, attachments, logs, org, records, request_refresh
 from .demo import seed
 from .enrich import enrich_records
 from .errors import NotFound
-from .export import EXCEL_NAMES, GROUPS, SCHOOL_KINDS, SCHOOL_WORKBOOK_NAME, WORKBOOK_NAME, bundle_file, excel_file, json_lines
-from .importer import MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enabled, import_xlsx, template_xlsx
+from .export import (EXCEL_NAMES, GROUPS, SCHOOL_KINDS, PreparedExports, bundle_file, excel_file, excel_filename,
+                     jsonl_download, jsonl_file)
+from .importer import (MAX_UPLOAD_BYTES, TEMPLATE_NAME, excel_import_write_enabled, import_xlsx,
+                       require_excel_import_write_enabled, template_xlsx)
 from .paper_faculty import (change_relation, clear_relation_override, mark_related_candidates, related_records,
                             relation_evidence)
 from .paper_enrichment import PaperEnrichmentTask
+from .patent_storage import patent_detail
 from .policy_identity import WECHAT_PASTE_LIMIT
 from .research_refresh import refresh_status
 from .runner import RunManager, Scheduler, cron_trigger, options_for
@@ -150,9 +154,16 @@ class RunForm(BaseModel):
     wechat_links: str | None = Field(default=None, max_length=WECHAT_PASTE_LIMIT)
 
 
+class BulkTarget(BaseModel):
+    id: int = Field(gt=0)
+    created_at: str = Field(min_length=1, max_length=80)
+    updated_at: str = Field(min_length=1, max_length=80)
+
+
 class BulkReviewForm(BaseModel):
     target: str
     ids: list[int] | None = Field(default=None, max_length=5000)
+    targets: list[BulkTarget] | None = Field(default=None, min_length=1, max_length=5000)
     filtered: bool = False
     q: str = ""
     review: str | None = None
@@ -176,6 +187,7 @@ class EnrichForm(BaseModel):
 
 class PaperEnrichmentForm(BaseModel):
     ids: list[int] | None = Field(default=None, max_length=5000)
+    targets: list[BulkTarget] | None = Field(default=None, min_length=1, max_length=5000)
     filtered: bool = False
     q: str = ""
     review: str | None = None
@@ -189,6 +201,8 @@ class PaperEnrichmentForm(BaseModel):
 class ResearchRelationForm(BaseModel):
     target: str
     target_id: int
+    source_created_at: str = Field(min_length=1, max_length=80)
+    target_created_at: str = Field(min_length=1, max_length=80)
 
 
 class RestoreTombstoneForm(BaseModel):
@@ -235,30 +249,23 @@ def web_origin(url):
 
 
 def create_app(db_path=None):
-    pending_bundles = {}
-
-    def discard_bundle(token):
-        if prepared := pending_bundles.pop(token, None):
-            path, _, timeout = prepared
-            timeout.cancel()
-            delete_bundle(path)
-
     @asynccontextmanager
     async def lifespan(application):
         db = Database(db_path)
         db.initialize()
         app.state.db = db
         app.state.paper_enrichment = PaperEnrichmentTask(db)
+        app.state.prepared_exports = PreparedExports()
         scheduler = Scheduler(RunManager(db))
         app.state.scheduler = scheduler
-        scheduler.start()
         try:
+            scheduler.cron.add_job(app.state.prepared_exports.expire, "interval", seconds=60)
+            scheduler.start()
             yield
         finally:
-            for token in tuple(pending_bundles):
-                discard_bundle(token)
             await to_thread(app.state.paper_enrichment.close)
-            scheduler.close()
+            await to_thread(scheduler.close)
+            app.state.prepared_exports.close()
             db.engine.dispose()
 
     app = FastAPI(title="华东师范大学 & 科技园 AI 知识库工作台", version="1.2.0", lifespan=lifespan)
@@ -349,10 +356,21 @@ def create_app(db_path=None):
     def get_units():
         db = app.state.db
         entries = units(db)
-        ids = {row["name"]: row for row in entries if row["faculty_url"] and row["enabled"]}
+        directories = [row for row in entries if row["faculty_url"] and row["enabled"]]
+        directory_ids = {row["id"] for row in directories}
+        directory_by_name = {row["name"]: row["id"] for row in directories}
         hints = db.config["sources"]["ecnu_faculty"].get("directory_hints", {})
         platforms = research_platform_units(db)
-        return [row | {"directory_hint": ids.get(hints.get(row["name"]), {}).get("id"),
+
+        def directory_hint(row):
+            target_id = directory_by_name.get(hints.get(row["name"]))
+            if target_id is None or row["faculty_url"]:
+                return None
+            if descendants(entries, row["id"], respect_enabled=True) & directory_ids:
+                return None
+            return target_id
+
+        return [row | {"directory_hint": directory_hint(row),
                        "research_platform": row["id"] in platforms} for row in entries]
 
     @app.get("/api/units/{unit_id}/counts")
@@ -516,7 +534,7 @@ def create_app(db_path=None):
                             core_problem_state=core_problem_state, after_id=after_id,
                             year_from=year_from, year_to=year_to, sort=sort, link_review=link_review)
         if related_kind is not None:
-            mark_related_candidates(app.state.db, kind, result["items"], related_kind, related_id)
+            result["source_created_at"] = mark_related_candidates(app.state.db, kind, result["items"], related_kind, related_id)
         return result
 
     @app.post("/api/records/{kind}", status_code=201)
@@ -531,12 +549,16 @@ def create_app(db_path=None):
         ensure_kind(kind)
         table = records[kind]
         with app.state.db.engine.connect() as conn:
+            if kind == "patents":
+                conn.exec_driver_sql("BEGIN")
             query = select(table).where(table.c.id == record_id)
             if kind == "policies":
                 query = policy_archive_status(query)
             row = conn.execute(query).mappings().one_or_none()
             if row is None:
                 raise NotFound("记录不存在")
+            if kind == "patents":
+                return patent_detail(conn, row)
             return unit_links(conn, [dict(row)])[0] if kind == "papers" else record_view(kind, row)
 
     @app.get("/api/records/{kind}/{record_id}/related")
@@ -554,17 +576,24 @@ def create_app(db_path=None):
 
     @app.post("/api/records/{kind}/{record_id}/related")
     def add_record_relation(kind: str, record_id: int, form: ResearchRelationForm):
-        return change_relation(app.state.db, kind, record_id, form.target, form.target_id, include=True)
+        return change_relation(app.state.db, kind, record_id, form.target, form.target_id, include=True,
+                               source_created_at=form.source_created_at, target_created_at=form.target_created_at)
 
     @app.delete("/api/records/{kind}/{record_id}/related/{target}/{target_id}", status_code=204)
-    def remove_record_relation(kind: str, record_id: int, target: str, target_id: int):
-        change_relation(app.state.db, kind, record_id, target, target_id, include=False)
+    def remove_record_relation(kind: str, record_id: int, target: str, target_id: int,
+                               source_created_at: str = Query(min_length=1, max_length=80),
+                               target_created_at: str = Query(min_length=1, max_length=80)):
+        change_relation(app.state.db, kind, record_id, target, target_id, include=False,
+                        source_created_at=source_created_at, target_created_at=target_created_at)
         return Response(status_code=204)
 
     @app.delete("/api/records/{kind}/{record_id}/related-overrides/{target}/{target_id}", status_code=204)
-    def restore_automatic_relation(kind: str, record_id: int, target: str, target_id: int):
+    def restore_automatic_relation(kind: str, record_id: int, target: str, target_id: int,
+                                   source_created_at: str = Query(min_length=1, max_length=80),
+                                   target_created_at: str = Query(min_length=1, max_length=80)):
         with app.state.db.write() as conn:
-            clear_relation_override(conn, kind, record_id, target, target_id)
+            clear_relation_override(conn, kind, record_id, target, target_id,
+                                    source_created_at=source_created_at, target_created_at=target_created_at)
         return Response(status_code=204)
 
     @app.post("/api/records/{kind}/batch-review")
@@ -572,9 +601,10 @@ def create_app(db_path=None):
         ensure_kind(kind)
         if form.target not in {"approved", "ignored"}:
             raise ValueError("批量操作支持通过或忽略")
-        if form.filtered == bool(form.ids) or form.ids is not None and (not form.ids or any(v <= 0 for v in form.ids)):
+        if form.ids is not None or form.filtered == bool(form.targets):
             raise ValueError("请选择记录或明确使用当前筛选条件")
-        return {"updated": batch_review(app.state.db, kind, form.target, ids=form.ids,
+        return {"updated": batch_review(app.state.db, kind, form.target,
+                    targets=[target.model_dump() for target in form.targets] if form.targets else None,
                     query=form.q.strip(), review=filter_review(form.review), unit_scope=form.unit_scope,
                     profile_state=form.profile_state, core_problem_state=form.core_problem_state, unit_id=form.unit_id,
                     year_from=form.year_from, year_to=form.year_to, link_review=form.link_review)}
@@ -585,10 +615,11 @@ def create_app(db_path=None):
 
     @app.post("/api/enrich/papers/jobs", status_code=202)
     def start_paper_enrichment(form: PaperEnrichmentForm):
-        if form.filtered == (form.ids is not None) or form.ids is not None and (
-                not form.ids or any(record_id <= 0 for record_id in form.ids)):
+        if form.ids is not None or form.filtered == bool(form.targets):
             raise ValueError("请选择论文或明确使用当前筛选条件")
-        return app.state.paper_enrichment.start(ids=form.ids, query=form.q.strip(), review=filter_review(form.review),
+        return app.state.paper_enrichment.start(
+                                                targets=[target.model_dump() for target in form.targets] if form.targets else None,
+                                                query=form.q.strip(), review=filter_review(form.review),
                                                 core_problem_state=form.core_problem_state, unit_id=form.unit_id,
                                                 year_from=form.year_from, year_to=form.year_to,
                                                 link_review=form.link_review)
@@ -659,7 +690,8 @@ def create_app(db_path=None):
 
     @app.post("/api/import/xlsx")
     def import_workbook(file: UploadFile = File(...), dry_run: bool = Form(True),
-                        review_status: str = Form("pending"), overwrite_review: bool = Form(False)):
+                         review_status: str = Form("pending"), overwrite_review: bool = Form(False),
+                         expected_plan: str | None = Form(None)):
         try:
             if not (file.filename or "").lower().endswith(".xlsx"):
                 raise ValueError("请选择 .xlsx 工作簿")
@@ -667,7 +699,11 @@ def create_app(db_path=None):
             if dry_run:
                 with db.preview_copy(require_existing=True) as preview:
                     return import_xlsx(preview, file.file, review_status=review_status, overwrite_review=overwrite_review)
-            return import_xlsx(db, file.file, dry_run=False, review_status=review_status, overwrite_review=overwrite_review)
+            require_excel_import_write_enabled()
+            if not expected_plan:
+                raise Conflict("请先预检工作簿，再确认导入")
+            return import_xlsx(db, file.file, dry_run=False, review_status=review_status,
+                               overwrite_review=overwrite_review, expected_plan=expected_plan)
         finally:
             file.file.close()
 
@@ -683,50 +719,76 @@ def create_app(db_path=None):
                                     school=school, kind=kind, query=q.strip(), unit_scope=unit_scope,
                                     profile_state=profile_state, core_problem_state=core_problem_state, unit_id=unit_id,
                                     year_from=year_from, year_to=year_to, link_review=link_review)
-        filename = EXCEL_NAMES[kind] if kind else SCHOOL_WORKBOOK_NAME if school else WORKBOOK_NAME
+        filename = excel_filename(kind or ("research" if school else "all"))
         return Response(payload, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers=attachment(filename) | {"X-Truncated-Records": str(count)})
 
-    def build_bundle(review, strict, scope):
+    @app.post("/api/export/bundle")
+    @app.get("/api/export/bundle")
+    def export_bundle(request: Request, review: str | None = None, strict: bool = False, scope: str = "all", include_originals: bool = True,
+                      prepare: bool = False):
+        if prepare and request.method != "POST":
+            return JSONResponse({"detail": "预生成下载需使用 POST"}, status_code=405)
+        if prepare:
+            with app.state.prepared_exports.reserve():
+                info = build_bundle(review, strict, scope, include_originals, True)
+                return JSONResponse(info, headers={"Cache-Control": "no-store"})
+        return build_bundle(review, strict, scope, include_originals, False)
+
+    def build_bundle(review, strict, scope, include_originals, prepare):
         school = school_scope(scope) if scope != "policies" else False
         as_of = local_date()
-        path, count = bundle_file(app.state.db, filter_review(review), strict, scope=scope, as_of=as_of)
+        path, count = bundle_file(app.state.db, filter_review(review), strict, scope=scope, as_of=as_of,
+                                  include_originals=include_originals)
         label = "华东师大扶持政策" if scope == "policies" else "华东师大学校侧知识库" if school else "华东师大科技园知识库"
         filename = f"{label}交付包_{as_of.replace('-', '')}.zip"
-        return path, attachment(filename) | {"X-Truncated-Records": str(count)}, count
 
-    @app.get("/api/export/bundle")
-    def export_bundle(review: str | None = None, strict: bool = False, scope: str = "all"):
-        path, headers, _ = build_bundle(review, strict, scope)
-        return BundleDownload(path, headers)
+        if prepare:
+            return app.state.prepared_exports.register(path, filename, "application/zip", count)
+        return BundleDownload(path, attachment(filename) | {"X-Truncated-Records": str(count)})
 
     @app.post("/api/export/bundle/prepare")
-    async def prepare_bundle(review: str | None = None, strict: bool = False, scope: str = "all"):
-        path, headers, count = await run_in_threadpool(build_bundle, review, strict, scope)
-        token = uuid4().hex
-        timeout = get_running_loop().call_later(300, discard_bundle, token)
-        pending_bundles[token] = (path, headers, timeout)
-        return {"download_url": f"/api/export/bundle/download/{token}", "truncated": count}
+    def prepare_bundle(review: str | None = None, strict: bool = False, scope: str = "all", include_originals: bool = True):
+        with app.state.prepared_exports.reserve():
+            info = build_bundle(review, strict, scope, include_originals, True)
+            return JSONResponse({"download_url": info["url"], "truncated": info["truncated"]},
+                                headers={"Cache-Control": "no-store"})
 
-    @app.get("/api/export/bundle/download/{token}")
-    async def download_prepared_bundle(token: str):
-        prepared = pending_bundles.pop(token, None)
-        if prepared is None:
-            raise NotFound("ZIP 下载链接已过期或已使用，请重新导出")
-        path, headers, timeout = prepared
-        timeout.cancel()
-        return BundleDownload(path, headers | {"Cache-Control": "no-store"})
-
+    @app.post("/api/export/jsonl/{kind}")
     @app.get("/api/export/jsonl/{kind}")
-    def export_jsonl(kind: str, review: str | None = None):
+    def export_jsonl(request: Request, kind: str, review: str | None = None, prepare: bool = False):
         choices = {"research": ("科研成果库", tuple(SCHOOL_KINDS)), "all": ("全库", tuple(SPECS))}
         if kind in choices:
             name, targets = choices[kind]
         else:
             ensure_kind(kind)
             name, targets = SPECS[kind].label, (kind,)
-        return StreamingResponse(json_lines(app.state.db, targets, filter_review(review)), media_type="application/x-ndjson",
-                                 headers=attachment(f"{name}.jsonl"))
+        review = filter_review(review)
+        filename = f"{name}.jsonl"
+        if prepare:
+            if request.method != "POST":
+                return JSONResponse({"detail": "预生成下载需使用 POST"}, status_code=405)
+            with app.state.prepared_exports.reserve():
+                path = jsonl_file(app.state.db, targets, review)
+                return JSONResponse(app.state.prepared_exports.register(path, filename, "application/x-ndjson"),
+                                    headers={"Cache-Control": "no-store"})
+        return StreamingResponse(jsonl_download(app.state.db, targets, review), media_type="application/x-ndjson",
+                                 headers=attachment(filename))
+
+    @app.get("/api/export/download/{token}")
+    def prepared_download(token: str):
+        path, filename, media_type, truncated = app.state.prepared_exports.take(token)
+        def chunks():
+            try:
+                with path.open("rb") as stream:
+                    yield from iter(lambda: stream.read(1024 * 1024), b"")
+            finally:
+                path.unlink(missing_ok=True)
+
+        return StreamingResponse(chunks(), media_type=media_type, headers=attachment(filename) | {
+            "Cache-Control": "no-store", "Content-Length": str(path.stat().st_size),
+            "X-Truncated-Records": str(truncated)},
+            background=BackgroundTask(path.unlink, missing_ok=True))
 
     @app.post("/api/demo/seed")
     def seed_example(form: dict):

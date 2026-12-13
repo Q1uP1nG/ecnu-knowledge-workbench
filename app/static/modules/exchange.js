@@ -1,9 +1,9 @@
-import { downloadBundle, downloadFile, jsonResponse } from "../api.js?v=zip-native-download";
+import { api, downloadFile, jsonResponse } from "../api.js?v=prepared-downloads";
 
 export default {
   data() {
     return {
-      excelKind: "all", exportKind: "services", exportReview: "", exportScope: "all",
+      excelKind: "research", exportKind: "services", exportReview: "", exportScope: "all", includeOriginals: true,
       exchangeTab: "import", exportFormat: "xlsx", downloading: {}, strictExport: false,
       importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
       importPolicy: { can_preview: false, can_write: false }, dragImport: false,
@@ -19,7 +19,8 @@ export default {
     },
     async submitImport(dryRun) {
       if (!this.importFile || this.importBusy || !this.importPolicy.can_preview ||
-          (!dryRun && !this.importPolicy.can_write)) return;
+          (!dryRun && (!this.importPolicy.can_write || !this.importResult?.plan))) return;
+      const plan = this.importResult?.plan;
       this.importBusy = true;
       this.importError = "";
       this.importResult = null;
@@ -29,6 +30,7 @@ export default {
         body.append("dry_run", String(dryRun));
         body.append("review_status", this.importReview);
         body.append("overwrite_review", String(this.overwriteReview));
+        if (!dryRun) body.append("expected_plan", plan);
         const response = await fetch("/api/import/xlsx", { method: "POST", body });
         const result = await jsonResponse(response, "导入请求失败");
         this.importResult = result;
@@ -50,11 +52,14 @@ export default {
       try {
         const filters = currentList ? { ...this.appliedFilter, kind: this.kind } : { review: this.exportReview };
         if (path === "xlsx" && !currentList) filters.kind = this.excelKind;
-        if (path === "bundle") filters.scope = this.exportScope;
+        if (path === "bundle") {
+          filters.scope = this.exportScope;
+          filters.include_originals = String(this.includeOriginals);
+        }
         if (path === "xlsx" || path === "bundle") {
           if (!currentList && this.strictExport) filters.strict = "true";
         }
-        const truncated = path === "bundle" ? await downloadBundle(filters) : await downloadFile("export/" + path, filters);
+        const truncated = await downloadFile("export/" + path, filters);
         if (truncated) {
           const kind = filters.kind || "all";
           const count = this.recordCount(truncated, kind) + (kind === "papers" ? "论文" : "记录");

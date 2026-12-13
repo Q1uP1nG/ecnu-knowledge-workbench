@@ -172,6 +172,11 @@ export default {
             return;
           }
           if (this.selectAllMatches && result.total !== this.records.total) this.cancelConfirmation();
+          const current = new Map(result.items.map(row => [row.id, row]));
+          this.selectedRecords = this.selectedRecords.filter(item => {
+            const row = current.get(item.id);
+            return !row || (row.created_at === item.created_at && row.updated_at === item.updated_at);
+          });
           this.records = result;
           this.appliedFilter = filters;
           this.appliedKind = this.kind;
@@ -179,19 +184,31 @@ export default {
           if (this.page === "library") this.setAddress(this.libraryAddress(), address === "replace");
         }
       } catch (err) {
-        if (request === this.recordRequest) { this.appliedKind = ""; this.error = err.message; }
+        if (this.page === "library" && request === this.recordRequest && requested === this.recordPosition()) {
+          this.appliedKind = "";
+          this.error = err.message;
+        }
       } finally {
         if (request === this.recordRequest) this.recordsLoading = false;
       }
     },
-    recordSelected(id) { return this.selectAllMatches || this.selectedRecords.includes(id); },
+    recordSelected(id) {
+      const record = this.records.items.find(item => item.id === id);
+      return this.selectAllMatches || !!record && this.selectedRecords.some(item => item.id === id &&
+        item.created_at === record.created_at && item.updated_at === record.updated_at);
+    },
     selectRecord(id, checked) {
-      this.selectedRecords = checked ? [...this.selectedRecords, id] : this.selectedRecords.filter(value => value !== id);
+      const selected = this.selectedRecords.filter(value => value.id !== id);
+      const target = this.records.items.find(item => item.id === id);
+      if (checked && target) {
+        const { created_at, updated_at } = target;
+        selected.push({ id, created_at, updated_at });
+      }
+      this.selectedRecords = selected;
     },
     toggleSelection() {
-      const pageIds = new Set(this.records.items.map(item => item.id));
-      this.selectedRecords = this.selectedPage ? this.selectedRecords.filter(id => !pageIds.has(id)) :
-        [...new Set([...this.selectedRecords, ...pageIds])];
+      const checked = !this.selectedPage;
+      for (const { id } of this.records.items) this.selectRecord(id, checked);
     },
     isPaperTaskActive(task) { return ["running", "cancelling"].includes(task?.status); },
     async updatePaperTask(task) {
@@ -214,8 +231,11 @@ export default {
     async startPaperTask() {
       if (this.kind !== "papers" || this.paperTaskActive || this.paperTaskBusy) return;
       const intent = this.captureBulkIntent("extract");
-      if (!intent || !await this.askConfirm("提取核心问题",
-        `将处理${intent.filtered ? "当前筛选的" : "选中的"} ${this.recordCount(intent.count, intent.kind)}论文，覆盖已有核心问题（含人工保护值），没有技术摘要的论文会自动跳过。`,
+      if (!intent) return;
+      const scope = intent.filtered ? "执行时符合当前筛选条件的全部论文" :
+        `选中的 ${this.recordCount(intent.count, intent.kind)}论文`;
+      if (!await this.askConfirm("提取核心问题",
+        `将处理${scope}，覆盖已有核心问题（含人工保护值），没有技术摘要的论文会自动跳过。`,
         "开始提取", "取消", intent.token)) return;
       if (intent.token !== this.confirmationToken || intent.hash !== location.hash || this.paperTaskBusy || this.paperTaskActive) return;
       this.paperTaskBusy = true;
@@ -238,8 +258,10 @@ export default {
       const intent = this.captureBulkIntent(target);
       if (!intent) return;
       const label = { papers: "论文", faculty: "师资记录" }[intent.kind] || this.schema[intent.kind].label + "记录";
+      const scope = intent.filtered ? `执行时符合当前筛选条件的全部${label}` :
+        `选中的 ${this.recordCount(intent.count, intent.kind)}${label}`;
       if (!await this.askConfirm("批量审核",
-        `将${intent.filtered ? "当前筛选的" : "选中的"} ${this.recordCount(intent.count, intent.kind)}${label}设为「${this.statusName(intent.action)}」。`,
+        `将${scope}设为「${this.statusName(intent.action)}」。`,
         "确认更新", "取消", intent.token)) return;
       if (intent.token !== this.confirmationToken || intent.hash !== location.hash || this.reviewingBulk) return;
       this.reviewingBulk = true;
@@ -256,7 +278,7 @@ export default {
     captureBulkIntent(action) {
       if (this.confirmation || !this.selectionCurrent || !this.selectionCount) return null;
       const filtered = this.selectAllMatches;
-      const scope = filtered ? { ...this.appliedFilter, filtered: true } : { ids: this.selectedRecords };
+      const scope = filtered ? { ...this.appliedFilter, filtered: true } : { targets: this.selectedRecords };
       if (!filtered) {
         for (const key of ["unit_id", "year_from", "year_to", "link_review"]) {
           if (this.appliedFilter[key] != null) scope[key] = this.appliedFilter[key];
@@ -268,8 +290,11 @@ export default {
       }));
     },
     async quickReview(record, review) {
+      const kind = this.kind;
       try {
         await api("records/" + this.kind + "/" + record.id, "PATCH", { review_status: review, expected_updated_at: record.updated_at });
+        if (this.kind !== kind || this.page !== "library") return;
+        this.selectRecord(record.id, false);
         await this.loadRecords();
         this.showNotice("审核状态已更新");
       } catch (err) { this.error = err.message; }

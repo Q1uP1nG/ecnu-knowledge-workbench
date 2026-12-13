@@ -15,23 +15,35 @@ from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from sqlalchemy import insert, select, update
 
+from app.collectors import COLLECTORS
 from app.collectors.base import FetchError
-from app.collectors.faculty import FacultyCollector
+from app.collectors.faculty import FacultyCollector, is_generated_research_detail
 from app.db import (Database, attachments, now, paper_authorship_evidence, paper_faculty, paper_org, patent_faculty, records,
                     research_link_overrides, runs, snapshots, tombstones)
 from app.demo import seed
-from app.enrich import LOCAL_NOTE, PAPER_FIELD, enrich_records, useful_tags
-from app.export import MAX_DATA_ROW_HEIGHT, excel_file
+from app.enrich import LOCAL_NOTE, MODEL_WORK_KEYWORDS_NOTE, PAPER_FIELD, enrich_records, useful_tags
+from app.export import EXCEL_SHEETS, MAX_DATA_ROW_HEIGHT, SCHOOL_KINDS, column_names, excel_file
 from app.faculty_identity import confirm_identity
 from app.faculty_merge import merge_faculty
+from app.faculty_keyword_model import KeywordProviderError
 from app.importer import import_xlsx
 from app.main import create_app
 from app.paper_faculty import OPENALEX, link_faculty_papers
 from app.patent_faculty import link_faculty_patents
 from app.research_refresh import refresh_links, refresh_status
 from app.runner import RunManager
-from app.schema import POLICY, RESEARCH, SPECS
+from app.schema import POLICY, SPECS
 from app.store import Entry, Unit, sync_units, units, upsert_entry
+
+
+def bulk_targets(client, kind, *ids):
+    rows = [client.get(f"/api/records/{kind}/{ident}").json() for ident in ids]
+    return [{key: row[key] for key in ("id", "created_at", "updated_at")} for row in rows]
+
+
+def relation_identities(client, source, target):
+    return {"source_created_at": client.get(source).json().get("created_at", "missing"),
+            "target_created_at": client.get(target).json().get("created_at", "missing")}
 
 
 class SchoolCompletion(unittest.TestCase):
@@ -70,10 +82,13 @@ class SchoolCompletion(unittest.TestCase):
             for kind, work_id in (("papers", paper_id), ("patents", patent_id)):
                 path = f"/api/records/{kind}/{work_id}/related"
                 auto_path = f"/api/records/faculty/{automatic}/related/{kind}/{work_id}"
+                work_path = f"/api/records/{kind}/{work_id}"
                 self.assertEqual([row["id"] for row in client.get(path).json()["items"]], [automatic])
-                self.assertEqual(client.delete(auto_path).status_code, 204)
+                self.assertEqual(client.delete(auto_path, params=relation_identities(
+                    client, f"/api/records/faculty/{automatic}", work_path)).status_code, 204)
                 self.assertEqual(client.get(path).json()["total"], 0)
-                self.assertEqual(client.post(path, json={"target": "faculty", "target_id": manual}).json()["evidence"], "manual")
+                self.assertEqual(client.post(path, json={"target": "faculty", "target_id": manual} | relation_identities(
+                    client, work_path, f"/api/records/faculty/{manual}")).json()["evidence"], "manual")
                 self.assertEqual([row["id"] for row in client.get(path).json()["items"]], [manual])
                 search = client.get("/api/records/faculty", params={"q": "王", "limit": 8,
                     "related_kind": kind, "related_id": work_id}).json()["items"]
@@ -90,7 +105,8 @@ class SchoolCompletion(unittest.TestCase):
                 self.assertEqual([(row["id"], row["author_name"], row["source_id"], row["evidence"])
                                   for row in client.get(path).json()["items"]], [(manual, "王二", "manual", "manual")])
                 response = client.post(f"/api/records/faculty/{automatic}/related",
-                                       json={"target": kind, "target_id": work_id})
+                                       json={"target": kind, "target_id": work_id} | relation_identities(
+                                           client, f"/api/records/faculty/{automatic}", f"/api/records/{kind}/{work_id}"))
                 self.assertEqual(response.status_code, 200)
             self.assertEqual(refresh_links(self.db, force=True)["status"], "succeeded")
             for kind, work_id in (("papers", paper_id), ("patents", patent_id)):
@@ -110,10 +126,12 @@ class SchoolCompletion(unittest.TestCase):
                 return f"/api/records/{kind}/{id}"
 
             def add(path, kind, id):
-                return client.post(path + "/related", json={"target": kind, "target_id": id}).status_code
+                return client.post(path + "/related", json={"target": kind, "target_id": id} |
+                                   relation_identities(client, path, url(kind, id))).status_code
 
             def unlink(path, kind, id):
-                return client.delete(path + f"/related/{kind}/{id}").status_code
+                return client.delete(path + f"/related/{kind}/{id}",
+                                     params=relation_identities(client, path, url(kind, id))).status_code
 
             paper_id = client.post("/api/records/papers", json={"values": {"论文标题": "清理测试"}}).json()["id"]
             patent_id = client.post("/api/records/patents", json={"values": {"专利名称": "清理测试"}}).json()["id"]
@@ -213,8 +231,11 @@ class SchoolCompletion(unittest.TestCase):
             pair = link + f"/faculty/{actual}"
             restore = f"/api/records/faculty/{actual}/related-overrides/patents/{patent_id}"
             excluded = f"/api/records/faculty/{primary}/related?target=patents&excluded=true"
+            identities = relation_identities(client, f"/api/records/patents/{patent_id}", f"/api/records/faculty/{actual}")
+            reverse_identities = {"source_created_at": identities["target_created_at"],
+                                  "target_created_at": identities["source_created_at"]}
             self.assertEqual(client.get(link).json()["items"][0]["faculty_id"], actual)
-            self.assertEqual(client.delete(pair).status_code, 204)
+            self.assertEqual(client.delete(pair, params=identities).status_code, 204)
             result = client.get(excluded).json()
             item, = result["items"]
             self.assertEqual((item["id"], item["faculty_id"], item["detail"], item["author_name"]),
@@ -223,15 +244,15 @@ class SchoolCompletion(unittest.TestCase):
             reverse = client.get(link + "?excluded=true").json()["items"][0]
             self.assertEqual((reverse["id"], reverse["detail"], reverse["qualification"]), (actual, "材料学院", "副教授"))
             requested = refresh_status(self.db)["requested"]
-            self.assertEqual(client.delete(restore).status_code, 204)
+            self.assertEqual(client.delete(restore, params=reverse_identities).status_code, 204)
             self.assertEqual(refresh_status(self.db)["requested"], requested + 1)
             self.assertEqual(client.get(link).json()["total"], 0)
             self.assertEqual(client.get(excluded).json()["total"], 0)
-            self.assertEqual(client.delete(restore).status_code, 404)
+            self.assertEqual(client.delete(restore, params=reverse_identities).status_code, 404)
             self.assertEqual(refresh_links(self.db)["status"], "succeeded")
             self.assertEqual(client.get(pair + "/evidence").json()["evidence"], "patent_unit")
-            self.assertEqual(client.delete(pair).status_code, 204)
-            self.assertEqual(client.post(link, json={"target": "faculty", "target_id": actual}).status_code, 200)
+            self.assertEqual(client.delete(pair, params=identities).status_code, 204)
+            self.assertEqual(client.post(link, json={"target": "faculty", "target_id": actual} | identities).status_code, 200)
             self.assertEqual(client.get(excluded).json()["total"], 0)
             evidence = client.get(pair + "/evidence").json()
             self.assertEqual(evidence["evidence"], "manual")
@@ -275,8 +296,8 @@ class SchoolCompletion(unittest.TestCase):
                 book = load_workbook(BytesIO(response.content), read_only=True)
                 try:
                     rows = list(book.active.values)
-                    col = rows[1].index(SPECS[kind].title)
-                    self.assertEqual([row[col] for row in rows[2:]], ["待核对"])
+                    col = rows[0].index(SPECS[kind].title)
+                    self.assertEqual([row[col] for row in rows[1:]], ["待核对"])
                 finally:
                     book.close()
                 response = client.post(url + "/batch-review",
@@ -474,7 +495,7 @@ class SchoolCompletion(unittest.TestCase):
             </div>""", "lxml")
         values = collector.profile_values(page, {"title": "王老师"}, "历史学系", department=True)
         self.assertEqual(values["研究方向详述"], "历史文献学/史学理论\n中国近现代史学史")
-        self.assertEqual(values["研究方向关键词"], "历史文献学,史学理论,中国近现代史学史")
+        self.assertNotIn("研究方向关键词", values)
         self.assertEqual(values["代表性成果"], "1、《地方档案研究》\n2、《近现代史学史》")
         self.assertEqual(values["联系邮箱"], "wang@history.example.edu.cn")
         unlabeled = BeautifulSoup("<main><p>项目编号 wang#history.example.edu.cn</p></main>", "lxml")
@@ -497,6 +518,29 @@ class SchoolCompletion(unittest.TestCase):
         self.assertIn("行政法专题研究", values["代表性成果"])
         self.assertIn("政府信息公开》", values["代表性成果"])
         self.assertNotIn("主持某项目", values["代表性成果"])
+
+    def test_faculty_research_heading_takes_precedence_over_biography(self):
+        config = self.db.config["sources"]["ecnu_faculty"]
+        collector = FacultyCollector(SimpleNamespace(db=self.db, config=config, options={}))
+        # Force the generic structured parser to handle this block.
+        with patch.dict(collector.selectors, {"research_head": ".research-tab"}):
+            for biography in ("个人简介中提到研究兴趣为区域治理。曾任讲师。", "研究兴趣：区域治理。"):
+                with self.subTest(biography=biography):
+                    body = BeautifulSoup(f"""
+                        <main><p>{biography}</p><h3>研究方向</h3>
+                        <ul><li>机器学习</li><li>计算社会科学</li></ul>
+                        <h3>开设课程</h3><p>数据科学导论</p></main>""", "lxml").main
+                    research, _ = collector.section_values(body)
+                    self.assertEqual(research, "机器学习\n计算社会科学")
+
+    def test_identifies_generated_research_detail(self):
+        for detail in (
+            "本地关联专利涉及核磁共振等主题。",
+            "本地关联论文和专利涉及抗肿瘤化合物、分子筛选等主题。",
+            "本地关联论文包括《潮汐泥沙输运》《图像分割》。",
+        ):
+            with self.subTest(detail=detail):
+                self.assertTrue(is_generated_research_detail(detail))
 
     def test_faculty_profile_collects_distinct_publication_sections(self):
         context = SimpleNamespace(db=self.db, config=self.db.config["sources"]["ecnu_faculty"], options={})
@@ -523,7 +567,7 @@ class SchoolCompletion(unittest.TestCase):
               <div class="tt"><h3 class="tit">学术成果</h3></div><div class="con"><p></p></div>
             </div>""", "lxml")
         values = collector.profile_values(page, {"title": "李老师"}, "音乐学院")
-        self.assertEqual(values["研究方向关键词"], "晚清民国词学与女性文学研究")
+        self.assertNotIn("研究方向关键词", values)
         self.assertEqual(values["代表性成果"], "1. 歌剧教学研究，《音乐艺术》，2025年。")
 
     def test_department_publications_survive_heading_tags_and_stop_at_projects(self):
@@ -621,6 +665,193 @@ class SchoolCompletion(unittest.TestCase):
             profile = enrich_records(self.db, kind="faculty", mode="llm", ids=[linked])
         self.assertEqual(profile["items"][0]["values"]["研究方向详述"], "关联成果涉及潮汐泥沙输运与图像分割。")
 
+    def test_faculty_deepseek_enrichment_uses_only_redacted_public_detail(self):
+        detail = "齐老师：人工智能、机器学习（含深度学习、强化学习）\n联系邮箱：test@example.com"
+        with self.db.write() as conn:
+            offline = self.teacher(conn, "offline-keywords", "秦老师", "x", 研究方向详述=detail)
+            online = self.teacher(conn, "llm-keywords", "齐老师", "x", 研究方向详述=detail)
+        result = enrich_records(self.db, ids=[offline], dry_run=False)
+        self.assertEqual(result["updated"], 0)
+
+        responses = []
+        def response(request):
+            self.assertEqual(str(request.url), "https://api.deepseek.com/chat/completions")
+            payload = json.loads(request.content)
+            self.assertEqual((payload["model"], payload["thinking"]), ("deepseek-flash", {"type": "disabled"}))
+            responses.append(json.loads(payload["messages"][1]["content"]))
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"topics": [
+                {"term": "人工智能", "evidence": "人工智能"},
+                {"term": "机器学习（含深度学习、强化学习）", "evidence": "机器学习（含深度学习、强化学习）"},
+                {"term": "计算机视觉", "evidence": "人工智能"},
+                {"term": "深度学习", "evidence": "深度学习，强化学习"},
+            ]})}}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(response))
+        with patch.dict("os.environ", {"DEEPSEEK_API_KEY": "fixture", "LLM_API_BASE": "", "LLM_API_KEY": "", "LLM_MODEL": ""}), \
+                patch("app.enrich.httpx.Client", return_value=client):
+            result = enrich_records(self.db, mode="llm", ids=[online], dry_run=False)
+        self.assertEqual(responses, [{"研究方向详述": "[已隐去]：人工智能、机器学习（含深度学习、强化学习）"}])
+        self.assertEqual(result["items"][0]["values"]["研究方向关键词"],
+                         "人工智能,机器学习（含深度学习、强化学习）")
+        self.assertNotIn("研究方向详述", result["items"][0]["values"])
+
+    def test_faculty_llm_enrichment_merges_only_missing_unlocked_fields(self):
+        linked, _, _, _, _ = self.academic_fixture()
+        faculty = records["faculty"]
+        with self.db.write() as conn:
+            original = conn.scalar(select(faculty.c["values"]).where(faculty.c.id == linked))
+            conn.execute(update(faculty).where(faculty.c.id == linked).values(
+                values=original | {"研究方向关键词": "保留的原关键词"}, locked_fields=["代表性成果"]))
+        with patch("app.enrich.LLMEnricher") as model:
+            model.return_value.enrich.return_value = {"研究方向关键词": "意外返回的新词",
+                "研究方向详述": "模型整理的泥沙输运方向", "代表性成果": "意外返回的锁定字段"}
+            output = enrich_records(self.db, mode="llm", ids=[linked], dry_run=False, overwrite=False)
+        self.assertEqual(output["updated"], 1)
+        self.assertFalse(output["conflicts"])
+        with self.db.engine.connect() as conn:
+            values = conn.scalar(select(faculty.c["values"]).where(faculty.c.id == linked))
+        self.assertEqual(values["研究方向关键词"], "保留的原关键词")
+        self.assertEqual(values["研究方向详述"], "模型整理的泥沙输运方向")
+        self.assertNotIn("代表性成果", values)
+
+    def test_faculty_collection_only_refreshes_keywords_from_live_public_detail(self):
+        run_manager = RunManager(self.db)
+        teacher_url = "https://faculty.ecnu.edu.cn/teacher.htm"
+        table = records["faculty"]
+
+        def entry(name, detail, url=teacher_url):
+            return Entry("faculty", name, {"姓名": name, "研究方向详述": detail}, url,
+                         org_id=self.units["x"], faculty_research_source=(url, detail))
+
+        def values(name):
+            with self.db.engine.connect() as conn:
+                return conn.scalar(select(table.c["values"]).where(table.c.unique_key == name))
+
+        pending = []
+
+        def collect(collector):
+            for item in pending:
+                collector.ctx.emit(item)
+
+        with patch.dict("os.environ", {"DEEPSEEK_API_KEY": "fixture"}), \
+                patch.object(COLLECTORS["ecnu_faculty"], "collect", collect), \
+                patch("app.runner.KeywordModel") as provider:
+            extract = provider.return_value.extract
+            extract.side_effect = lambda source: source
+            pending[:] = [entry("首位教师", "量子计算"), entry("外部来源", "图像分割", "https://outside.invalid/")]
+            result = run_manager.execute("ecnu_faculty")
+            self.assertEqual(result["status"], "succeeded", result)
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子计算")
+            self.assertNotIn("研究方向关键词", values("外部来源"))
+            extract.assert_called_once_with("量子计算")
+
+            pending[:] = [entry("首位教师", "量子纠缠")]
+            self.assertEqual(run_manager.execute("ecnu_faculty")["status"], "succeeded")
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
+            self.assertEqual(extract.call_count, 2)
+            with self.db.write() as conn:
+                conn.execute(update(table).where(table.c.unique_key == "首位教师").values(locked_fields=["研究方向关键词"]))
+            pending[:] = [entry("首位教师", "量子磁性")]
+            self.assertEqual(run_manager.execute("ecnu_faculty")["status"], "succeeded")
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
+            self.assertEqual(extract.call_count, 2)
+
+            with self.db.write() as conn:
+                conn.execute(update(table).where(table.c.unique_key == "首位教师").values(locked_fields=[]))
+            failure = KeywordProviderError("服务临时不可用")
+            extract.side_effect = [failure, failure, "量子密钥分配", failure, failure, failure]
+            pending[:] = [entry("首位教师", "实验量子光学"), entry("第二教师", "量子成像"),
+                          entry("后续教师", "量子密钥分配"), entry("第四教师", "量子光源"),
+                          entry("第五教师", "量子存储"), entry("第六教师", "量子测量"), entry("第七教师", "量子通信")]
+            run = run_manager.execute("ecnu_faculty")
+            self.assertEqual(run["status"], "succeeded")
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
+            self.assertEqual(values("后续教师")["研究方向关键词"], "量子密钥分配")
+            self.assertEqual(values("第七教师")["研究方向详述"], "量子通信")
+            self.assertNotIn("研究方向关键词", values("第七教师"))
+            self.assertEqual(extract.call_count, 8)
+            with self.db.engine.connect() as conn:
+                self.assertEqual(conn.exec_driver_sql(
+                    "SELECT count(*) FROM crawl_logs WHERE level='warning' AND message LIKE '%连续失败 3 次%'"
+                ).scalar_one(), 1)
+
+            pending[:] = [entry("首位教师", "半导体光子学")]
+            self.assertEqual(run_manager.execute("ecnu_faculty", dry_run=True)["status"], "succeeded")
+            self.assertEqual(run_manager.execute("ecnu_faculty", overrides={"replay_cache": True})["status"], "succeeded")
+            self.assertEqual(extract.call_count, 8)
+            self.assertEqual(values("首位教师")["研究方向关键词"], "量子纠缠")
+
+    def test_faculty_offline_enrichment_preserves_public_detail_and_fills_keywords(self):
+        linked, _, _, _, _ = self.academic_fixture()
+        faculty = records["faculty"]
+        with self.db.write() as conn:
+            original = conn.scalar(select(faculty.c["values"]).where(faculty.c.id == linked))
+            conn.execute(update(faculty).where(faculty.c.id == linked).values(
+                values=original | {"研究方向详述": "方向一：机器学习"}))
+        result = enrich_records(self.db, ids=[linked])
+        values = result["items"][0]["values"]
+        self.assertTrue(values["代表性成果"])
+        self.assertNotIn("研究方向详述", values)
+        self.assertEqual(set(values["研究方向关键词"].split(",")), {"泥沙输运", "图像分割"})
+
+    def test_faculty_works_keywords_fill_blanks_without_overwriting_or_using_weak_links(self):
+        linked, empty, locked, existing, paper = self.academic_fixture()
+        faculty = records["faculty"]
+        keywords = "研究方向关键词"
+        template = "本地关联论文涉及图像分割等主题。"
+        with self.db.write() as conn:
+            for teacher_id, fields, locks in (
+                (empty, {"研究方向详述": template}, ["备注"]),
+                (locked, {}, [keywords]),
+                (existing, {keywords: "人工原词"}, []),
+            ):
+                old = conn.scalar(select(faculty.c["values"]).where(faculty.c.id == teacher_id))
+                conn.execute(update(faculty).where(faculty.c.id == teacher_id).values(values=old | fields, locked_fields=locks))
+                conn.execute(paper_faculty.insert().values(paper_id=paper, faculty_id=teacher_id, author_name="",
+                    source_id="", author_ref="", evidence="author_id"))
+            papers = records["papers"]
+            old = conn.scalar(select(papers.c["values"]).where(papers.c.id == paper))
+            conn.execute(update(papers).where(papers.c.id == paper).values(values=old | {
+                "技术领域关键词": "泥沙输运,遥感反演,图像分割,Machine Learning,machine learning"}))
+            weak = upsert_entry(conn, None, Entry("papers", "weak", {"论文标题": "弱关联专有术语"}, ""), return_id=True)[1]
+            conn.execute(paper_faculty.insert().values(paper_id=weak, faculty_id=linked, author_name="",
+                source_id="", author_ref="", evidence="unique_school_name"))
+
+        ids = [linked, empty, locked, existing]
+        preview = {item["id"]: item["values"] for item in enrich_records(self.db, ids=ids)["items"]}
+        self.assertTrue(all(preview[id_][keywords] for id_ in (linked, empty)))
+        for id_ in (linked, empty):
+            terms = preview[id_][keywords].casefold().split(",")
+            self.assertEqual(len(terms), len(set(terms)))
+            self.assertNotIn("弱关联专有术语", terms)
+        self.assertTrue(all(keywords not in preview.get(id_, {}) for id_ in (locked, existing)))
+
+        requests = []
+        def response(request):
+            payload = json.loads(request.content)
+            self.assertEqual((payload["model"], payload["thinking"]), ("deepseek-flash", {"type": "disabled"}))
+            body = json.loads(payload["messages"][1]["content"])
+            self.assertEqual(set(body), {"关联成果"})
+            self.assertTrue(all(set(item) == {"标题", "技术领域关键词"} for item in body["关联成果"]))
+            self.assertNotIn("弱关联专有术语", str(body))
+            requests.append(body)
+            topics = [{"term": term, "evidence": term} for term in ("泥沙输运", "遥感反演", "图像分割", "未提及领域")]
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+                "message": {"content": json.dumps({"topics": topics})}}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(response))
+        config = {"DEEPSEEK_API_KEY": "fixture", "LLM_API_BASE": "", "LLM_API_KEY": "", "LLM_MODEL": ""}
+        with patch.dict("os.environ", config), patch("app.enrich.httpx.Client", return_value=client):
+            actual = enrich_records(self.db, mode="llm", ids=ids, dry_run=False)
+        self.assertEqual(len(requests), 2)
+        proposals = {item["id"]: item["values"] for item in actual["items"]}
+        for id_ in (linked, empty):
+            self.assertEqual(proposals[id_][keywords], "泥沙输运,遥感反演,图像分割")
+        self.assertIn(MODEL_WORK_KEYWORDS_NOTE, proposals[linked]["备注"])
+        self.assertNotIn("备注", proposals[empty])
+        self.assertNotIn("研究方向详述", proposals[empty])
+        self.assertTrue(all(keywords not in proposals.get(id_, {}) for id_ in (locked, existing)))
+
     def add_paper(self, title, *, abstract="可供模型核对的技术摘要", question=None, review="pending", locked=False):
         with self.db.write() as conn:
             _, record_id = upsert_entry(conn, None, Entry("papers", title, {
@@ -687,7 +918,8 @@ class SchoolCompletion(unittest.TestCase):
               TestClient(create_app(self.path)) as client):
             model.return_value.enrich.side_effect = draft
             self.assertIsNone(client.get("/api/enrich/papers/jobs/current").json())
-            self.assertEqual(client.post("/api/enrich/papers/jobs", json={"ids": [chosen]}).status_code, 202)
+            self.assertEqual(client.post("/api/enrich/papers/jobs",
+                                         json={"targets": bulk_targets(client, "papers", chosen)}).status_code, 202)
             result = self.wait_paper_task(client, lambda job: job["status"] == "succeeded")
             self.assertEqual((result["total"], result["processed"], result["updated"]), (1, 1, 1))
             response = client.post("/api/enrich/papers/jobs", json={"filtered": True, "review": "approved", "q": " 专题% "})
@@ -723,7 +955,8 @@ class SchoolCompletion(unittest.TestCase):
         app = create_app(self.path)
         with patch("app.enrich.LLMEnricher") as model, TestClient(app) as client:
             model.return_value.enrich.side_effect = draft
-            response = client.post("/api/enrich/papers/jobs", json={"ids": [first, second]})
+            targets = bulk_targets(client, "papers", first, second)
+            response = client.post("/api/enrich/papers/jobs", json={"targets": targets})
             self.assertEqual(response.status_code, 202, response.text)
             job_id = response.json()["id"]
             try:
@@ -732,12 +965,12 @@ class SchoolCompletion(unittest.TestCase):
                 self.add_paper("模型请求期间并行录入")
                 progress = fresh_client.get("/api/enrich/papers/jobs/current").json()
                 self.assertEqual((progress["id"], progress["status"], progress["processed"]), (job_id, "running", 0))
-                duplicate = fresh_client.post("/api/enrich/papers/jobs", json={"ids": [second]})
+                duplicate = fresh_client.post("/api/enrich/papers/jobs", json={"targets": targets[1:]})
                 self.assertEqual(duplicate.status_code, 409)
                 self.assertIn("已有", duplicate.json()["detail"])
                 stopped = fresh_client.post(f"/api/enrich/papers/jobs/{job_id}/stop")
                 self.assertEqual((stopped.status_code, stopped.json()["status"]), (202, "cancelling"))
-                self.assertEqual(client.post("/api/enrich/papers/jobs", json={"ids": [second]}).status_code, 409)
+                self.assertEqual(client.post("/api/enrich/papers/jobs", json={"targets": targets[1:]}).status_code, 409)
             finally:
                 release.set()
             result = self.wait_paper_task(client, lambda job: job["status"] == "cancelled")
@@ -754,7 +987,7 @@ class SchoolCompletion(unittest.TestCase):
             for scope in ({}, {"ids": []}, {"filtered": True, "ids": [record_id]}, {"ids": [-1]}):
                 self.assertEqual(client.post("/api/enrich/papers/jobs", json=scope).status_code, 422)
             model.assert_not_called()
-            response = client.post("/api/enrich/papers/jobs", json={"ids": [record_id]})
+            response = client.post("/api/enrich/papers/jobs", json={"targets": bulk_targets(client, "papers", record_id)})
             self.assertEqual(response.status_code, 422)
             self.assertIn("LLM_API_KEY", response.json()["detail"])
             self.assertIsNone(client.get("/api/enrich/papers/jobs/current").json())
@@ -776,8 +1009,8 @@ class SchoolCompletion(unittest.TestCase):
             workbook = load_workbook(BytesIO(response.content), read_only=True)
             try:
                 rows = list(workbook.active.values)
-                title_column = rows[1].index("论文标题")
-                self.assertCountEqual([row[title_column] for row in rows[2:]], [
+                title_column = rows[0].index("论文标题")
+                self.assertCountEqual([row[title_column] for row in rows[1:]], [
                     f"检验范围 待提取{i}" for i in range(5)])
             finally:
                 workbook.close()
@@ -843,8 +1076,8 @@ class SchoolCompletion(unittest.TestCase):
                         workbook = load_workbook(BytesIO(response.content), read_only=True)
                         try:
                             rows = list(workbook.active.values)
-                            title_index = rows[1].index(SPECS[kind].title)
-                            self.assertCountEqual([row[title_index] for row in rows[2:]],
+                            title_index = rows[0].index(SPECS[kind].title)
+                            self.assertCountEqual([row[title_index] for row in rows[1:]],
                                 [row["values"][SPECS[kind].title] for row in result["items"]])
                         finally:
                             workbook.close()
@@ -861,7 +1094,8 @@ class SchoolCompletion(unittest.TestCase):
             self.assertEqual(client.get("/api/units/999999/counts").status_code, 404)
             self.assertEqual(client.get("/api/records/papers", params={"unit_id": 999999}).json()["total"], 0)
             response = client.post("/api/records/papers/batch-review", json={
-                "ids": [children["papers"], outside["papers"]], "unit_id": parent, "target": "ignored",
+                "targets": bulk_targets(client, "papers", children["papers"], outside["papers"]),
+                "unit_id": parent, "target": "ignored",
             })
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json(), {"updated": 1})
@@ -928,8 +1162,8 @@ class SchoolCompletion(unittest.TestCase):
                 book = load_workbook(BytesIO(response.content), read_only=True)
                 try:
                     rows = list(book.active.values)
-                    index = rows[1].index(SPECS[kind].title)
-                    self.assertCountEqual([row[index] for row in rows[2:]], ["年份样本 2020", "年份样本 2022"])
+                    index = rows[0].index(SPECS[kind].title)
+                    self.assertCountEqual([row[index] for row in rows[1:]], ["年份样本 2020", "年份样本 2022"])
                 finally:
                     book.close()
                 approved = client.post(f"{url}/batch-review", json=filters | {"filtered": True, "target": "approved"})
@@ -1090,12 +1324,12 @@ class SchoolCompletion(unittest.TestCase):
                 self.assertEqual(truncations, 0)
                 workbook = load_workbook(BytesIO(data))
                 try:
-                    research = workbook[RESEARCH]
-                    self.assertEqual(research["G3"].value, outcomes)
-                    self.assertTrue(research["G3"].alignment.wrap_text)
-                    self.assertEqual(research["G3"].alignment.vertical, "top")
-                    self.assertEqual(research.row_dimensions[3].height, MAX_DATA_ROW_HEIGHT)
-                    self.assertEqual([research.row_dimensions[i].height for i in (1, 2)], [26, 24])
+                    research = workbook[EXCEL_SHEETS["faculty"]]
+                    self.assertEqual(research["G2"].value, outcomes)
+                    self.assertTrue(research["G2"].alignment.wrap_text)
+                    self.assertEqual(research["G2"].alignment.vertical, "top")
+                    self.assertEqual(research.row_dimensions[2].height, MAX_DATA_ROW_HEIGHT)
+                    self.assertEqual(research.row_dimensions[1].height, 24)
                     for col in "EFG":
                         self.assertGreaterEqual(research.column_dimensions[col].width, 40)
                     if kind == "all":
@@ -1142,8 +1376,8 @@ class SchoolCompletion(unittest.TestCase):
             response = client.get("/api/export/xlsx", params=args | {"kind": "faculty", "q": "刘老师"})
             workbook = load_workbook(BytesIO(response.content), read_only=True)
             try:
-                rows = list(workbook[RESEARCH].values)
-                self.assertEqual([row[rows[1].index("姓名")] for row in rows[2:]], ["刘老师"])
+                rows = list(workbook[EXCEL_SHEETS["faculty"]].values)
+                self.assertEqual([row[rows[0].index("姓名")] for row in rows[1:]], ["刘老师"])
             finally:
                 workbook.close()
             self.assertEqual(client.get("/api/records/faculty", params={"profile_state": "bare_no_outputs"})
@@ -1194,9 +1428,8 @@ class SchoolCompletion(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     book = load_workbook(BytesIO(response.content), read_only=True)
                     self.addCleanup(book.close)
-                    self.assertEqual(book.sheetnames, [spec.sheet])
-                    if spec.sheet == RESEARCH:
-                        self.assertEqual(book.active["A1"].value, spec.label)
+                    self.assertEqual(book.sheetnames, [EXCEL_SHEETS[kind]])
+                    self.assertEqual(tuple(cell.value for cell in book.active[1]), column_names(kind, include_calculated=True))
                     preview = client.post("/api/import/xlsx", files={"file": ("export.xlsx", response.content)}).json()
                     self.assertEqual(preview["errors"], [], preview)
                     self.assertEqual(preview["tables"][kind]["will_insert"], 0)
@@ -1204,7 +1437,7 @@ class SchoolCompletion(unittest.TestCase):
             response = client.get("/api/export/xlsx", params={"kind": "research"})
             with BytesIO(response.content) as stream:
                 book = load_workbook(stream)
-                self.assertEqual(book.sheetnames, [RESEARCH])
+                self.assertEqual(book.sheetnames, [EXCEL_SHEETS[kind] for kind in SCHOOL_KINDS])
                 for row in book.active:
                     for cell in row:
                         if "超长内容已截断" in str(cell.value):
@@ -1233,11 +1466,10 @@ class SchoolCompletion(unittest.TestCase):
                     self.assertEqual(response.status_code, 200, response.text[:100])
                     workbook = load_workbook(BytesIO(response.content), read_only=True)
                     try:
-                        self.assertEqual(workbook.sheetnames, [spec.sheet])
-                        rows = list(workbook[spec.sheet].values)
-                        header_index = 1 if spec.sheet == RESEARCH else 0
-                        name_column = rows[header_index].index(spec.title)
-                        self.assertCountEqual([row[name_column] for row in rows[header_index + 1:]],
+                        self.assertEqual(workbook.sheetnames, [EXCEL_SHEETS[kind]])
+                        rows = list(workbook.active.values)
+                        name_column = rows[0].index(spec.title)
+                        self.assertCountEqual([row[name_column] for row in rows[1:]],
                                               ["匹配结果甲", "匹配结果乙"])
                     finally:
                         workbook.close()

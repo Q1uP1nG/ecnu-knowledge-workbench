@@ -1,7 +1,8 @@
 import hashlib
 import os
 import re
-from contextlib import closing
+import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -9,12 +10,13 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
+from .network import GuardedClient
 from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from .db import attachments, now, records
 from .errors import Cancelled, NotFound
-from .network import NetworkBoundary, checked_addresses, host_allowed, private_networks_for
+from .network import NetworkBoundary, ReadBudget, checked_addresses, host_allowed, private_networks_for
 
 TYPES = {
     ".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -25,6 +27,36 @@ TYPES = {
 IMAGE_TYPES = frozenset(value for value in TYPES.values() if value.startswith("image/"))
 DOCUMENT_SUFFIXES = frozenset(suffix for suffix, mime in TYPES.items() if mime not in IMAGE_TYPES)
 GONE_ERRORS = {status: f"附件链接已失效（HTTP {status}）" for status in (404, 410)}
+
+
+@contextmanager
+def attachment_read_lease(db, *, timeout=30):
+    """Serialize the archive snapshot with cleanup, including other processes."""
+    from .store import Conflict
+
+    lock_path = db.path.with_name(db.path.name + ".attachments.lock")
+    deadline = time.monotonic() + timeout
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        while True:
+            lock_file.seek(0)
+            try:
+                acquire()
+                break
+            except (BlockingIOError, PermissionError, OSError) as exc:
+                if time.monotonic() >= deadline:
+                    raise Conflict("正在归档或清理原件，请等待结束后重试") from exc
+                time.sleep(0.1)
+        yield
 
 
 @dataclass(frozen=True)
@@ -148,6 +180,11 @@ def store_content(db, chunks, mime, *, html=False, expected_sha256=None):
 
 
 def register_original(db, kind, record_id, original, context, *, created_at=None):
+    with attachment_read_lease(db):
+        return _register_original(db, kind, record_id, original, context, created_at=created_at)
+
+
+def _register_original(db, kind, record_id, original, context, *, created_at=None):
     url = original.url
     path = unquote(urlsplit(url).path)
     filename = clean_filename(original.filename or path or "原件")
@@ -235,7 +272,7 @@ def fetch_original(db, original, filename, context, *, expected_sha256=None):
         hosts = config["park_hosts"] if context.source_id == "ecnu_science_park" else config["paper_hosts"]
     if original.expected_sha256 and expected_sha256 == original.expected_sha256:
         hosts = [*hosts, urlsplit(original.url).hostname]
-    with httpx.Client(timeout=http["timeout_seconds"], trust_env=False,
+    with GuardedClient(timeout=http["timeout_seconds"], trust_env=False,
                        limits=httpx.Limits(max_keepalive_connections=0),
                       headers={"User-Agent": http["user_agent"], "Accept-Encoding": "identity"}) as client:
         for attempt in range(3):
@@ -249,12 +286,13 @@ def fetch_original(db, original, filename, context, *, expected_sha256=None):
                 context.wait(max(retry_after, http["backoff_seconds"] * 2 ** attempt))
 
 
-def open_original_response(client, url, target, private_networks):
+def open_original_response(client, url, target, private_networks, budget=None, idle=18):
     host = target.hostname
     port = target.port or (443 if target.scheme == "https" else 80)
     error = httpx.ConnectError("附件下载域名未返回可用地址")
     try:
-        safe_addresses = checked_addresses(host, port, private_networks)
+        safe_addresses = (budget.blocking(lambda: checked_addresses(host, port, private_networks), host=host) if budget else
+                          checked_addresses(host, port, private_networks))
     except NetworkBoundary as exc:
         raise LinkOnly(str(exc)) from None
     for address in safe_addresses:
@@ -262,27 +300,39 @@ def open_original_response(client, url, target, private_networks):
         request = client.build_request("GET", httpx.URL(url).copy_with(host=str(address)),
                                        headers={"Host": target.netloc},
                                        extensions={"sni_hostname": host} if target.scheme == "https" else {})
+        if budget is not None:
+            request.extensions["timeout"] = budget.timeout(idle)
         try:
-            return client.send(request, stream=True)
+            return budget.send(client, request) if budget is not None else client.send(request, stream=True)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             error = exc
     raise error
 
 
-def fetch_original_attempt(client, db, original, filename, context, hosts, expected_sha256):
+def fetch_original_attempt(client, db, original, filename, context, hosts, expected_sha256=None):
     url = original.url
     config = db.config["attachments"]
+    idle = db.config["http"]["timeout_seconds"]
+    budget = ReadBudget(config.get("total_timeout_seconds", idle * 6), config["max_bytes"],
+                        getattr(context, "check_cancelled", None))
     for _ in range(5):
         target = urlsplit(url)
         host = target.hostname or ""
-        if (target.scheme not in {"http", "https"} or target.username is not None or target.port == 0 or
+        try:
+            port = target.port
+        except ValueError as exc:
+            raise LinkOnly("下载端口无效") from exc
+        if (target.scheme not in {"http", "https"} or target.username is not None or
+                port not in (None, 443 if target.scheme == "https" else 80) or
                 not host_allowed(host, hosts)):
             raise LinkOnly("下载地址不在该来源的自动归档域名范围内")
         networks = private_networks_for(host, config)
         context.asset_wait()
-        with closing(open_original_response(client, url, target, networks)) as response:
+        with closing(open_original_response(client, url, target, networks, budget, idle)) as response:
             if response.is_redirect and response.headers.get("location"):
                 url = urljoin(url, response.headers["location"])
+                if target.scheme == "https" and urlsplit(url).scheme != "https":
+                    raise LinkOnly("不允许降级下载")
                 continue
             if response.status_code in {408, 429} or 500 <= response.status_code < 600:
                 raise RetryableOriginal(response)
@@ -307,7 +357,7 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
             if expected != mime:
                 name = Path(filename).stem if expected else filename
                 filename = clean_filename(name + extension)
-            return store_content(db, response.iter_bytes(), mime, expected_sha256=expected_sha256), filename
+            return store_content(db, budget.chunks(response), mime, expected_sha256=expected_sha256), filename
     raise ValueError("附件重定向次数过多")
 
 
@@ -323,6 +373,12 @@ def upload_original(db, kind, record_id, upload, expected_updated_at=None):
     mime = TYPES.get(Path(filename).suffix.lower())
     if mime is None:
         raise ValueError("支持 PDF、Word、Excel、ZIP、7z、PNG、JPEG、GIF 和 WebP")
+    with attachment_read_lease(db):
+        meta = store_content(db, iter(lambda: upload.file.read(65536), b""), mime)
+        return _save_upload(db, kind, record_id, filename, meta, expected_updated_at)
+
+
+def _save_upload(db, kind, record_id, filename, meta, expected_updated_at):
     table = records[kind]
     with db.write() as conn:
         row = conn.execute(select(table.c["values"], table.c.locked_fields, table.c.updated_at)
@@ -332,7 +388,6 @@ def upload_original(db, kind, record_id, upload, expected_updated_at=None):
         if expected_updated_at and row.updated_at != expected_updated_at:
             from .store import Conflict
             raise Conflict("记录已有更新，请重新打开后上传")
-        meta = store_content(db, iter(lambda: upload.file.read(65536), b""), mime)
         identity = f"manual:{meta['sha256']}"
         if conn.scalar(select(attachments.c.id).where(
                 attachments.c.kind == kind, attachments.c.record_id == record_id,

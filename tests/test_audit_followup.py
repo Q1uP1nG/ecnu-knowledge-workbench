@@ -117,7 +117,10 @@ class AuditFollowup(TestCase):
 
     def test_web_collection_records_refresh_separately(self):
         app = create_app(self.path)
-        with patch.object(OpenAlexCollector, "collect", lambda collector: None), TestClient(app) as client:
+        def collect(collector):
+            collector.ctx.emit(Entry("papers", "fixture:new", {"论文标题": "采集回归"}, ""))
+
+        with patch.object(OpenAlexCollector, "collect", collect), TestClient(app) as client:
             run = client.post(f"/api/sources/{PAPERS}/run", json={})
             self.assertEqual(run.status_code, 202)
             deadline = time.monotonic() + 5

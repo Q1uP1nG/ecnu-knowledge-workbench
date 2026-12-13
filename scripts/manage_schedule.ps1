@@ -5,7 +5,7 @@ param(
     [ValidateSet('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')]
     [string]$WeeklyDay = 'Sunday',
     [ValidatePattern('^(?:[01]\d|2[0-3]):[0-5]\d$')][string]$WeeklyAt = '04:30',
-    [ValidateRange(0, 3650)][int]$SkipRecentDays = 7,
+    [ValidateRange(0, 3650)][int]$SkipRecentDays,
     [ValidateRange(0, 10000)][int]$WeeklyTeachersPerUnit = 0,
     [ValidateSet('Default', 'On', 'Off')][string]$Attachments = 'Default',
     [switch]$DailyOnly,
@@ -17,9 +17,10 @@ $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $runner = Join-Path $PSScriptRoot 'run_scheduled.ps1'
 $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$common = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -SkipRecentDays {1} -Attachments {2}' -f (
-    $runner, $SkipRecentDays, $Attachments
+$common = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Attachments {1}' -f (
+    $runner, $Attachments
 )
+if ($PSBoundParameters.ContainsKey('SkipRecentDays')) { $common += " -SkipRecentDays $SkipRecentDays" }
 $plans = @(
     [pscustomobject]@{
         name = 'ECNUWorkbench-Daily'

@@ -50,7 +50,7 @@ export default {
     anyRunning() {
       return this.startingSources.length > 0 ||
         this.sources.some(source => source.running) ||
-        (this.dashboard.recent || []).some(run => run.status === "running");
+        (!this.sourcesReady && (this.dashboard.recent || []).some(run => run.status === "running"));
     },
   },
   methods: {
@@ -107,7 +107,7 @@ export default {
           } else if (this.activeRun) await this.loadLogs(this.activeRun);
           else await this.selectLatestRun();
         }
-      } catch (err) { this.error = err.message; }
+      } catch (err) { if (this.page === "sources") this.error = err.message; }
       finally { this.polling = false; }
     },
     openPlanEditor(source) {
