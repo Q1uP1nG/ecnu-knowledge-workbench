@@ -1013,6 +1013,28 @@ class FullLibrary(unittest.TestCase):
         self.assertIn("量子化学计算方法研究项目。", works)
         self.assertNotIn("团队学生名单", works)
 
+    def test_faculty_mixed_cv_inside_results(self):
+        collector = self.collector(FacultyCollector, FACULTY)
+        page = BeautifulSoup("""
+            <main><h3>研究方向</h3><p>王一 ：男‚理学博士、教授、博士生导师。</p>
+            <h3>学术成果</h3><div><p>主要研究经历：研究森林生态。</p>
+            <p>隶属单位：生态学院</p><p>所属学会：中国生态学会。</p>
+            <p>主要论文、论著、发明：发表论文多篇。</p><p>1. 生态研究，2020。</p>
+            <p>承担的主要课程：生态学。</p><p>业余写作爱好：诗歌。</p>
+            <p>通讯地址及联系方式</p><p>通讯地址：东川路</p><p>联系电话：123</p></div></main>
+        """, "lxml")
+        research, results = collector.section_values(page.main)
+        self.assertEqual(research, "研究森林生态。")
+        self.assertEqual(results, "发表论文多篇。\n1. 生态研究，2020。")
+        page.p.string = "植物生理与分子生态学。"
+        self.assertEqual(collector.section_values(page.main), (page.p.string, results))
+        page.main.div.clear()
+        page.main.div.append(BeautifulSoup("<p>研究经历：一本书的标题。</p>", "html.parser"))
+        self.assertEqual(collector.section_values(page.main)[1], "研究经历：一本书的标题。")
+        page.main.div.append(BeautifulSoup(
+            "<p>通讯地址及联系方式</p><p>上海市东川路 500 号</p><p>test@example.org</p>", "html.parser"))
+        self.assertEqual(collector.section_values(page.main)[1], "研究经历：一本书的标题。")
+
     def test_company_intro_cleaning(self):
         c = self.collector(ScienceParkCollector, PARK)
         s = BeautifulSoup("<p>本次培训活动由园区企业测试仪器有限公司协办。</p><p>课程学习面向园区企业。</p>", "lxml")

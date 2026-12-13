@@ -200,6 +200,21 @@ $env:LENS_API_TOKEN = [PSCredential]::new('lens', $token).GetNetworkCredential()
 
 OpenAlex 历史采集可逐年指定，如 `run --source ecnu_openalex_papers --sync-strategy publication --publication-year 2023 --max-papers 200`。指定年份与日常发表窗口分开保存游标。
 
+### 教师主页栏目修复
+
+采集时由 `app/collectors/faculty.py` 定位网页栏目，`app/faculty_sections.py` 按段落辨别研究方向、成果、履历、课程、招生与联系方式。明确的后续栏目可恢复提取。研究方向和成果均保留来源文字，不调用外部模型。列表按原文保存，不等同于论文入库或教师署名确认。
+
+历史修复使用 `scripts/repair_faculty_sections.py`，默认离线只读预检。可用 `--db` 指定其他数据库。脚本按当前入库文本筛选候选，只对候选读取本地 HTML 原件。跳过人工锁定、非待审核、缺少原件证据、会清空字段或再次运行仍有变化的记录。报告中的 `skipped` 是被拦截的候选，未命中规则的记录仍可能需要抽查。
+
+```powershell
+$plan = .\.venv\Scripts\python.exe -B scripts/repair_faculty_sections.py | ConvertFrom-Json
+$plan | ConvertTo-Json -Depth 4
+# 核对字段与编号后，用同一次预览产生的版本提交
+.\.venv\Scripts\python.exe -B scripts/repair_faculty_sections.py --apply $plan.token
+```
+
+提交前生成 SQLite 备份。写入事务内再次校验记录版本、审核状态、锁和原件摘要，发生冲突则整批回滚。变更研究方向时保留现有关键词，把未锁定的关键词标记为待更新。整批变更只请求一次科研关联刷新，服务运行时可通过 `/api/research-refresh` 查询进度。
+
 ## 教师主页成果补采预检
 
 对第二轮的 full.csv，可运行 `python -m scripts.faculty_cn_preview full.csv verified.sqlite3 queue.csv`。脚本只读打开数据库，将未命中引文按题名、刊名、年、期合并，输出带原文的人工核对表。署名仅按引文中的明确作者提取，空缺不自动填入主页教师。该脚本全程离线。联网定位《地理学报》由 `collect_faculty_publications.py` 和 `faculty_cn_batch.py` 提供。

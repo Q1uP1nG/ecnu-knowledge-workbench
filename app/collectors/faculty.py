@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from ..attachments import Original
 from ..db import digest, faculty_keyword_states, faculty_profile_checks, logs, now, org, records, runs, snapshots, tombstones
 from ..errors import Cancelled
+from ..faculty_sections import bibliography_tail, classify_sections, heading
 from ..store import FACULTY_DETAIL_FIELDS, Entry, Unit, append_notes, descendants, norm, sync_units, units
 from .base import BaseCollector, FetchError, clean, link, preferred, public_url, text_of
 
@@ -311,6 +312,23 @@ def subsection_text(nodes, *, research):
         if text not in seen:
             seen.add(text)
             parts.append(text)
+    return parts
+
+
+def panel_text(blocks, *, research):
+    """Handle nonstandard panels without widening extraction beyond the panel."""
+    parts = subsection_text(blocks, research=research)
+    if not parts:
+        lines = list(dict.fromkeys(filter(None, map(text_of, blocks))))
+        if not lines:
+            return []
+        if research and RECRUITMENT_LINE.match(lines[0]):
+            return classify_sections("\n".join(lines), "").research.splitlines()
+        if not research:
+            if lines[0].casefold().strip(":： ") in {"news", "新闻", "新闻动态"}:
+                return bibliography_tail(lines)
+            if heading(lines[0])[0] == "profile":
+                return classify_sections("", "\n".join(lines)).results.splitlines()
     return parts
 
 
@@ -790,7 +808,7 @@ class FacultyCollector(BaseCollector):
             seen.add(key)
             name, fields = options[0]
             title, email = RANK.search(fields["职称"]), EMAIL.search(fields["联系邮箱"])
-            research = fields["研究方向详述"].strip("—-")
+            research = classify_sections(fields["研究方向详述"].strip("—-"), "").research
             values = {"姓名": name, "所属学院/系": unit["name"], "职称": title.group() if title else None,
                       "研究方向详述": research, "联系邮箱": email.group() if email else None}
             if any(values.get(field) for field in FACULTY_DETAIL_FIELDS):
@@ -1401,29 +1419,42 @@ class FacultyCollector(BaseCollector):
         } | ({"备注": title_note} if title_note else {})
 
     def section_values(self, body):
-        research, results = "", ""
+        research, results, hint = "", "", ""
         for node in body.select(self.selectors["research_head"]):
             label = text_of(node)
             is_research, is_results = bool(RESEARCH.search(label)), bool(RESULTS.search(label))
             if len(label) > 30 or not (is_research or is_results):
                 continue
             blocks = []
-            for sibling in node.next_siblings:
+            # Bilingual section headers contain a subtitle, not the field value.
+            header = node.find_parent("header")
+            anchor = header if header and header.parent.name == "section" else node
+            for sibling in anchor.next_siblings:
                 if not getattr(sibling, "name", None):
                     continue
                 if sibling.name in {"h1", "h2", "h3", "h4", "h5", "h6"} or set(sibling.get("class", [])) & {"tit", "title", "col_title"}:
                     break
-                blocks.extend(sibling.select("li, p") or [sibling])
+                children = "li, p, h3, h4" if anchor is not node else "li, p"
+                blocks.extend(sibling.select(children) or [sibling])
             if not any(text_of(block) for block in blocks) and node.parent:
                 adjacent = node.parent.find_next_sibling()
                 if adjacent and len(text_of(adjacent)) > len(label):
                     blocks = adjacent.select("li, p") or [adjacent]
-            parts = subsection_text(blocks, research=is_research)
+                    if is_research and not research:
+                        for block in adjacent.select("h1, h2, h3, h4, h5, h6"):
+                            match = re.fullmatch(r"(?:主要)?研究(?:方向|领域|兴趣)\s*(?:为|是|[:：])\s*(.+)", text_of(block))
+                            if match:
+                                hint = match[1].strip(" 。")
+                                break
+            parts = panel_text(blocks, research=is_research)
             if parts and is_research and not research:
                 research = "\n".join(parts)
             if parts and is_results and not results:
-                entries = [part for part in dict.fromkeys(parts) if not re.fullmatch(r"[\u3400-\u9fff]{2,12}[：:]?", part)]
+                entries = [part for part in dict.fromkeys(parts)
+                           if part in {"通讯地址及联系方式", "通信地址及联系方式"}
+                           or not re.fullmatch(r"[\u3400-\u9fff]{2,12}[：:]?", part)]
                 results = "\n".join(entries)
+        research = research or hint
         if not research or not results:
             extra_research, extra_results = expanded_sections(body, want_research=not research, want_results=not results)
             research, results = research or extra_research, results or extra_results
@@ -1434,4 +1465,5 @@ class FacultyCollector(BaseCollector):
                 if match:
                     research = match.group(1)
                     break
-        return research, results
+        sections = classify_sections(research or hint, results, topic_hint=hint)
+        return sections.research, sections.results
