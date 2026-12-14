@@ -458,6 +458,25 @@ class PolicySources(TestCase):
                 entries = list(self.collector.entries(url, raw, "2026-12-01"))
                 self.assertFalse(any(row.values["政策类型"] == "创业创新活动" for row in entries))
 
+    def test_training_recap_and_next_session_are_distinct(self):
+        url = "https://kjy.ecnu.edu.cn/1f/b4/c46020a794548/page.htm"
+        raw = ('<meta charset="utf-8"><h1>科技园举办年末财税风险防控专题培训</h1><article>'
+               '<p>为帮助创业企业了解财税政策，科技园主办的年末财税风险防控与实操精讲成功举办。</p>')
+        self.assertEqual(list(self.collector.entries(url, (raw + "</article>").encode(), "2026-11-19")), [])
+        notice = raw + "<p>下一期开始报名，欢迎创业者参与。</p></article>"
+        entry, = self.collector.entries(url, notice.encode(), "2026-11-19")
+        self.assertEqual(entry.values["政策类型"], "创业创新活动")
+
+    def test_course_project_solicitation_uses_submission_deadline(self):
+        url = "https://rsj.sh.gov.cn/trsrc_17739/20250820/t0035_1434982.html"
+        raw = ('<meta charset="utf-8"><h1>关于征集2025年专业技术人员能力提升项目公需科目课程和专业科目课程的通知</h1>'
+               '<article><p>专业科目课程包括科技创新等领域，课程开发项目资助不超过10万元。</p>'
+               '<p>可推荐2025年1月1日以来已开发的课程，并于9月15日前报送选题征集表（见附件1）。</p></article>')
+        entry, = self.collector.entries(url, raw.encode(), "2025-08-18")
+        self.assertNotEqual(entry.values["政策类型"], "创业创新活动")
+        self.assertEqual(entry.values["申报截止时间"], "2025-09-15")
+        self.assertIn("报送选题征集表", entry.policy_evidence["申报截止时间"]["原句"])
+
     def test_wechat_learning_uses_explicit_registration_and_preserves_the_original(self):
         url = "https://mp.weixin.qq.com/s/venture-class"
         title = "创业扶持政策宣讲会暨实战课程报名"

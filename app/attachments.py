@@ -128,17 +128,17 @@ def check_signature(mime, prefix):
     return prefix.startswith((b"PK\x03\x04", b"PK\x05\x06"))
 
 
-def archive_matches(path, expected_sha256):
-    if path is None:
+def archive_matches(path, stored_sha256, expected_sha256=None):
+    if path is None or (expected_sha256 and stored_sha256 != expected_sha256):
         return False
-    if not expected_sha256:
+    if not stored_sha256:
         return True
     try:
         digest = hashlib.sha256()
         with path.open("rb") as file:
             for chunk in iter(lambda: file.read(1024 * 1024), b""):
                 digest.update(chunk)
-        return digest.hexdigest() == expected_sha256
+        return digest.hexdigest() == stored_sha256
     except OSError:
         return False
 
@@ -172,7 +172,7 @@ def store_content(db, chunks, mime, *, html=False, expected_sha256=None):
         relative = f"blobs/{digest[:2]}/{digest}"
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists() or (expected_sha256 and not archive_matches(target, expected_sha256)):
+        if not archive_matches(target, digest):
             os.replace(temp_path, target)
         return dict(relative_path=relative, size_bytes=size, sha256=digest, mime_type=mime, fetched_at=now())
     finally:
@@ -214,9 +214,14 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
                 and row["fetch_status"] == "failed" and row["error_message"] in GONE_ERRORS.values()
                 and (row["fetched_at"] or "") > (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()):
             return
-    if (original.content is None and row["fetch_status"] in {"manual", "downloaded"}
-            and (not expected_sha256 or row["sha256"] == expected_sha256)
-            and archive_matches(original_path(db, row["relative_path"]), expected_sha256)):
+
+    def usable_copy(item):
+        if item["fetch_status"] not in {"manual", "downloaded"}:
+            return False
+        digest = item["sha256"] if kind == "policies" or expected_sha256 else None
+        return archive_matches(original_path(db, item["relative_path"]), digest, expected_sha256)
+
+    if original.content is None and usable_copy(row):
         return
     try:
         if original.content is not None:
@@ -240,10 +245,8 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
         if updated["fetch_status"] != "downloaded":
             # A failed refresh (including a concurrent one) must keep the last usable copy exportable.
             current = conn.execute(select(attachments.c.relative_path, attachments.c.fetch_status, attachments.c.sha256)
-                                   .where(attachments.c.id == row["id"])).one_or_none()
-            if (current and current.fetch_status in {"manual", "downloaded"}
-                    and (not expected_sha256 or current.sha256 == expected_sha256)
-                    and archive_matches(original_path(db, current.relative_path), expected_sha256)):
+                                   .where(attachments.c.id == row["id"])).mappings().one_or_none()
+            if current and usable_copy(current):
                 updated = {"error_message": f"本次刷新未成功，保留上次归档。{updated['error_message']}"}
         saved = conn.execute(update(attachments).where(attachments.c.id == row["id"],
             attachments.c.kind == kind, attachments.c.record_id == record_id, attachments.c.identity == identity,

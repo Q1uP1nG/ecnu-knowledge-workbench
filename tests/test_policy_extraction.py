@@ -28,6 +28,50 @@ class PolicyExtraction(unittest.TestCase):
         with patch("app.collectors.policies.local_date", return_value=today):
             return list(self.collector.entries("https://kjy.ecnu.edu.cn/test/page.htm", raw, ""))
 
+    def test_parallel_tracks_show_both_windows_and_last_closing_day(self):
+        body = ("<p>1. 科技创新专项：报名截止时间延长至2026年9月14日；</p>"
+                "<p>2. 消费创新专项：报名截止时间延长至2026年10月8日。</p>"
+                "<p>中国青年创青春大赛组委会</p><p>2026年8月28日</p>")
+        entry, = self.entries("第十三届中国青年创青春大赛延长报名时间公告", body, "2026-09-20", "2026-08-28")
+        self.assertEqual(entry.values["申报截止时间"], "2026-10-08")
+        self.assertEqual(entry.values["政策有效性"], "有效")
+        self.assertEqual(entry.values["发布部门"], "中国青年创青春大赛组委会")
+        for track in ("科技创新专项", "消费创新专项"):
+            self.assertIn(track, entry.values["政策摘要"])
+            self.assertIn(track, entry.policy_evidence["申报截止时间"]["原句"])
+        self.assertEqual(cutoff(["网上报名截止时间为2026年9月14日。", "纸质报名截止时间为2026年10月8日。"],
+                                "2026-08-28"), "2026-09-14")
+
+    def test_parallel_tracks_in_one_paragraph(self):
+        body = "<p>1. 科技创新专项：报名截止时间延长至2026年9月14日； 2. 消费创新专项：报名截止时间延长至2026年10月8日。</p>"
+        entry, = self.entries("创青春大赛延长报名时间公告", body, "2026-09-20", "2026-08-28")
+        self.assertEqual(entry.values["申报截止时间"], "2026-10-08")
+        self.assertEqual(entry.values["政策有效性"], "有效")
+        for track in ("科技创新专项", "消费创新专项"):
+            self.assertEqual(entry.values["政策摘要"].count(track), 1)
+            self.assertIn(track, entry.policy_evidence["申报截止时间"]["原句"])
+
+    def test_deadline_evidence_keeps_title_context_and_split_date(self):
+        for body, expected in (
+            ("<p>项目网上填报起始时间为2026年11月11日，截止时间（含申报单位网上审核提交）为2026年11月30日。</p>", "网上填报"),
+            ("<p>截止时间</p><p>2026年11月30日</p>", "截止时间\n2026年11月30日"),
+            ("<p>在线填报时间为即日起至2026年11月30日。</p>", "在线填报"),
+        ):
+            entry, = self.entries("关于发布创新项目申报指南的通知", body)
+            self.assertEqual(entry.values["申报截止时间"], "2026-11-30")
+            self.assertIn(expected, entry.policy_evidence["申报截止时间"]["原句"])
+
+    def test_contest_summary_does_not_repeat_awards_under_requirements(self):
+        intro = "参赛企业应当在本市依法登记注册，并具备独立法人资格和良好的信用记录。"
+        body = ("<p>参赛条件</p><p>" + intro + "</p><p>奖励措施</p><p>一等奖给予5万元奖金。</p>"
+                "<p>二等奖给予3万元奖金。</p><p>另提供为期一年的创业指导和融资对接。</p>")
+        entry, = self.entries("创新创业大赛报名通知", body)
+        summary = entry.values["政策摘要"]
+        for fragment in (intro, "一等奖给予5万元奖金", "二等奖给予3万元奖金", "融资对接", "赛事奖励与扶持"):
+            self.assertEqual(summary.count(fragment), 1, summary)
+        self.assertEqual(extract_fund_tags(["奖励内容：奖金10000元", "奖金10000元", "企业组奖金10000元"]),
+                         "奖励内容：奖金10000元；企业组奖金10000元")
+
     def test_unknown_dates_do_not_mean_valid_or_invent_year_end(self):
         for title in ("2025年度项目申报通知", "创业扶持政策"):
             with self.subTest(title=title):
@@ -231,6 +275,21 @@ class PolicyExtraction(unittest.TestCase):
         self.assertTrue(self.entries("关于公布2026年创新创业资助项目的通知",
                                      "<p>现向本市科技企业征集项目，申报截止时间为2026年12月20日。</p>"))
 
+    def test_base_designation_is_not_a_new_call_for_applications(self):
+        title = "关于设立第七批上海市专业技术人员继续教育基地的通知"
+        body = "<p>经专家评议，决定在相关单位设立第七批上海市专业技术人员继续教育基地。</p>"
+        self.assertFalse(self.entries(title, body))
+        self.assertTrue(self.entries(title, body + "<p>现开展下一批基地申报，申报截止时间为2026年12月21日。</p>"))
+
+    def test_contest_prize_pool_is_described_separately_from_individual_awards(self):
+        entry, = self.entries("全国颠覆性技术创新大赛报名通知",
+                              "<p>机器人锦标赛决赛奖金总额100万元。一等奖1名，奖金30万元；二等奖2名，奖金20万元/名。</p>")
+        self.assertIn("奖金总额100万元", entry.values["政策摘要"])
+        self.assertEqual(entry.values["资助金额/力度"], "一等奖1名，奖金30万元；二等奖2名，奖金20万元/名")
+        self.assertNotIn("100万元", entry.policy_evidence["资助金额/力度"]["原句"])
+        self.assertFalse(extract_fund_tags(["汽车锦标赛设置奖金池总额100万元，落地项目另获得等额奖金。"]))
+        self.assertIn("40万元", extract_fund_tags(["每家企业每年奖励总额为40万元。"]))
+
     def test_funding_omits_historical_totals_and_prize_pool(self):
         lines = [
             "大赛至今已举办四届，为获奖团队兑现科研奖励经费超过3000万元。",
@@ -335,6 +394,35 @@ class PolicyExtraction(unittest.TestCase):
                 self.assertFalse(row.values["申报截止时间"])
                 self.assertEqual(row.values["政策有效性"], expected)
 
+    def test_extension_notice_supersedes_its_attached_original_and_cites_the_extension(self):
+        title = "关于延长《上海市科技计划项目管理办法》有效期的通知"
+        extension = "经评估，《上海市科技计划项目管理办法》（沪科规〔2024〕4号）继续施行，有效期延长至2028年6月30日。"
+        old = "第二十五条 本办法自2024年7月1日起施行，有效期至2026年6月30日。"
+        for today, expected in (("2026-12-14", "有效"), ("2028-06-30", "有效"), ("2028-07-01", "结束")):
+            for lines in ((extension,), (extension, old), (old, extension)):
+                with self.subTest(today=today, lines=lines):
+                    entry, = self.entries(title, "".join(f"<p>{line}</p>" for line in lines), today, "2026-06-24")
+                    self.assertEqual(entry.values["政策有效性"], expected)
+                    self.assertEqual(entry.policy_evidence["政策有效性"]["原句"], extension)
+                    self.assertFalse(entry.values["申报截止时间"])
+        other = "经评估，《上海市其他项目管理办法》继续施行，有效期延长至2027年6月30日。"
+        entry, = self.entries(title, f"<p>{other}</p><p>{extension}</p>", "2027-07-01", "2026-06-24")
+        self.assertEqual(entry.values["政策有效性"], "有效")
+        self.assertEqual(entry.policy_evidence["政策有效性"]["原句"], extension)
+        entry, = self.entries("项目申报通知", "<p>经评估，项目合同继续履行，有效期延长至2028年6月30日。</p>")
+        self.assertIsNone(entry.values["政策有效性"])
+
+    def test_implementation_and_action_plan_validity(self):
+        for clause, expected in (
+            ("本行动方案自发布之日起实施，有效期至2028年12月31日。", "有效"),
+            ("3、本实施办法自2023年11月15日起开始实施。文件有效期至2026年11月14日。", "结束"),
+            ("1、起止时间</p><p>2023年7月10日至2024年6月30日。", "结束"),
+        ):
+            entry, = self.entries("关于印发实施办法的通知", f"<p>{clause}</p>", published="2023-06-01")
+            self.assertEqual(entry.values["政策有效性"], expected)
+            self.assertIn("政策有效性", entry.policy_evidence)
+            self.assertFalse(entry.values["申报截止时间"])
+
     def test_effective_duration_uses_the_last_day_before_anniversary(self):
         row, = self.entries("项目管理办法", "<p>本办法自2025年1月1日起施行，有效期2年。</p>",
                             today="2027-01-01")
@@ -355,6 +443,9 @@ class PolicyExtraction(unittest.TestCase):
                 self.assertEqual(row.values["政策有效性"], expected)
 
     def test_long_term_acceptance_and_policy_effect_are_separate(self):
+        entry, = self.entries("扶持政策申报通知", "<p>本政策长期有效。本批申报截止时间为2026年11月20日。</p>")
+        self.assertEqual(entry.values["政策有效性"], "有效")
+        self.assertEqual(entry.values["申报截止时间"], "2026-11-20")
         for body, deadline in (("申报长期受理。", "长期"), ("本办法长期有效。", "")):
             with self.subTest(body=body):
                 row, = self.entries("创业扶持政策", f"<p>{body}</p>")

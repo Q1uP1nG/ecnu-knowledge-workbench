@@ -14,7 +14,6 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import distinct, func, insert, select, update
-from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.formparsers import MultiPartException
@@ -50,20 +49,20 @@ ATTACHMENT_UPLOAD = re.compile(r"/api/records/[^/]+/[^/]+/attachments/?")
 logger = logging.getLogger(__name__)
 
 
-def delete_bundle(path):
+def delete_export(path):
     try:
         path.unlink(missing_ok=True)
     except PermissionError:
-        logger.warning("临时 ZIP 仍被占用，无法删除 %s", path.name)
+        logger.warning("临时导出文件仍被占用，无法删除 %s", path.name)
 
 
-class BundleDownload(StreamingResponse):
-    def __init__(self, path, headers):
+class ExportDownload(StreamingResponse):
+    def __init__(self, path, headers, media_type):
         self.path = path
-        super().__init__(self.read_zip(), media_type="application/zip",
+        super().__init__(self.read_file(), media_type=media_type,
                          headers=headers | {"Content-Length": str(path.stat().st_size)})
 
-    async def read_zip(self):
+    async def read_file(self):
         with self.path.open("rb") as stream:
             while chunk := await run_in_threadpool(stream.read, 1024 * 1024):
                 yield chunk
@@ -73,7 +72,7 @@ class BundleDownload(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self.body_iterator.aclose()
-            delete_bundle(self.path)
+            delete_export(self.path)
 
 
 class UploadBodyLimit:
@@ -542,7 +541,11 @@ def create_app(db_path=None):
     def edit_record(kind: str, form: RecordForm, record_id: int | None = None):
         ensure_kind(kind)
         ensure_url(form.source_url)
-        return record_view(kind, save_record(app.state.db, kind, record_id, form))
+        row = save_record(app.state.db, kind, record_id, form)
+        if kind == "policies" and row["source_id"] == "shanghai_policies":
+            with app.state.db.engine.connect() as conn:
+                return record_view(kind, row, db=app.state.db, conn=conn)
+        return record_view(kind, row)
 
     @app.get("/api/records/{kind}/{record_id}")
     def record_detail(kind: str, record_id: int):
@@ -559,7 +562,7 @@ def create_app(db_path=None):
                 raise NotFound("记录不存在")
             if kind == "patents":
                 return patent_detail(conn, row)
-            return unit_links(conn, [dict(row)])[0] if kind == "papers" else record_view(kind, row)
+            return unit_links(conn, [dict(row)])[0] if kind == "papers" else record_view(kind, row, db=app.state.db, conn=conn)
 
     @app.get("/api/records/{kind}/{record_id}/related")
     def record_relations(kind: str, record_id: int, limit: int = Query(10, ge=1, le=100),
@@ -745,7 +748,7 @@ def create_app(db_path=None):
 
         if prepare:
             return app.state.prepared_exports.register(path, filename, "application/zip", count)
-        return BundleDownload(path, attachment(filename) | {"X-Truncated-Records": str(count)})
+        return ExportDownload(path, attachment(filename) | {"X-Truncated-Records": str(count)}, "application/zip")
 
     @app.post("/api/export/bundle/prepare")
     def prepare_bundle(review: str | None = None, strict: bool = False, scope: str = "all", include_originals: bool = True):
@@ -778,17 +781,8 @@ def create_app(db_path=None):
     @app.get("/api/export/download/{token}")
     def prepared_download(token: str):
         path, filename, media_type, truncated = app.state.prepared_exports.take(token)
-        def chunks():
-            try:
-                with path.open("rb") as stream:
-                    yield from iter(lambda: stream.read(1024 * 1024), b"")
-            finally:
-                path.unlink(missing_ok=True)
-
-        return StreamingResponse(chunks(), media_type=media_type, headers=attachment(filename) | {
-            "Cache-Control": "no-store", "Content-Length": str(path.stat().st_size),
-            "X-Truncated-Records": str(truncated)},
-            background=BackgroundTask(path.unlink, missing_ok=True))
+        return ExportDownload(path, attachment(filename) | {
+            "Cache-Control": "no-store", "X-Truncated-Records": str(truncated)}, media_type)
 
     @app.post("/api/demo/seed")
     def seed_example(form: dict):

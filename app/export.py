@@ -3,14 +3,15 @@ import json
 import re
 from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
+from functools import cache
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
-from tempfile import NamedTemporaryFile, SpooledTemporaryFile, TemporaryDirectory, gettempdir
+from tempfile import SpooledTemporaryFile, TemporaryDirectory, gettempdir
 from threading import Lock
 from time import monotonic, time
 from uuid import uuid4
 from urllib.parse import quote
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
@@ -22,17 +23,18 @@ from openpyxl.worksheet.hyperlink import Hyperlink
 from sqlalchemy import func, select
 
 from . import store
-from .policy_identity import wechat_article_url, wechat_non_policy
+from .policy_identity import is_base_designation, is_learning_recap, wechat_article_url, wechat_non_policy
 from .attachments import attachment_read_lease, archive_matches, clean_filename, original_path
 from .db import attachments, org, paper_org, records, sources
 from .errors import NotFound
 from .schema import (AMOUNTS, APPLICATION_STATUS, POLICY_CALCULATED, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, PATENT_NUMBER_FIELDS,
-                     POLICY, RESEARCH, SERVICE, SPECS)
+                     LEARNING_ACTIVITY, POLICY, RESEARCH, SERVICE, SPECS)
 from .store import UNIT_RECORD_KINDS, Conflict, local_date, record_filters, record_view, unit_record_filter
 
 GROUPS = {SERVICE: ("services",), POLICY: ("policies",), COMPANY: ("companies",),
           RESEARCH: UNIT_RECORD_KINDS}
 SCHOOL_KINDS = GROUPS[RESEARCH]
+COMPRESSED_SUFFIXES = {".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".7z", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
 EXCEL_SHEETS = {"services": SERVICE, "policies": POLICY, "companies": COMPANY,
                 "faculty": "师资信息", "patents": "专利清单", "papers": "论文数据", "projects": "学院项目"}
 EXCEL_NAMES = EXCEL_SHEETS | {"policies": "扶持政策库", "research": RESEARCH, "all": "华东师大科技园知识库"}
@@ -56,23 +58,32 @@ POLICY_FILE_STATUSES = {"downloaded": "已打包", "manual": "已打包", "faile
                         "link_only": "仅有入口", "no_attachment": "无归档记录"}
 
 
-def export_records(conn, kind, review, *, filters=(), as_of=None):
+def export_records(conn, kind, review, *, filters=(), as_of=None, db=None, for_archive=False):
     table = records[kind]
     query = (select(table.c.id, table.c.record_code, table.c.source_url, table.c["values"])
              .where(*record_filters(table, "", review), *filters).order_by(table.c.id))
     if kind == "faculty":
         query = query.outerjoin(org, org.c.id == table.c.org_unit_id).add_columns(org.c.name.label("linked_unit"))
     if kind == "policies":
-        query = store.policy_archive_status(query.add_columns(table.c.locked_fields))
-    if kind == "policies" and as_of is None:
-        as_of = store.local_date()
+        query = query.add_columns(table.c.locked_fields, table.c.source_id)
+        if not for_archive:
+            query = store.policy_archive_status(query)
+            as_of = as_of or store.local_date()
     for row in conn.execute(query).mappings():
-        if kind == "policies" and wechat_article_url(row["source_url"]):
+        if kind == "policies" and not set(row["locked_fields"] or ()) & {"政策名称", "政策摘要"}:
             values = row["values"]
-            if (not set(row["locked_fields"] or ()) & {"政策名称", "政策摘要"}
-                    and wechat_non_policy(values.get("政策名称") or "", (values.get("政策摘要") or "").splitlines())):
+            title, summary = values.get("政策名称") or "", values.get("政策摘要") or ""
+            if (row["source_id"] == "shanghai_policies" and not row["locked_fields"]
+                    and not values.get("申报截止时间") and not values.get("申报开始时间")
+                    and is_base_designation(title, summary + "\n" + (values.get("政策附件") or ""))):
                 continue
-        yield record_view(kind, row, as_of=as_of) if kind == "policies" else row
+            if (row["source_id"] == "shanghai_policies" and "政策类型" not in (row["locked_fields"] or ())
+                    and values.get("政策类型") == LEARNING_ACTIVITY and not values.get("申报截止时间")
+                    and is_learning_recap(title + "\n" + summary)):
+                continue
+            if wechat_article_url(row["source_url"]) and wechat_non_policy(title, summary.splitlines()):
+                continue
+        yield record_view(kind, row, as_of=as_of, db=db, conn=conn) if kind == "policies" and not for_archive else row
 
 
 def column_names(kind, *, include_calculated=False):
@@ -180,10 +191,10 @@ def excel_filename(kind, stamp=None):
 
 
 def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, filters=(),
-               policy_manifest=None, as_of=None):
+               policy_manifest=None, as_of=None, db=None):
     workbook = Workbook(write_only=not template)
     try:
-        return _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters, policy_manifest, as_of)
+        return _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters, policy_manifest, as_of, db)
     except BaseException:
         if workbook.write_only:
             for sheet in workbook:
@@ -195,7 +206,7 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
         raise
 
 
-def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters, policy_manifest, as_of):
+def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters, policy_manifest, as_of, db):
     if template:
         workbook.remove(workbook.active)
     affected = set()
@@ -243,7 +254,7 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
         if template:
             write_row(sheet, row_index, [None] * len(fields), widths=widths)
         else:
-            for row in export_records(conn, kind, review, filters=filters, as_of=as_of):
+            for row in export_records(conn, kind, review, filters=filters, as_of=as_of, db=db):
                 for entry in horizontal_rows(kind, row["values"]):
                     if kind == "faculty":
                         entry = entry | {FACULTY_UNIT_COLUMN: row["linked_unit"]}
@@ -290,15 +301,15 @@ def excel_file(db, review, *, strict=False, with_count=False, school=False, kind
         if unit_id is not None:
             match, _ = unit_record_filter(conn, kind, unit_id)
             filters.append(match)
-        count = save_excel(conn, review, target, strict, kinds_filter=kinds, filters=filters)
+        count = save_excel(conn, review, target, strict, kinds_filter=kinds, filters=filters, db=db)
     content = target.getvalue()
     return (content, count) if with_count else content
 
 
-def iter_json(conn, kinds, review, *, as_of=None):
+def iter_json(conn, kinds, review, *, as_of=None, db=None):
     for kind in kinds:
         spec = SPECS[kind]
-        for result in export_records(conn, kind, review, as_of=as_of):
+        for result in export_records(conn, kind, review, as_of=as_of, db=db):
             values = result["values"]
             fields = spec.fields + POLICY_CALCULATED if kind == "policies" else spec.fields
             row = {field: values.get(field) for field in fields}
@@ -312,7 +323,7 @@ def iter_json(conn, kinds, review, *, as_of=None):
 def json_lines(db, kinds, review):
     with db.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
-        yield from iter_json(conn, kinds, review)
+        yield from iter_json(conn, kinds, review, db=db)
 
 
 def jsonl_download(db, kinds, review):
@@ -324,12 +335,32 @@ def jsonl_download(db, kinds, review):
         yield from iter(lambda: stream.read(1024 * 1024), b"")
 
 
+@cache
+def private_export_folder():
+    return TemporaryDirectory(prefix="jianxi-export-", ignore_cleanup_errors=True)
+
+
 def export_folder():
     folder = Path(gettempdir()) / "jianxi-export"
-    folder.mkdir(exist_ok=True, mode=0o700)
+    try:
+        folder.mkdir(exist_ok=True, mode=0o700)
+    except PermissionError:
+        return Path(private_export_folder().name)
     if folder.is_symlink() or folder.resolve() != folder.absolute():
         raise ValueError("导出目录不能是链接")
     return folder
+
+
+def open_export(suffix):
+    # Windows 上目录 ACL 拒绝写入时，NamedTemporaryFile 会把权限错误当成重名反复重试。
+    name = f"export-{uuid4().hex}{suffix}"
+    try:
+        return (export_folder() / name).open("xb")
+    except PermissionError:
+        try:
+            return (Path(private_export_folder().name) / name).open("xb")
+        except PermissionError as exc:
+            raise ValueError("无法写入导出文件，请检查系统临时目录的写入权限") from exc
 
 
 class PreparedExports:
@@ -402,7 +433,7 @@ class PreparedExports:
 
 
 def jsonl_file(db, kinds, review):
-    with NamedTemporaryFile(dir=export_folder(), prefix="export-", suffix=".jsonl", delete=False) as stream:
+    with open_export(".jsonl") as stream:
         path = Path(stream.name)
         try:
             for line in json_lines(db, kinds, review):
@@ -417,7 +448,7 @@ def jsonl_file(db, kinds, review):
 def bundle_file(db, review, strict=False, *, school=False, include_originals=True, stamp=None, scope="all", as_of=None):
     as_of = as_of or store.local_date()
     scope = "school" if school else scope
-    with NamedTemporaryFile(dir=export_folder(), prefix="export-", suffix=".zip", delete=False) as temporary:
+    with open_export(".zip") as temporary:
         output = Path(temporary.name)
     try:
         lease = attachment_read_lease(db) if include_originals else nullcontext()
@@ -430,14 +461,15 @@ def bundle_file(db, review, strict=False, *, school=False, include_originals=Tru
             stamp = stamp or as_of.replace("-", "")
             truncated = 0
             workbooks = ("policies",) if policies else ("research",) if school else BUNDLE_WORKBOOKS
-            with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
-                manifest = (archive_originals(db, conn, archive, review, kinds=kinds, as_of=as_of)
+            with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=1) as archive:
+                manifest = (archive_originals(db, conn, archive, review, kinds=kinds)
                             if include_originals else None)
                 for kind in workbooks:
                     selected = SCHOOL_KINDS if kind == "research" else (kind,)
-                    truncated += save_excel(conn, review, workbook, strict, kinds_filter=selected, as_of=as_of,
+                    truncated += save_excel(conn, review, workbook, strict, kinds_filter=selected, as_of=as_of, db=db,
                                             policy_manifest=manifest if kind == "policies" and manifest else None)
-                    archive.write(workbook, "华东师大扶持政策.xlsx" if policies else excel_filename(kind, stamp))
+                    archive.write(workbook, "华东师大扶持政策.xlsx" if policies else excel_filename(kind, stamp),
+                                  compress_type=ZIP_STORED)
                 if include_originals:
                     if school:
                         archive.writestr("院系与采集覆盖.csv", school_coverage_csv(conn, review))
@@ -445,7 +477,7 @@ def bundle_file(db, review, strict=False, *, school=False, include_originals=Tru
                     write_manifest(archive, manifest, review, truncated, scope=scope)
                 if truncated:
                     with archive.open("完整记录.jsonl", "w") as full_records:
-                        for line in iter_json(conn, kinds, review, as_of=as_of):
+                        for line in iter_json(conn, kinds, review, as_of=as_of, db=db):
                             full_records.write(line.encode("utf-8"))
         return output, truncated
     except BaseException:
@@ -505,7 +537,7 @@ def archive_path(group, code, title, file_id, source_name):
     return prefix + filename
 
 
-def archive_originals(db, conn, archive, review, *, kinds, as_of):
+def archive_originals(db, conn, archive, review, *, kinds):
     manifest = []
     policy_config = getattr(db, "config", {}).get("sources", {}).get("shanghai_policies", {})
     mirrors = {f"policy_attachment:{url}": mirror["sha256"]
@@ -523,42 +555,46 @@ def archive_originals(db, conn, archive, review, *, kinds, as_of):
                 continue
             by_record[file["record_id"]].append(file)
         group = f"{spec.sheet}_{spec.label}" if spec.sheet == RESEARCH else spec.sheet
-        for row in export_records(conn, kind, review, as_of=as_of):
+        for row in export_records(conn, kind, review, for_archive=True):
             title = row["values"].get(spec.title) or ""
             code = row["record_code"] or f'{row["id"]:04d}'
             base = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",
                     "包内": "", "来源": row["source_url"], "原因": "", "sha256": "", "类型": "", "字节": "", "文件名": ""}
             files = by_record.get(row["id"], ())
-            paths = {file["id"]: original_path(db, file["relative_path"]) for file in files
-                     if file["fetch_status"] in {"downloaded", "manual"}}
+            paths = {}
             reprints = [file for file in files if file["role"] in {"policy_reprint", "contest_reprint"}]
             copy_roles = {file["source_url"]: file["role"] for file in reprints}
-            archived_copies = {file["source_url"] for file in reprints if paths.get(file["id"])}
             hints = {file["source_url"] for file in files if file["role"] == "attachment_hint"}
-            archived_pages = {file["source_url"] for file in files if file["source_url"] in hints and file["role"] == "page_html"
-                              and file["fetch_status"] == "downloaded" and paths.get(file["id"])}
             packed_attachments = {}
             invalid_files = set()
             fallback_landing = None
-            if kind == "policies":
-                verified = policy_config.get("verified_attachments", {}).get(row["source_url"])
-                expected_by_url = {file["url"]: file["sha256"] for file in verified["files"]} if verified and verified["title"] == title else {}
-                verified_files = set()
-                for file in files:
-                    path = paths.get(file["id"])
-                    if file["role"] != "policy_attachment" or not path:
+            verified = policy_config.get("verified_attachments", {}).get(row["source_url"]) if kind == "policies" else None
+            expected_by_url = {f["url"]: f["sha256"] for f in verified["files"]} if verified and verified["title"] == title else {}
+            verified_files = set()
+            for file in files:
+                if file["fetch_status"] not in {"downloaded", "manual"}:
+                    continue
+                path = original_path(db, file["relative_path"])
+                if not path:
+                    continue
+                if kind == "policies":
+                    expected = None
+                    if file["role"] == "policy_attachment":
+                        expected = expected_by_url.get(file["source_url"]) or mirrors.get(file["identity"])
+                    if not archive_matches(path, file["sha256"], expected):
+                        invalid_files.add(file["id"])
                         continue
-                    expected = expected_by_url.get(file["source_url"]) or mirrors.get(file["identity"])
                     if expected:
-                        if file["sha256"] == expected and archive_matches(path, expected):
-                            verified_files.add(file["source_url"])
-                        else:
-                            invalid_files.add(file["id"])
-                if expected_by_url:
-                    if expected_by_url.keys() <= verified_files:
-                        files = [f for f in files if f["role"] != "attachment_hint"]
-                    elif verified.get("landing") not in hints - archived_pages:
-                        fallback_landing = verified.get("landing")
+                        verified_files.add(file["source_url"])
+                paths[file["id"]] = path
+            archived_copies = {file["source_url"] for file in reprints if paths.get(file["id"])}
+            archived_pages = {file["source_url"] for file in files if file["source_url"] in hints and file["role"] == "page_html"
+                              and file["fetch_status"] == "downloaded" and paths.get(file["id"])}
+            if expected_by_url:
+                if expected_by_url.keys() <= verified_files:
+                    files = [f for f in files if f["role"] != "attachment_hint"]
+                elif verified.get("landing") not in hints - archived_pages:
+                    fallback_landing = verified.get("landing")
             for file in files:
                 item = base.copy()
                 role = file["role"]
@@ -588,7 +624,8 @@ def archive_originals(db, conn, archive, review, *, kinds, as_of):
                         if arc is None:
                             arc = archive_path(group, code, None if kinds == ("policies",) else title, file["id"], file["filename"])
                             try:
-                                archive.write(path, arc)
+                                method = ZIP_STORED if Path(arc).suffix.lower() in COMPRESSED_SUFFIXES else ZIP_DEFLATED
+                                archive.write(path, arc, compress_type=method)
                             except FileNotFoundError:
                                 item.update({"状态": "failed", "原因": "本地原件文件缺失"})
                                 manifest.append(item)

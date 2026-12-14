@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import call, patch
 from urllib.parse import unquote
-from zipfile import ZipFile
+from zipfile import ZIP_STORED, ZipFile
 
 import anyio
 from fastapi.testclient import TestClient
@@ -203,6 +203,123 @@ class PhaseTwo(unittest.TestCase):
                     book.close()
         lines = self.api("GET", "export/jsonl/policies").text.splitlines()
         self.assertEqual([json.loads(line)["政策名称"] for line in lines], expected)
+
+    def test_archived_course_deadline_is_read_only_and_consistent_across_exports(self):
+        title = "关于征集2025年公需科目课程和专业科目课程的通知"
+        url = "https://rsj.sh.gov.cn/course.html"
+        raw = (f'<meta charset="utf-8"><h1>{title}</h1><article>'
+               '<p>科技创新课程应于9月15日前报送选题征集表。</p></article>').encode()
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, "shanghai_policies", Entry("policies", url, {
+                "政策名称": title, "政策类型": "创业创新活动", "政策发布时间": "2025-08-18"}, url), return_id=True)
+            stored = store_content(self.db, [raw], "text/html", html=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="page_html", identity=url,
+                source_url=url, filename="征集通知.html", fetch_status="downloaded", **stored))
+        path = f"records/policies/{ident}"
+        detail = self.api("GET", path).json()["values"]
+        self.assertEqual(detail["申报截止时间"], "2025-09-15")
+        detail = self.api("PATCH", path, json={"values": {"发布部门": "科技处"}}).json()["values"]
+        self.assertEqual(detail, self.api("GET", path).json()["values"])
+        self.assertIn("报送选题征集表", detail["关键字段提取依据"])
+        self.assertEqual(detail["申报状态"], "已截止")
+        self.assertEqual(self.api("GET", "records/policies").json()["items"][0]["values"], detail)
+        self.assertEqual(self.api("GET", "export/jsonl/policies").json()["申报截止时间"], "2025-09-15")
+        with ZipFile(BytesIO(self.api("GET", "export/bundle?scope=policies").content)) as bundle:
+            for data in (bundle.read("华东师大扶持政策.xlsx"), self.api("GET", "export/xlsx?kind=policies").content):
+                sheet = load_workbook(BytesIO(data)).active
+                self.assertEqual((sheet["B2"].value, sheet["I2"].value), ("扶持政策", "2025-09-15"))
+        with self.db.engine.connect() as conn:
+            values = json.loads(conn.exec_driver_sql('SELECT "values" FROM kb_policies').scalar_one())
+            self.assertFalse(values.get("申报截止时间"))
+        blob = self.db.attachment_root / stored["relative_path"]
+        blob.write_bytes(raw.replace(b"15", b"16"))
+        self.assertFalse(self.api("GET", path).json()["values"].get("申报截止时间"))
+        with ZipFile(BytesIO(self.api("GET", "export/bundle?scope=policies").content)) as bundle:
+            item, = json.loads(bundle.read("manifest.json"))["原件"]
+            self.assertEqual((item["状态"], item["包内"]), ("failed", ""))
+            self.assertIn("SHA-256", item["原因"])
+            self.assertFalse(any(name.startswith("attachments/") for name in bundle.namelist()))
+        blob.write_bytes(raw)
+        self.assertEqual(self.api("PATCH", path, json={"values": {"申报截止时间": "2025-09-12"}}).status_code, 200)
+        self.assertEqual(self.api("GET", path).json()["values"]["申报截止时间"], "2025-09-12")
+
+    def test_legacy_contest_uses_final_track_date_without_losing_the_first(self):
+        url = "https://cqc-admin.yeeol.com/api/News/newsDetail?id=126"
+        title = "创青春大赛延长报名时间公告"
+        first = "科技创新专项：报名截止时间延长至2026年9月14日。"
+        second = "消费创新专项：报名截止时间延长至2026年10月8日。"
+        raw = f'<meta charset="utf-8"><h1>{title}</h1><article><p>{first}</p><p>{second}</p></article>'.encode()
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, "shanghai_policies", Entry("policies", url, {
+                "政策名称": title, "政策类型": "大赛政策", "政策摘要": first, "申报截止时间": "2026-09-14",
+                "政策发布时间": "2026-08-28"}, url), return_id=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="page_html", identity=url,
+                source_url=url, filename="大赛公告.html", fetch_status="downloaded",
+                **store_content(self.db, [raw], "text/html", html=True)))
+        with patch("app.store.local_date", return_value="2026-09-20"):
+            result = self.api("GET", "export/jsonl/policies").json()
+        self.assertEqual(result["申报截止时间"], "2026-10-08")
+        self.assertEqual(result["申报状态"], "未截止")
+        self.assertEqual(result["政策有效性"], "有效")
+        for line in (first, second):
+            self.assertEqual(result["政策摘要"].count(line), 1)
+            self.assertIn(line, result["关键字段提取依据"])
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", Entry("policies", url, {
+                "政策名称": title, "政策类型": "大赛政策", "政策摘要": first + second,
+                "申报截止时间": "2026-09-14", "政策发布时间": "2026-08-28"}, url))
+        self.assertEqual(self.api("GET", "export/jsonl/policies").json()["申报截止时间"], "2026-10-08")
+
+    def test_archived_extension_overrides_old_term_until_manual_edit(self):
+        url = "https://stcsm.sh.gov.cn/extension.html"
+        title = "关于延长《上海市科技计划项目管理办法》有效期的通知"
+        old = "本办法自2024年7月1日起施行，有效期至2026年6月30日。"
+        extension = "经评估，《上海市科技计划项目管理办法》继续施行，有效期延长至2028年6月30日。"
+        raw = f'<meta charset="utf-8"><h1>{title}</h1><article><p>{extension}</p><p>{old}</p></article>'.encode()
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, "shanghai_policies", Entry("policies", url, {
+                "政策名称": title, "政策有效性": "结束", "政策发布时间": "2026-06-24"}, url,
+                policy_evidence={"政策有效性": {"值": "结束", "来源": "公告.html", "原句": old}}), return_id=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="page_html", identity=url,
+                source_url=url, filename="公告.html", fetch_status="downloaded",
+                **store_content(self.db, [raw], "text/html", html=True)))
+        for day, expected in (("2028-06-30", "有效"), ("2028-07-01", "结束")):
+            with patch("app.store.local_date", return_value=day):
+                result = self.api("GET", "export/jsonl/policies").json()
+            self.assertEqual(result["政策有效性"], expected)
+            self.assertIn(extension, result["关键字段提取依据"])
+            self.assertFalse(result["申报截止时间"])
+        path = f"records/policies/{ident}"
+        self.assertEqual(self.api("PATCH", path, json={"values": {"政策有效性": "有效"}}).status_code, 200)
+        with patch("app.store.local_date", return_value="2028-07-01"):
+            self.assertEqual(self.api("GET", path).json()["values"]["政策有效性"], "有效")
+
+    def test_designation_filter_keeps_manual_records_and_does_not_orphan_attachments(self):
+        title = "关于设立第七批上海市专业技术人员继续教育基地的通知"
+        url = "https://rsj.sh.gov.cn/base.html"
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, "shanghai_policies", Entry("policies", url, {
+                "政策名称": title, "政策附件": "第七批专业技术人员继续教育基地名单.doc"}, url), return_id=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="page_html", identity=url,
+                source_url=url, filename="基地通知.html", fetch_status="downloaded",
+                **store_content(self.db, [b"base notice"], "text/html", html=True)))
+        with ZipFile(BytesIO(self.api("GET", "export/bundle?scope=policies").content)) as bundle:
+            self.assertEqual(json.loads(bundle.read("manifest.json"))["原件"], [])
+            self.assertFalse(any(name.startswith("attachments/") for name in bundle.namelist()))
+        path = f"records/policies/{ident}"
+        self.assertEqual(self.api("PATCH", path, json={"values": {"政策摘要": "人工核定保留"}}).status_code, 200)
+        self.assertEqual(self.api("GET", "export/jsonl/policies").json()["政策名称"], title)
+
+    def test_legacy_training_recap_excluded_unless_manually_edited(self):
+        url = "https://kjy.ecnu.edu.cn/news/1.htm"
+        with self.db.write() as conn:
+            _, identifier = upsert_entry(conn, "shanghai_policies", Entry("policies", url, {
+                "政策名称": "科技园举办创业实务培训", "政策类型": "创业创新活动",
+                "政策摘要": "年末财税实务精讲成功举办。"}, url), return_id=True)
+        self.assertEqual(self.api("GET", "export/jsonl/policies").text, "")
+        response = self.api("PATCH", f"records/policies/{identifier}", json={"values": {"政策摘要": "创业培训成功举办。"}})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("创业培训成功举办", self.api("GET", "export/jsonl/policies").text)
 
     def test_legacy_wechat_department_is_shown_in_details_and_exports_and_can_be_cleared(self):
         account = "乐业普陀微信公众号"
@@ -471,6 +588,8 @@ class PhaseTwo(unittest.TestCase):
         with ZipFile(BytesIO(response.content)) as bundle:
             manifest = json.loads(bundle.read("manifest.json"))
             first, second, distinct, other_record = manifest["原件"]
+            self.assertEqual(bundle.getinfo(first["包内"]).compress_type, ZIP_STORED)
+            self.assertEqual(bundle.read(first["包内"]), contents)
             self.assertNotEqual(first["来源"], second["来源"])
             self.assertEqual(first["包内"], second["包内"])
             self.assertNotEqual(first["包内"], distinct["包内"])
@@ -540,12 +659,17 @@ class PhaseTwo(unittest.TestCase):
                     await response(scope, receive, send)
             self.assertTrue(started.is_set())
 
-        for spec_version in ("2.0", "2.4"):
-            with self.subTest(spec_version=spec_version):
+        prepared = next(route.endpoint for route in self.app.routes if route.path == "/api/export/download/{token}")
+        for spec_version, use_token in (("2.0", False), ("2.4", False), ("2.0", True), ("2.4", True)):
+            with self.subTest(spec_version=spec_version, use_token=use_token):
                 path = self.path.with_name(f"bundle-{spec_version}.zip")
                 path.write_bytes(b"x" * (2 * 1024 * 1024))
                 with patch("app.main.bundle_file", return_value=(path, 0)):
-                    response = endpoint(Request({"type": "http", "method": "GET"}), scope="policies")
+                    if use_token:
+                        info = self.app.state.prepared_exports.register(path, "交付包.zip", "application/zip")
+                        response = prepared(info["url"].split("/")[-1])
+                    else:
+                        response = endpoint(Request({"type": "http", "method": "GET"}), scope="policies")
                 try:
                     anyio.run(disconnect, response, spec_version)
                     self.assertFalse(path.exists())
@@ -634,6 +758,33 @@ class PhaseTwo(unittest.TestCase):
                     packaged = [row for row in json.loads(archive.read("manifest.json"))["原件"] if row["包内"]]
                     self.assertEqual({row["种类"]: row["来源"] for row in packaged}, examples)
                     self.assertEqual([archive.read(row["包内"]) for row in packaged], [legacy, legacy])
+
+    def test_prepared_exports_fall_back_when_another_account_owns_the_temp_folder(self):
+        blocked = self.path.parent / "jianxi-export"
+        blocked.mkdir()
+        original_open = Path.open
+        attempts = []
+
+        def deny_shared_folder(path, *args, **kwargs):
+            if path.parent == blocked:
+                attempts.append(path.suffix)
+                raise PermissionError("Access denied")
+            return original_open(path, *args, **kwargs)
+
+        with patch("app.export.gettempdir", return_value=str(self.path.parent)), patch.object(Path, "open", deny_shared_folder):
+            for endpoint, suffix in (("bundle?scope=policies&", ".zip"), ("jsonl/policies?", ".jsonl")):
+                info = self.api("POST", "export/" + endpoint + "prepare=true").json()
+                token = info["url"].split("/")[-1]
+                path = self.app.state.prepared_exports.files[token][1]
+                self.assertNotEqual(path.parent, blocked)
+                self.assertEqual(path.suffix, suffix)
+                response = self.client.get(info["url"])
+                self.assertEqual(response.status_code, 200)
+                if suffix == ".zip":
+                    with ZipFile(BytesIO(response.content)) as archive:
+                        self.assertIsNone(archive.testzip())
+                self.assertFalse(path.exists())
+        self.assertEqual(attempts, [".zip", ".jsonl"])
 
     def test_prepared_zip_can_be_downloaded_once_without_generating_it_again(self):
         path = self.path.with_name("prepared.zip")

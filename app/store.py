@@ -163,11 +163,16 @@ def policy_archive_status(query):
     return query.add_columns(policy_attachment_missing(records["policies"].c.id).label("missing_policy_attachment"))
 
 
-def record_view(kind, row, *, as_of=None):
+def record_view(kind, row, *, as_of=None, db=None, conn=None):
     result = dict(row)
     if kind != "policies":
         return result
-    values = dict(result["values"])
+    today = as_of or local_date()
+    if db is not None and conn is not None and result.get("source_id") == "shanghai_policies":
+        from .collectors.policies import archived_policy_values
+        values = archived_policy_values(db, conn, result, today)
+    else:
+        values = dict(result["values"])
     source = values.get("来源")
     locked = result.get("locked_fields") or ()
     if (not values.get("发布部门") and "发布部门" not in locked
@@ -179,7 +184,6 @@ def record_view(kind, row, *, as_of=None):
     reason = ""
     start = values.get("申报开始时间")
     deadline = values.get("申报截止时间")
-    today = as_of or local_date()
     try:
         if start and date.fromisoformat(start).isoformat() != start:
             raise ValueError
@@ -451,9 +455,11 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
         if preserve_policy_original:
             values = {key: value for key, value in values.items() if not previous.get(key)}
             deadline = previous.get("申报截止时间") or ""
+            period = previous.get("_policy_evidence", {}).get("政策有效性", {})
             if previous.get("政策类型") == LEARNING_ACTIVITY:
                 values.pop("政策有效性", None)
-            elif re.fullmatch(r"20\d{2}-\d{2}-\d{2}", deadline) and deadline < local_date():
+            elif (re.fullmatch(r"20\d{2}-\d{2}-\d{2}", deadline) and deadline < local_date()
+                  and (not period or period["原句"].startswith("按申报截止日推定："))):
                 values["政策有效性"] = "结束"
         elif found and entry.url != found["source_url"] and not (previous_is_reprint and not entry.policy_reprint):
             values = {key: value for key, value in values.items() if value or not previous.get(key)}
@@ -1169,7 +1175,7 @@ def list_records(db, kind, *, query="", review=None, unit_id=None, limit=25, off
         if kind == "policies":
             statement = policy_archive_status(statement)
         as_of = local_date() if kind == "policies" else None
-        rows = [record_view(kind, row, as_of=as_of) for row in conn.execute(statement).mappings()]
+        rows = [record_view(kind, row, as_of=as_of, db=db, conn=conn) for row in conn.execute(statement).mappings()]
         result = {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
         return result | {"platform_scholars": True} if aggregated else result
 

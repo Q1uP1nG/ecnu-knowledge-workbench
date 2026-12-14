@@ -880,6 +880,26 @@ test("Excel confirmation sends the current preview plan and clears it after a co
   assert.equal(requests.length, 2);
 });
 
+test("ZIP preparation times out, releases the button and permits another attempt", async t => {
+  const state = makeWorkbench();
+  const controller = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  let pending;
+  globalThis.fetch = async (_, init) => {
+    pending = init.signal;
+    if (!pending) throw new Error("missing timeout");
+    return new Promise((_, reject) => pending.addEventListener("abort", () => reject(pending.reason)));
+  };
+  const attempt = state.download("bundle");
+  controller.abort(new DOMException("expired", "TimeoutError"));
+  await attempt;
+  assert.match(state.error, /ZIP.*超时/);
+  assert.equal(state.downloading.export, false);
+  globalThis.fetch = async () => Response.json({ detail: "请稍后重试" }, { status: 409 });
+  await state.download("bundle");
+  assert.equal(state.error, "请稍后重试");
+});
+
 test("download prevents duplicate requests and strict mode applies only to Excel and ZIP", async t => {
   const state = makeWorkbench();
   assert.equal(state.excelKind, "research");

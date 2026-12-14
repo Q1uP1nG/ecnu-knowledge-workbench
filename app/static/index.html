@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23a62639'/%3E%3Cpath d='M7 12.5 18 6l11 6.5v12L18 31 7 24.5zM7 12.5 18 19l11-6.5M18 19v12M12.5 9.25l11 6.5' fill='none' stroke='%23fff5f6' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css?v=run-log-viewport">
   <script defer src="/static/vue.global.prod.js"></script>
-  <script type="module" src="/static/workbench.js?v=policy-merged"></script>
+  <script type="module" src="/static/workbench.js?v=zip-timeout"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -707,7 +707,7 @@
               <label v-if="exportFormat === 'bundle'" class="checkbox export-originals"><input v-model="includeOriginals" type="checkbox">包含归档原件与附件</label>
               <label v-if="exportFormat !== 'jsonl'" class="checkbox"><input v-model="strictExport" type="checkbox">超长单元格时停止导出</label>
               <button class="button primary export-submit" :disabled="downloading.export" @click="download(exportFormat === 'jsonl' ? 'jsonl/' + exportKind : exportFormat)">
-                {{ downloading.export ? '生成中…' : '下载' + { xlsx: ' Excel', bundle: ' ZIP 交付包', jsonl: ' JSONL' }[exportFormat] }}
+                {{ zipSeconds !== null ? '正在打包 ZIP · ' + zipSeconds + ' 秒' : downloading.export ? '生成中…' : '下载' + { xlsx: ' Excel', bundle: ' ZIP 交付包', jsonl: ' JSONL' }[exportFormat] }}
               </button>
             </div>
           </div>
