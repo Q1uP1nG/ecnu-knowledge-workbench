@@ -582,12 +582,12 @@ class AuditRepairs(unittest.TestCase):
 
     def test_archive_paths_escape_supplementary_characters_and_keep_source_title(self):
         title = "示例" + chr(0x24ADF)
-        record = self.create("policies", {"政策名称": title})
+        record = self.create("companies", {"企业名称": title})
         blob = self.db.attachment_root / "blobs" / "fixture.pdf"
         blob.parent.mkdir(parents=True)
         blob.write_bytes(b"%PDF-1.5")
         with self.db.write() as conn:
-            conn.execute(insert(attachments).values(kind="policies", record_id=record["id"], identity="fixture-unicode",
+            conn.execute(insert(attachments).values(kind="companies", record_id=record["id"], identity="fixture-unicode",
                 role="source_pdf", source_url="", filename=title + ".pdf", fetch_status="downloaded",
                 relative_path="blobs/fixture.pdf"))
 
@@ -604,12 +604,12 @@ class AuditRepairs(unittest.TestCase):
 
     def test_archive_paths_limit_utf8_length_and_keep_extension(self):
         title = "很长的中文资料标题" * 20
-        record = self.create("policies", {"政策名称": title})
+        record = self.create("companies", {"企业名称": title})
         blob = self.db.attachment_root / "blobs" / "long-title.pdf"
         blob.parent.mkdir(parents=True)
         blob.write_bytes(b"%PDF-1.5")
         with self.db.write() as conn:
-            conn.execute(insert(attachments).values(kind="policies", record_id=record["id"], identity="fixture-long-name",
+            conn.execute(insert(attachments).values(kind="companies", record_id=record["id"], identity="fixture-long-name",
                 role="source_pdf", source_url="", filename="附件原始名称" * 25 + ".pdf", fetch_status="downloaded",
                 relative_path="blobs/long-title.pdf"))
 

@@ -10,7 +10,6 @@ from tempfile import SpooledTemporaryFile, TemporaryDirectory, gettempdir
 from threading import Lock
 from time import monotonic, time
 from uuid import uuid4
-from urllib.parse import quote
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from openpyxl import Workbook
@@ -48,7 +47,7 @@ FACULTY_UNIT_COLUMN = "关联院系"
 WIDE_FIELDS = LONG_FIELDS | {"研究方向关键词", "技术领域关键词", "成果简介"}
 WIDE_CHARACTERS = re.compile(r"[\u2e80-\uffef\U00020000-\U0003ffff]")
 POLICY_FILES = "政策原件与附件"
-POLICY_FILE_COLUMNS = ("记录编号", "政策名称", "文件名称", "用途", "状态", "包内文件", "原始入口", "说明")
+POLICY_FILE_COLUMNS = ("记录编号", "政策名称", "文件名称", "用途", "状态", "包内文件", "原始入口", "说明", "包内相对路径（请先完整解压）")
 POLICY_FILE_ROLES = {
     "page_html": "政策原文", "policy_attachment": "政策附件",
     "policy_reprint": "服务云转载", "contest_reprint": "赛事转载",
@@ -166,7 +165,7 @@ def export_cell(value, strict, affected, key):
 
 def policy_file_index(workbook, manifest):
     sheet = workbook.create_sheet(POLICY_FILES)
-    widths = dict(enumerate((16, 46, 38, 16, 16, 22, 22, 38), 1))
+    widths = dict(enumerate((16, 46, 38, 16, 16, 22, 22, 38, 46), 1))
     sheet.freeze_panes = "C2"
     for column, width in widths.items():
         sheet.column_dimensions[get_column_letter(column)].width = width
@@ -180,9 +179,9 @@ def policy_file_index(workbook, manifest):
         source_label = "查看转载入口" if item["种类"] in {"policy_reprint", "contest_reprint"} else "查看原始入口"
         write_row(sheet, target, (item["编号"], item["标题"], item["文件名"],
                   POLICY_FILE_ROLES.get(item["种类"], item["种类"]), POLICY_FILE_STATUSES.get(item["状态"], item["状态"]),
-                  "打开包内文件" if item["包内"] else None, source_label if has_url else None, item["原因"]), widths=widths,
-                  links={6: quote(item["包内"]) if item["包内"] else "", 7: url if has_url else ""})
-    sheet.auto_filter.ref = f"A1:H{target}"
+                  "打开包内文件" if item["包内"] else None, source_label if has_url else None, item["原因"], item["包内"]),
+                  widths=widths, links={6: item["包内"], 7: url if has_url else ""})
+    sheet.auto_filter.ref = f"A1:I{target}"
     return index
 
 
@@ -518,7 +517,14 @@ def archive_component(value):
 
 
 def archive_path(group, code, title, file_id, source_name):
-    label = archive_component(code if title is None else f"{code}_{title}")
+    if group == POLICY:
+        # Keep Excel's external relationship short and identical to the ZIP member name.
+        folder = code if re.fullmatch(r"[0-9]{1,20}", code) else f"file-{file_id}"
+        suffix = Path(source_name).suffix.lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
+            suffix = ".bin"
+        return f"attachments/policies/{folder}/{file_id:04d}{suffix}"
+    label = archive_component(f"{code}_{title}")
     filename = archive_component(source_name)
     prefix = f"attachments/{group}/{label}/{file_id:04d}_"
     if len((prefix + filename).encode("utf-8")) <= ZIP_MAX_PATH_BYTES:
@@ -566,7 +572,7 @@ def archive_originals(db, conn, archive, review, *, kinds):
             copy_roles = {file["source_url"]: file["role"] for file in reprints}
             hints = {file["source_url"] for file in files if file["role"] == "attachment_hint"}
             packed_attachments = {}
-            invalid_files = set()
+            invalid_files = {}
             fallback_landing = None
             verified = policy_config.get("verified_attachments", {}).get(row["source_url"]) if kind == "policies" else None
             expected_by_url = {f["url"]: f["sha256"] for f in verified["files"]} if verified and verified["title"] == title else {}
@@ -582,7 +588,8 @@ def archive_originals(db, conn, archive, review, *, kinds):
                     if file["role"] == "policy_attachment":
                         expected = expected_by_url.get(file["source_url"]) or mirrors.get(file["identity"])
                     if not archive_matches(path, file["sha256"], expected):
-                        invalid_files.add(file["id"])
+                        invalid_files[file["id"]] = ("本地附件与已核对的 SHA-256 不一致" if file["sha256"]
+                                                     else "本地附件缺少 SHA-256，需重新归档")
                         continue
                     if expected:
                         verified_files.add(file["source_url"])
@@ -614,15 +621,15 @@ def archive_originals(db, conn, archive, review, *, kinds):
                     item["原因"] = "附件由原发布页提供，请打开原始入口查看。"
                 if file["fetch_status"] in {"downloaded", "manual"}:
                     path = paths.get(file["id"])
-                    if file["id"] in invalid_files:
-                        item.update({"状态": "failed", "原因": "本地附件与已核对的 SHA-256 不一致"})
+                    if reason := invalid_files.get(file["id"]):
+                        item.update({"状态": "failed", "原因": reason})
                     elif path:
                         key = None
                         if kind == "policies" and role == "policy_attachment" and file["sha256"]:
                             key = (file["sha256"], file["mime_type"], Path(file["filename"]).suffix.lower())
                         arc = packed_attachments.get(key)
                         if arc is None:
-                            arc = archive_path(group, code, None if kinds == ("policies",) else title, file["id"], file["filename"])
+                            arc = archive_path(group, code, title, file["id"], file["filename"])
                             try:
                                 method = ZIP_STORED if Path(arc).suffix.lower() in COMPRESSED_SUFFIXES else ZIP_DEFLATED
                                 archive.write(path, arc, compress_type=method)

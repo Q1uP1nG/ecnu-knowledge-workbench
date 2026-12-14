@@ -131,6 +131,27 @@ class PolicyCompleteness(TestCase):
         self.ctx.failure.assert_called_once()
         self.ctx.emit.assert_not_called()
 
+    def test_leye_replay_distinguishes_list_from_details_on_the_same_path(self):
+        listing = next(row["url"] for row in self.ctx.config["listings"] if row.get("type") == "leye_putuo")
+        root = listing.split("?")[0]
+        raw = ('<meta charset="utf-8"><div class="panel-heading"><div class="panel-title">创业赛事补贴（区级）</div>'
+               '<div class="publish-time">2026-03-01</div></div><div class="panel-body"><p>申请对象</p>'
+               '<p>在普陀区注册的创业组织。</p></div>').encode()
+        pages = [(listing, listing, b'<a href="?id=22">guide</a>'), (root+"?id=22", root+"?id=22", raw),
+                 (root+"?id=23", root+"?id=23", raw.replace(b"2026", b"2025"))]
+        with patch.object(self.collector, "cached", side_effect=lambda mime, **_: pages if mime == "text/html" else []):
+            self.collector.replay()
+        self.ctx.failure.assert_not_called()
+        self.ctx.emit.assert_called_once()
+        self.assertEqual(self.ctx.emit.call_args.args[0].url, root+"?id=22")
+
+    def test_cloud_cannot_reimport_excluded_original_as_a_new_reprint(self):
+        item = self.item(originalURL="https://www.shpt.gov.cn/notice.html")
+        raw = (f'<meta charset="utf-8"><h1>{item["name"]}</h1><article><p>申报通知</p>'
+               '<p>2025年12月12日</p></article>').encode()
+        with patch.object(self.collector, "_resolve_ssme_page", return_value=(item["originalURL"], raw)):
+            self.assertFalse(list(self.collector.cloud_entries(item, "application")))
+
     def test_cloud_replay_preserves_metadata_and_never_requests_network(self):
         raw = self.payload([self.item()])
         with patch.object(NoticeCollector, "replay") as html_replay, \
@@ -188,7 +209,8 @@ class PolicyCompleteness(TestCase):
                '<article class="wp_articlecontent"><div class="news_text"><p>详情请点击官网的新闻链接'
                '<a href="https://www.tiaozhanbei.net/article/1227/">查看原文</a></p></div>'
                '<div><p>相关推荐：旧竞赛报名，最高补助100万元。</p></div></article>').encode()
-        row, = self.collector.entries("https://gaoxiao.tiaozhanbei.net/test", raw, "2013-04-22")
+        self.assertFalse(list(self.collector.entries("https://gaoxiao.tiaozhanbei.net/test", raw, "2013-04-22")))
+        row, = self.collector.entries("https://gaoxiao.tiaozhanbei.net/test", raw, "2026-04-22")
         self.assertEqual(row.values["状态"], "待补全文")
         self.assertFalse(row.values["资助金额/力度"])
         self.assertNotIn("相关推荐", row.values["政策摘要"])

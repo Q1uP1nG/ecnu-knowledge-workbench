@@ -10,6 +10,7 @@ from threading import Lock
 from .errors import Cancelled
 
 MAX_PIXELS = 24_000_000
+MAX_POSTER_PIXELS = 60_000_000
 _engine = None
 _engine_lock = Lock()
 _render_lock = Lock()
@@ -83,9 +84,18 @@ def recognize_image(source, *, heartbeat=None, min_confidence=0.8, keep_low_conf
                 if opened.format == "JPEG" and MAX_PIXELS < opened.width * opened.height <= 120_000_000:
                     factor = 2 ** math.ceil(math.log2(max(opened.width / 1600, math.sqrt(opened.width * opened.height / MAX_PIXELS))))
                     opened.draft("RGB", (max(1, opened.width // factor), max(1, opened.height // factor)))
-                if opened.width * opened.height > MAX_PIXELS:
+                if opened.width * opened.height <= MAX_PIXELS:
+                    image = ImageOps.exif_transpose(opened).convert("RGB")
+                elif (opened.format == "PNG" and 600 <= opened.width <= 3200
+                      and 4 * opened.width <= opened.height <= 30000
+                      and opened.width * opened.height <= MAX_POSTER_PIXELS
+                      and math.ceil(opened.width / 2) * math.ceil(opened.height / 2) <= MAX_PIXELS):
+                    # PNG has no JPEG-style draft decoding. Serialize large decodes and halve each dimension.
+                    with _render_lock, opened.reduce(2) as reduced:
+                        opened.close()
+                        image = reduced.convert("RGB")
+                else:
                     raise ValueError("OCR 图片超过像素上限")
-                image = ImageOps.exif_transpose(opened).convert("RGB")
         else:
             if source.width * source.height > MAX_PIXELS:
                 raise ValueError("OCR 图片超过像素上限")

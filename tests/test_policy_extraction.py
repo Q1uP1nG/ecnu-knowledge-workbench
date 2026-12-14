@@ -11,7 +11,7 @@ from sqlalchemy import select
 from app.collectors.policies import PolicyCollector, cutoff, extract_fund_tags, ocr_application_window
 from app.db import Database, digest, now, records, snapshots
 from app.policy_ocr import OCRResult
-from app.store import Entry, upsert_entry
+from app.store import Entry, record_view, upsert_entry
 
 
 class PolicyExtraction(unittest.TestCase):
@@ -27,6 +27,33 @@ class PolicyExtraction(unittest.TestCase):
                f'<article>{body}</article>').encode()
         with patch("app.collectors.policies.local_date", return_value=today):
             return list(self.collector.entries("https://kjy.ecnu.edu.cn/test/page.htm", raw, ""))
+
+    def test_contest_poster_keeps_group_and_participant_conditions(self):
+        body = ("<p>（1）国有企业创新组：指国有企业创新团队。</p><p>（2）初创组：登记注册时间不超过2年。</p>"
+                "<p>（3）成长组：登记注册时间在2至5年之间。</p><p>（三）参赛人员条件</p>"
+                "<p>1.年龄在40周岁（含）以下的中国公民。</p><p>2.项目团队总人数不多于5人。</p>"
+                "<p>（四）参赛项目条件</p><p>参赛项目须在报名时间内登录网站。</p>")
+        entry, = self.entries("第十三届中国青年创青春大赛通知", body)
+        self.assertIn("40周岁", entry.values["支持对象"] or "")
+        self.assertNotIn("登录网站", entry.values["支持对象"])
+        for group in ("国有企业创新组", "初创组", "成长组"):
+            self.assertIn(group, entry.values["政策摘要"])
+
+    def test_innovation_project_is_not_a_contest(self):
+        for title in ("关于延长《上海市颠覆性技术创新项目管理暂行办法》有效期的通知",
+                      "关于组织申报国家重点研发计划颠覆性技术创新重点专项2026年度项目的通知"):
+            entry, = self.entries(title, "<p>本市科技企业请按要求办理。</p>")
+            self.assertEqual(entry.values["政策类型"], "扶持政策")
+
+    def test_approximate_registration_period_excludes_finals(self):
+        period = "2026年3月下旬至6月中旬"
+        body = (f"<p>（二）参赛报名阶段</p><p>时间：{period}。</p>"
+                "<p>（三）决赛阶段</p><p>时间：2026年8月下旬。</p>")
+        entry, = self.entries("第四届科技创新大赛上海赛区工作方案", body, published="2026-06-02")
+        view = record_view("policies", {"values": entry.values})["values"]
+        self.assertFalse(view.get("申报截止时间"))
+        self.assertIn(period, view["待确认原因"])
+        self.assertNotIn("8月", view["待确认原因"])
 
     def test_parallel_tracks_show_both_windows_and_last_closing_day(self):
         body = ("<p>1. 科技创新专项：报名截止时间延长至2026年9月14日；</p>"

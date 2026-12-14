@@ -67,6 +67,8 @@ class PolicyDocuments(TestCase):
         self.db = Database(self.directory / "documents.sqlite3")
         self.addCleanup(self.db.engine.dispose)
         self.db.initialize()
+        # Historical PDF fixtures exercise extraction independently of the live publication cutoff.
+        self.db.config["sources"]["shanghai_policies"]["collection_scope"]["from_year"] = 2025
         self.db.config["sources"]["shanghai_policies"]["ssme_cloud"]["enabled"] = False
         self.pdf = policy_pdf(self.lines)
 
@@ -302,6 +304,27 @@ class PolicyDocuments(TestCase):
                 self.assertIn(case["landing"], [a.url for a in entry.attachments if a.role == "attachment_hint"])
             else:
                 self.assertIn("二维码", entry.values["政策附件"])
+
+    def test_policy_file_without_digest_is_not_reused_or_delivered(self):
+        url = "https://kjy.ecnu.edu.cn/notice.htm"
+        original = Original("policy_attachment", "https://kjy.ecnu.edu.cn/file.pdf", "指南.pdf")
+        entry = Entry("policies", url, {"政策名称": self.title}, url)
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, "shanghai_policies", entry, return_id=True)
+            stored = store_content(self.db, [self.pdf], "application/pdf")
+            stored["sha256"] = ""
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role=original.role,
+                identity=f"{original.role}:{original.url}", source_url=original.url, filename=original.filename,
+                fetch_status="downloaded", **stored))
+        collector = PolicyCollector(SimpleNamespace(db=self.db, config={}, options={}))
+        self.assertIsNone(collector.archived_document(entry, original))
+        path, _ = bundle_file(self.db, None, scope="policies")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with ZipFile(path) as bundle:
+            item, = json.loads(bundle.read("manifest.json"))["原件"]
+            self.assertEqual((item["状态"], item["包内"]), ("failed", ""))
+            self.assertIn("缺少", item["原因"])
+            self.assertFalse(any(name.startswith("attachments/") for name in bundle.namelist()))
 
     def test_unverified_legacy_attachment_is_kept_out_of_replay_and_zip(self):
         cfg = self.db.config["sources"]["shanghai_policies"]

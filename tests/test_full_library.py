@@ -1070,6 +1070,10 @@ class FullLibrary(unittest.TestCase):
             register_original(self.db, "policies", ident, original, context)
             register_original(self.db, "policies", ident, original, context)
             fetch.assert_called_once()
+            with self.db.write() as conn:
+                conn.execute(attachments.update().where(attachments.c.record_id == ident).values(sha256=""))
+            register_original(self.db, "policies", ident, original, context)
+            self.assertEqual(fetch.call_count, 2)
         path.write_bytes(data.replace(b"1.4", b"1.5"))
         with patch("app.attachments.fetch_original", side_effect=ValueError("HTTP 404")) as fetch:
             register_original(self.db, "policies", ident, original, context)

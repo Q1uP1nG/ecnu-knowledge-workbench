@@ -3,12 +3,42 @@ from unittest.mock import patch
 
 from bs4 import BeautifulSoup
 
-from app.collectors.policies import (cutoff, extract_fund_tags, extract_support_tags,
+from app.collectors.policies import (build_summary, cutoff, extract_fund_tags, extract_support_tags,
                                     policy_lines, policy_validity, publisher)
 from app.policy_identity import policy_aliases
 
 
 class PolicyEdgeCases(unittest.TestCase):
+    def test_related_reading_is_not_the_audience(self):
+        footer = ["点击下方图片查看补贴申请条件", "乐业上海 • 政策 | 企业扩岗补贴", "咨询电话：12345"]
+        self.assertFalse(extract_support_tags(footer))
+        body = ["一、符合条件的个人请前往社区事务受理服务中心提出申请。",
+                "二、符合条件的企业前往区就业促进中心线下提出申请。"]
+        self.assertEqual(extract_support_tags(body + footer), "符合条件的个人、符合条件的企业")
+
+    def test_numbered_guide_and_compound_audience_headings(self):
+        people = ["（1）本市户籍高校毕业生；", "（2）就业困难人员。"]
+        self.assertEqual(extract_support_tags(["1、申请对象", *people, "2、申请条件", "需缴纳社保"]), "\n".join(people))
+        result = extract_support_tags(["五、参赛对象及条件", "（一）参赛对象", "本市高校学生。", "六、赛程安排"])
+        self.assertIn("本市高校学生", result)
+        audience = "参加由市人社部门主办的赛事，并在上述创业类赛事中获奖的创业团队和创业组织。"
+        self.assertEqual(extract_support_tags(["1、" + audience, "2、奖励标准"]), audience)
+
+    def test_award_floors_and_loan_limits_do_not_include_collateral_thresholds(self):
+        tiers = "特等奖税后不低于2万元、一等奖税后不低于1万元、二等奖税后不低于0.5万元"
+        self.assertEqual(extract_fund_tags([tiers]), tiers)
+        amount = extract_fund_tags(["贷款金额原则上最高不超过400万元。重点产业的创业担保贷款金额最高不超过500万元。",
+                                    "申请贷款金额低于50万元的，可免予反担保。"])
+        self.assertIn("400万元", amount)
+        self.assertIn("500万元", amount)
+        self.assertNotIn("50万元", amount)
+
+    def test_summary_skips_filenames_issuers_and_standalone_headings(self):
+        intro = "为深入实施创新驱动发展战略，现制定本市企业创新支持政策，具体安排如下。"
+        for tail in ("上海市加快推进人工智能赋能微短剧高质量发展的若干措施.doc",
+                     "中共上海市委网络安全和信息化委员会办公室", "一、关于第五批资源循环利用企业名单申报工作"):
+            self.assertEqual(build_summary("", [intro, tail], "企业创新支持政策"), intro)
+
     def test_applicants_in_numbered_article_are_preserved(self):
         lines = ["第九条 联合实验室申报条件：", "（一）申报单位应是在本市注册的法人。",
                  "（二）具有联合研究基础。", "第十条 联合实验室的申报程序如下：", "应在12月20日前提交。"]

@@ -299,7 +299,8 @@ class NoticeCollector(BaseCollector):
             if not candidates or url in seen:
                 continue
             seen.add(url)
-            listing = next((item for pattern, item in candidates if pattern.fullmatch(parsed.path)), None)
+            listing = next((item for pattern, item in candidates if pattern.fullmatch(parsed.path)
+                            and urlsplit(item["url"]).query in ("", parsed.query)), None)
             page = BeautifulSoup(raw, "lxml")
             if listing is not None:
                 for target, published in self.listing_links(url, page, listing):

@@ -214,10 +214,17 @@ def record_view(kind, row, *, as_of=None, db=None, conn=None):
                     reason = "正文尚待补全或 OCR 核对，尚未确认截止日"
                 elif start:
                     reason = "已取得申报开始日，尚未提取到截止日"
+                elif period := re.search(r"报名时间：([^。；\n]{1,34}月[上中下]旬)(?:。|\n|$)", values.get("政策摘要") or ""):
+                    reason = f"原文报名时间为{period[1]}，未明确具体截止日"
+                elif relative := re.search(
+                    r"(?:自|在)[^，。；\n]{1,28}(?:之日起|当月起)\s*\d+(?:个月|年)(?:（\d+个月）)?内(?:提出)?申请",
+                    values.get("政策摘要") or "",
+                ):
+                    reason = f"按申请人实际日期计算，原文要求{relative[0]}"
                 elif re.search(r"(?:申报|报名|受理)(?:时间|期限|安排).{0,12}(?:另行通知|另行公布|以.{0,10}通知为准)",
                                values.get("政策摘要") or ""):
                     reason = "原文说明申报时间另行公布或以单独通知为准"
-                elif re.search(r"管理办法|实施意见|行动方案|实施细则|若干措施", values.get("政策名称") or ""):
+                elif re.search(r"管理(?:暂行)?办法|实施意见|行动方案|实施细则|若干措施", values.get("政策名称") or ""):
                     reason = "办法、意见或方案中尚未提取到具体申报批次的截止日"
                 else:
                     reason = "现有记录未提取到明确的申报截止日"

@@ -129,10 +129,8 @@ def check_signature(mime, prefix):
 
 
 def archive_matches(path, stored_sha256, expected_sha256=None):
-    if path is None or (expected_sha256 and stored_sha256 != expected_sha256):
+    if path is None or not stored_sha256 or (expected_sha256 and stored_sha256 != expected_sha256):
         return False
-    if not stored_sha256:
-        return True
     try:
         digest = hashlib.sha256()
         with path.open("rb") as file:
@@ -218,8 +216,10 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
     def usable_copy(item):
         if item["fetch_status"] not in {"manual", "downloaded"}:
             return False
-        digest = item["sha256"] if kind == "policies" or expected_sha256 else None
-        return archive_matches(original_path(db, item["relative_path"]), digest, expected_sha256)
+        path = original_path(db, item["relative_path"])
+        if kind == "policies" or expected_sha256:
+            return archive_matches(path, item["sha256"], expected_sha256)
+        return path is not None
 
     if original.content is None and usable_copy(row):
         return

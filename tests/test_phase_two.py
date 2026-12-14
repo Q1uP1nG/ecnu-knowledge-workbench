@@ -243,6 +243,50 @@ class PhaseTwo(unittest.TestCase):
         self.assertEqual(self.api("PATCH", path, json={"values": {"申报截止时间": "2025-09-12"}}).status_code, 200)
         self.assertEqual(self.api("GET", path).json()["values"]["申报截止时间"], "2025-09-12")
 
+    def test_archived_wechat_training_repairs_only_unlocked_fields(self):
+        title = "普陀创业培训创始人训练营正在招募中"
+        url = "https://mp.weixin.qq.com/s/venture-class"
+        first = "培训时间：10月23日-25日 9:00-16:30"
+        second = "10月29日-11月1日 9:00-16:30"
+        raw = (f'<meta charset="utf-8"><h1 id="activity-name">{title}</h1><a id="js_name">乐业普陀</a>'
+               '<div id="js_content"><p>02 培训对象</p><p>1. 科技型企业创始人；</p><p>03 课程安排</p>'
+               f'<p>{first}</p><p>{second}</p></div>').encode()
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, "shanghai_policies", Entry("policies", url, {
+                "政策名称": title, "政策类型": "创业创新活动", "政策摘要": first}, url), return_id=True)
+            stored = store_content(self.db, [raw], "text/html", html=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="page_html", identity=url,
+                source_url=url, filename="课程.html", fetch_status="downloaded", **stored))
+        result = self.api("GET", "export/jsonl/policies").json()
+        self.assertEqual(result["政策摘要"], first + "\n" + second)
+        self.assertIn("科技型企业创始人", result["支持对象"])
+        reviewed = {"政策摘要": "经审核的" + first, "支持对象": "人工复核"}
+        self.assertEqual(self.api("PATCH", f"records/policies/{ident}", json={"values": reviewed}).status_code, 200)
+        revised = self.api("GET", "export/jsonl/policies").json()
+        self.assertEqual({key: revised[key] for key in reviewed}, reviewed)
+
+    def test_archived_guide_supplements_fields_without_overwriting_review(self):
+        title = "创业组织创业担保贷款（市级）"
+        url = "https://site.maybe88.com/cyh/2016/cyh/wxcyh/public/index.php/home/policy?id=9"
+        raw = (f'<meta charset="utf-8"><div class="panel-heading"><div class="panel-title">{title}</div></div>'
+               '<div class="panel-body"><p>1、申请对象</p><p>（1）本市小微企业</p>'
+               '<p>2、贷款标准</p><p>贷款金额最高不超过400万元。</p></div>').encode()
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, "shanghai_policies", Entry("policies", url, {"政策名称": title}, url), return_id=True)
+            stored = store_content(self.db, [raw], "text/html", html=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="page_html", identity=url,
+                source_url=url, filename="指南.html", fetch_status="downloaded", **stored))
+        path = f"records/policies/{ident}"
+        data = self.api("GET", "export/jsonl/policies").json()
+        self.assertEqual(data["支持对象"], "（1）本市小微企业")
+        self.assertEqual(data["资助金额/力度"], "贷款金额最高不超过400万元")
+        self.assertIn("400万元", data["关键字段提取依据"])
+        reviewed = {"支持对象": "人工复核对象", "资助金额/力度": "按合同核定"}
+        self.assertEqual(self.api("PATCH", path, json={"values": reviewed}).status_code, 200)
+        detail = self.api("GET", path).json()["values"]
+        for field in reviewed:
+            self.assertEqual(detail[field], reviewed[field])
+
     def test_legacy_contest_uses_final_track_date_without_losing_the_first(self):
         url = "https://cqc-admin.yeeol.com/api/News/newsDetail?id=126"
         title = "创青春大赛延长报名时间公告"
@@ -558,7 +602,8 @@ class PhaseTwo(unittest.TestCase):
                 self.assertTrue(file["包内"].endswith(".pdf"))
                 self.assertIn(f"%版{version}".encode(), archive.read(file["包内"]))
                 links = [row[5].hyperlink for row in index.iter_rows(min_row=2) if row[0].value == number.value]
-                self.assertEqual([unquote(link.target) for link in links if link], [file["包内"]])
+                self.assertEqual([link.target for link in links if link], [file["包内"]])
+                self.assertRegex(file["包内"], r"^attachments/policies/\d+/\d+\.pdf$")
             missing, = [row for row in index.iter_rows() if row[2].value == "未下载的申请表.docx"]
             self.assertEqual(missing[4].value, "未取得")
             self.assertIsNone(missing[5].hyperlink)
@@ -706,6 +751,10 @@ class PhaseTwo(unittest.TestCase):
                     name, = (name for name in archive.namelist() if "扶持政策" in name and name.endswith(".xlsx"))
                     index = load_workbook(BytesIO(archive.read(name)))["政策原件与附件"]
                     self.assertEqual([row[2].value for row in index.iter_rows(min_row=2)], ["原文.html", "申请表.pdf"])
+                    for row, item in zip(index.iter_rows(min_row=2), manifest, strict=True):
+                        self.assertEqual(row[5].hyperlink.target, item["包内"])
+                        self.assertEqual(row[8].value, item["包内"])
+                        self.assertRegex(item["包内"], r"^attachments/policies/\d+/\d+\.(html|pdf)$")
         saved = self.api("GET", f"records/policies/{identifier}/attachments").json()
         self.assertEqual(len(saved), len(samples))
 
