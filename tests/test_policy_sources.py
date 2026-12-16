@@ -6,12 +6,14 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from bs4 import BeautifulSoup
 from sqlalchemy import select
 
 from app.collectors import startup_sh
 from app.collectors.js_browser import JSBrowser
+from app.collectors.notices import NoticeCollector
 from app.collectors.policies import PolicyCollector, policy_type
 from app.db import CONFIG, Database, records
 from app.errors import Cancelled
@@ -28,6 +30,53 @@ class PolicySources(TestCase):
 
     def listing(self, **extra):
         return {"url": "https://www.tiaozhanbei.net/tzb/notice", "type": "application", **extra}
+
+    def test_donghua_unreachable_primary_falls_back_once_and_keeps_partial_status(self):
+        primary = "https://jw.dhu.edu.cn/tzggwxszl/list.htm"
+        backup = "https://news.dhu.edu.cn/6411/list.htm"
+        second = "https://news.dhu.edu.cn/6411/list2.htm"
+        target = "https://news.dhu.edu.cn/2026/0322/c9188a424050/page.htm"
+        listing = next(item for item in self.config["listings"] if item["url"] == primary)
+        self.config["listings"] = [listing]
+        self.ctx.dry_run = True
+        self.ctx.wait = Mock()
+
+        def page(body):
+            return httpx.Response(200, content=("<ul class='news_UlA'>" + body + "</ul>").encode())
+
+        for blocked in (httpx.ConnectTimeout, httpx.ConnectError, 403):
+            with self.subTest(blocked=blocked):
+                calls = []
+                self.ctx.partial = False
+                self.ctx.log.reset_mock()
+                self.ctx.failure.reset_mock()
+
+                def respond(request):
+                    url = str(request.url)
+                    calls.append(url)
+                    if url == primary:
+                        if blocked == 403:
+                            return httpx.Response(403)
+                        raise blocked("fixture", request=request)
+                    if url == backup:
+                        return page("<li><h3><a href='/other.htm'>普通公示</a></h3></li>"
+                                    "<li><a class='next' href='list2.htm'>下一页</a></li>")
+                    self.assertEqual(url, second)
+                    return page(f"<li><h3><a href='{target}'>关于开展2026年上海市女大学生创新创业大赛的通知</a></h3>2026-03-22</li>")
+
+                with httpx.Client(transport=httpx.MockTransport(respond)) as self.collector.client:
+                    result = list(NoticeCollector.articles(self.collector))
+                if blocked == 403:
+                    self.assertEqual(calls, [primary])
+                    self.assertEqual(result, [])
+                    self.ctx.failure.assert_called_once()
+                    self.assertFalse(self.ctx.partial)
+                else:
+                    self.assertEqual(calls, [primary, backup, second])
+                    self.assertEqual(result, [(target, "2026-03-22")])
+                    self.ctx.failure.assert_not_called()
+                    self.assertTrue(self.ctx.partial)
+                    self.assertIn("原栏目覆盖仍不完整", self.ctx.log.call_args[0][1])
 
     def test_hai_ju_uses_detail_headline_and_excludes_launch_coverage(self):
         url = "https://www.sh-italent.com/Article/202604/202604150004.shtml"
@@ -113,6 +162,10 @@ class PolicySources(TestCase):
                 self.assertFalse(entries(name, stamp))
         self.assertFalse(entries("创业补贴申报通知", "2026-01-01", "申请企业须在浦东新区注册。"))
         self.assertFalse(entries("创业补贴申报通知", "2026-01-01", "在杭州市注册的企业可以申请。"))
+        self.assertTrue(entries("市级创业补贴申报通知", "2026-01-01",
+                                "申请企业须在上海市注册，培训地点为徐汇区。"))
+        self.assertFalse(entries("创业补贴申报通知", "2026-01-01",
+                                 "培训地点在普陀区，企业须在徐汇区注册。"))
         for areas in ("上海市、江苏省、浙江省、安徽省", "江苏省、上海市或浙江省", "江苏省、浙江省和上海市"):
             with self.subTest(areas=areas):
                 self.assertTrue(entries("长三角联合创新项目申报通知", "2026-01-01", f"申报企业须注册在{areas}。"))
@@ -125,6 +178,13 @@ class PolicySources(TestCase):
             item = {"name": "科技创新项目申报通知", "code": "abc", "content": "支持科技创新", **value}
             with patch.object(self.collector, "_resolve_ssme_page", side_effect=AssertionError("不请求范围外的原文")):
                 self.assertFalse(list(self.collector.cloud_entries(item, "application")))
+
+    def test_attachment_download_button_uses_title_and_keeps_filename(self):
+        raw = ('<meta charset="utf-8"><h1>上海市创新项目申报通知</h1><article>'
+               '<p>请下载申报表。</p><a href="file.pdf" title="申报指南.pdf">附件下载</a>'
+               '<a href="info.docx">点击下载附件</a><a href="info.docx">项目申请表</a></article>').encode()
+        _, _, _, files = self.collector.parts("https://kjy.ecnu.edu.cn/notice.htm", raw, "2026-12-01")
+        self.assertEqual([f.filename for f in files[1:]], ["申报指南.pdf", "项目申请表.docx"])
 
     def dipa_detail(self):
         return ('<meta charset="utf-8"><title>赛事官网 - 通知公告</title>'

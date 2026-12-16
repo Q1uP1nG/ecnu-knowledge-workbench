@@ -20,7 +20,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .db import digest, org, paper_doi_conflicts, paper_keys, patent_keys, patent_publications, patent_revoked_keys, records
-from .export import EXCEL_SHEETS, FACULTY_UNIT_COLUMN, SCHOOL_KINDS, TRUNCATION_NOTE, column_names, export_cell, save_excel
+from .export import (EXCEL_SHEETS, FACULTY_UNIT_COLUMN, SCHOOL_KINDS, TRUNCATION_NOTE, column_names,
+                     export_cell, policy_excel_files, policy_excel_values, policy_file_evidence, save_excel)
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import POLICY_CALCULATED, DATES, PATENT_NUMBER_FIELDS, RESEARCH, SPECS, clean_values
 from .store import Conflict, doi_key, find_patent_number, unit_links, write_record
@@ -312,6 +313,7 @@ class RecordIndex:
     def __init__(self, conn, kind):
         self.kind = kind
         self.conn = conn
+        self.policy_files = None
         self.by_id, self.codes, self.strong, self.names = {}, {}, defaultdict(set), defaultdict(set)
         existing = [dict(record) for record in conn.execute(select(records[kind])).mappings()]
         if kind == "papers":
@@ -332,6 +334,13 @@ class RecordIndex:
             for key, record_id in conn.execute(alias_query):
                 self.strong[key].add(record_id)
 
+    def displayed_policy(self, record):
+        if self.policy_files is None:
+            self.policy_files = policy_excel_files(self.conn)
+            self.file_evidence = policy_file_evidence(self.conn)
+        return policy_excel_values(record["values"], record["source_url"],
+                                   self.policy_files[record["id"]], self.file_evidence)
+
     def find(self, row):
         code = row.values.get(SPECS[self.kind].code)
         strong, name = identity(self.kind, row.values)
@@ -347,6 +356,14 @@ class RecordIndex:
         if not matches:
             matches = {record_id for record_id in self.names[name]
                        if not strong or not identity(self.kind, self.by_id[record_id]["values"])[0]}
+        if len(matches) > 1 and self.kind == "policies":
+            # Only an unchanged export can disambiguate a title shared by several notices.
+            if row.values.get("文件信息") and row.values.get("政策摘要"):
+                exact = [ident for ident in matches
+                         if row.values.items() <= self.displayed_policy(self.by_id[ident]).items()]
+                if len(exact) == 1:
+                    return exact[0]
+            raise ValueError("匹配到多条同名政策，无法唯一核对原记录，请在工作台中逐条编辑")
         if len(matches) > 1:
             raise ValueError("匹配到多条已有记录，请填写明确的编号、信用代码或 DOI")
         return next(iter(matches), None)
@@ -561,6 +578,12 @@ def save_groups(conn, rows, summary, errors, review_status, overwrite_review, ri
         values = merge_rows(group, previous, errors, replacements)
         if len(errors) != count:
             continue
+        if kind == "policies" and old and ("来源" in values or "政策附件" in values):
+            # Excel displays filenames in place of the stored source and attachment metadata.
+            displayed = indexes[kind].displayed_policy(old)
+            for field in ("来源", "政策附件"):
+                if field in values and values[field] == displayed[field]:
+                    del values[field]
         actions = summary[kind]
         if old and not supplied and (not overwrite_review or review_status == old["review_status"]) and all(
                 previous.get(field) == value for field, value in values.items()):

@@ -15,7 +15,7 @@ from .base import BaseCollector, FetchError, clean, link, preferred, text_of
 from .js_browser import JSBrowser
 
 SKIP_TITLES = {"分享到", "分享", "打印", "关闭", "字号", "字体", "服务资源库"}
-GENERIC_FILE_LABEL = re.compile(r"(?:点击|文件)?(?:查看|下载)(?:\s*PDF)?", re.I)
+GENERIC_FILE_LABEL = re.compile(r"(?:点击|文件|附件)?(?:查看|下载)(?:\s*(?:PDF|附件|文件))?", re.I)
 
 
 def notice_date(text):
@@ -75,10 +75,12 @@ def archived_originals(url, title, article, raw, selector, *, extra=()):
     for anchor, document_title in links:
         embedded_pdf = anchor.get("pdfsrc") if "wp_pdf_player" in anchor.get("class", ()) else ""
         target = link(url, (anchor.get("href") or embedded_pdf or "").strip(), host if document_title else None)
-        if not target or target in originals:
+        if not target or target == url:
             continue
         path = PurePosixPath(unquote(urlsplit(target).path))
         if path.suffix.lower() not in DOCUMENT_SUFFIXES:
+            continue
+        if target in originals and originals[target].filename != clean_filename(path.name):
             continue
         label = text_of(anchor).strip("[]【】 ")
         if not label or GENERIC_FILE_LABEL.fullmatch(label):
@@ -134,6 +136,12 @@ class NoticeCollector(BaseCollector):
                         break
                 yield target, published
 
+    @staticmethod
+    def fallback_listing(listing):
+        fallback = listing.get("fallback_listing")
+        if fallback:
+            return listing | fallback | {"fallback_listing": None}
+
     def articles(self):
         selectors = self.config["selectors"]
         full_limit = int(self.config.get("full_page_limit", 15))
@@ -152,10 +160,24 @@ class NoticeCollector(BaseCollector):
             latest_date = ""
             try:
                 while url and url not in visited and len(visited) < page_limit:
-                    if render_js:
-                        page = BeautifulSoup(self._js_browser().fetch_html(url), "lxml")
-                    else:
-                        page = self.html(url)
+                    # An independent backup covers only part of the original listing, never the same pagination.
+                    fallback = self.fallback_listing(listing) if not visited and not render_js else None
+                    try:
+                        if render_js:
+                            page = BeautifulSoup(self._js_browser().fetch_html(url), "lxml")
+                        elif fallback:
+                            page = BeautifulSoup(self.fetch(url, fail_fast_connect=True), "lxml")
+                        else:
+                            page = self.html(url)
+                    except FetchError as exc:
+                        if not fallback or not exc.connection_failed:
+                            raise
+                        self.ctx.partial = True
+                        self.ctx.log("warning", f"原栏目连接失败：{exc}；改采同校备用栏目，原栏目覆盖仍不完整", url)
+                        listing = fallback
+                        url = listing["url"]
+                        host = urlsplit(url).hostname
+                        continue
                     visited.add(url)
                     anchors = page.select(listing.get("list_link") or selectors["list_link"])
                     if not anchors:
@@ -272,7 +294,8 @@ class NoticeCollector(BaseCollector):
 
     def replay(self, pages=None):
         listings = {}
-        for listing in self.config["listings"]:
+        configured = self.config["listings"]
+        for listing in (*configured, *(item for source in configured if (item := self.fallback_listing(source)))):
             root = urlsplit(listing["url"])
             stem, separator, extension = root.path.rpartition(".")
             if listing.get("numbered_pages"):

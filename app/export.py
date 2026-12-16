@@ -1,6 +1,9 @@
+import ast
 import csv
+import gzip
 import json
 import re
+import zlib
 from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
 from functools import cache
@@ -10,8 +13,10 @@ from tempfile import SpooledTemporaryFile, TemporaryDirectory, gettempdir
 from threading import Lock
 from time import monotonic, time
 from uuid import uuid4
+from urllib.parse import unquote, urlsplit
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+from bs4 import BeautifulSoup
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -24,7 +29,7 @@ from sqlalchemy import func, select
 from . import store
 from .policy_identity import is_base_designation, is_learning_recap, wechat_article_url, wechat_non_policy
 from .attachments import attachment_read_lease, archive_matches, clean_filename, original_path
-from .db import attachments, org, paper_org, records, sources
+from .db import attachments, org, paper_org, records, snapshots, sources
 from .errors import NotFound
 from .schema import (AMOUNTS, APPLICATION_STATUS, POLICY_CALCULATED, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, PATENT_NUMBER_FIELDS,
                      LEARNING_ACTIVITY, POLICY, RESEARCH, SERVICE, SPECS)
@@ -49,12 +54,197 @@ WIDE_CHARACTERS = re.compile(r"[\u2e80-\uffef\U00020000-\U0003ffff]")
 POLICY_FILES = "政策原件与附件"
 POLICY_FILE_COLUMNS = ("记录编号", "政策名称", "文件名称", "用途", "状态", "包内文件", "原始入口", "说明", "包内相对路径（请先完整解压）")
 POLICY_FILE_ROLES = {
-    "page_html": "政策原文", "policy_attachment": "政策附件",
+    "page_html": "政策原文网页", "policy_original": "政策原件", "policy_attachment": "政策附件",
     "policy_reprint": "服务云转载", "contest_reprint": "赛事转载",
     "manual_upload": "手动归档", "attachment_hint": "附件线索",
 }
 POLICY_FILE_STATUSES = {"downloaded": "已打包", "manual": "已打包", "failed": "未取得",
                         "link_only": "仅有入口", "no_attachment": "无归档记录"}
+
+POLICY_SOURCE_FILE_ROLES = {"page_html", "policy_reprint", "contest_reprint"}
+POLICY_EXCEL_FILE_ROLES = POLICY_SOURCE_FILE_ROLES | {"policy_attachment", "manual_upload", "attachment_hint"}
+POLICY_ATTACHMENT_HINT = re.compile(r"^(?:见|详见)(?:原文|原发布页|附件发布页)|[（(](?:二维码|小程序)[）)]|^https?://", re.I)
+POLICY_FILE_LAYOUT_NAMES = {"无", "待核实", "见政策附件栏"}
+POLICY_FILE_INFO_SUFFIX = re.compile(r"[（(](?:HTML|PDF|DOCX?|WORD|XLSX?|EXCEL|ZIP|7Z|PNG|JPEG|WEBP)\s*[，,].*[）)]$", re.I)
+POLICY_SOURCE_FILENAME = re.compile(r"\.(?:s?html?|pdf|docx?|xlsx?|zip|7z|png|jpe?g|webp)$", re.I)
+
+POLICY_FILE_URL_TOKEN = re.compile(r"(?:[0-9]{6,}|[0-9a-f-]{16,}|(?=[A-Za-z0-9_-]*[A-Za-z])(?=(?:[A-Za-z_-]*\d){4})[A-Za-z0-9_-]{25,})", re.I)
+POLICY_ATTACHMENT_NUMBER = re.compile(r"^\s*\d{1,3}[.．、]\s*(?=\S.*\.[A-Za-z0-9]+$)")
+STARTUP_TEMPLATE_LABELS = {
+    ("templateUrl", "promise"): "承诺书",
+    ("templateUrl", "promise", "team"): "承诺书（团队）",
+    ("templateUrl", "promise", "company"): "承诺书（企业）",
+    ("templateUrl", "promiseTeam"): "承诺书（团队）",
+    ("templateUrl", "promiseCompany"): "承诺书（企业）",
+    ("templateUrl", "mainDocUrl"): "主申报材料",
+    ("templateUrl", "baseDocUrl"): "基础申报材料",
+    ("templateUrl", "application"): "申报书",
+    ("templateUrl", "applicationPdf"): "申报书",
+    ("templateUrl", "promisePdf"): "承诺书",
+    ("applicationTemplateFile",): "申报模板",
+    ("commitmentTemplateFile",): "承诺书模板",
+    ("bpTemplateFiles",): "商业计划书模板",
+}
+
+
+def startup_attachment_labels(data):
+    from .collectors.startup_sh import professional_events, public_file
+
+    def items(value, keys=()):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                yield from items(item, (*keys, key))
+        elif isinstance(value, list):
+            for item in value:
+                yield from items(item, keys)
+        elif (target := public_file(value)) and (label := STARTUP_TEMPLATE_LABELS.get(keys)):
+            yield target, label
+
+    for page_url, _, _, detail in professional_events(data):
+        names = defaultdict(set)
+        for target, label in items(detail):
+            names[target].add(label)
+        for target, labels in names.items():
+            if labels == {"承诺书（团队）", "承诺书（企业）"}:
+                label = "承诺书（团队及企业）"
+            elif len(labels) == 1:
+                label = next(iter(labels))
+            else:
+                continue
+            ext = Path(unquote(urlsplit(target).path)).suffix.lower()
+            if POLICY_SOURCE_FILENAME.search(ext):
+                yield (page_url, target), label + ext
+
+
+def policy_file_evidence(conn):
+    from .collectors.base import link
+    from .collectors.startup_sh import PROFESSIONAL, public_data
+
+    table = records["policies"]
+    current = (select(snapshots.c.url, snapshots.c.content_gzip,
+                      func.row_number().over(partition_by=snapshots.c.url,
+                                             order_by=(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc())).label("rank"))
+               .where(snapshots.c.source_id == "shanghai_policies", snapshots.c.http_status == 200,
+                      (snapshots.c.url == PROFESSIONAL) | (
+                          (snapshots.c.url.like("https://stcsm.sh.gov.cn/%")
+                           | snapshots.c.url.like("https://jw.dhu.edu.cn/%"))
+                          & snapshots.c.content_type.like("text/html%")
+                          & snapshots.c.url.in_(select(table.c.source_url))))
+               .subquery())
+    primary, labels = defaultdict(dict), {}
+    for page, compressed in conn.execute(select(current.c.url, current.c.content_gzip).where(current.c.rank == 1)):
+        try:
+            raw = gzip.decompress(compressed)
+            if page == PROFESSIONAL:
+                labels.update(startup_attachment_labels(public_data(raw)))
+                continue
+        except (ValueError, TypeError, OSError, EOFError, zlib.error):
+            continue
+        document = BeautifulSoup(raw, "lxml")
+        if urlsplit(page).hostname == "jw.dhu.edu.cn":
+            for body in document.select(".wp_articlecontent"):
+                players = body.select(".wp_pdf_player[pdfsrc]")
+                for player in players:
+                    hint = player.get("sudyfile-attr", "")
+                    if not isinstance(hint, str) or len(hint) > 512:
+                        continue
+                    try:
+                        metadata = ast.literal_eval(hint)
+                    except (ValueError, SyntaxError):
+                        continue
+                    target = link(page, player["pdfsrc"], "jw.dhu.edu.cn")
+                    title = metadata.get("title") if isinstance(metadata, dict) else None
+                    if not target or not isinstance(title, str) or not title.lower().endswith(".pdf"):
+                        continue
+                    title = clean_filename(title)
+                    if len(players) == 1 and not body.get_text(" ", strip=True):
+                        primary[page][target] = title
+                    else:
+                        labels[page, target] = title
+            continue
+        for section in document.select(".xgfj_wrap"):
+            heading = section.find("div", recursive=False, string=re.compile(r"^\s*[【〖]?原文下载[】〗]?\s*$"))
+            if heading is None:
+                continue
+            for a in section.select("a[href]"):
+                name = a.get_text(" ", strip=True)
+                target = link(page, a["href"].strip(), urlsplit(page).hostname)
+                if target and name and POLICY_SOURCE_FILENAME.search(name):
+                    primary[page][target] = clean_filename(name)
+    return primary, labels
+
+
+def policy_attachment_name(raw_name, page, url, evidence):
+    name = POLICY_ATTACHMENT_NUMBER.sub("", raw_name.strip())
+    suffix = Path(name).suffix
+    if POLICY_FILE_URL_TOKEN.fullmatch(Path(name).stem):
+        return evidence[1].get((page, url)) or f"名称待核实（{suffix.lstrip('.').upper() or '文件'}）"
+    return name
+
+
+def policy_excel_files(conn):
+    by_record = defaultdict(list)
+    query = (select(attachments.c.record_id, attachments.c.role, attachments.c.source_url, attachments.c.filename,
+                    attachments.c.mime_type)
+             .where(attachments.c.kind == "policies", attachments.c.role.in_(POLICY_EXCEL_FILE_ROLES))
+             .order_by(attachments.c.id))
+    for file in conn.execute(query).mappings():
+        by_record[file["record_id"]].append(file)
+    return by_record
+
+
+def policy_image(file):
+    return (file.get("mime_type") or "").lower().startswith("image/")
+
+
+def policy_excel_values(values, source_url, files, evidence):
+    source_files = [f for f in files if f["role"] in POLICY_SOURCE_FILE_ROLES and (f["filename"] or "").strip()]
+    linked = {f["source_url"] for f in files if f["role"] == "policy_attachment" and not policy_image(f)}
+    published_originals = {url: name for url, name in evidence[0].get(source_url, {}).items() if url in linked}
+    original = next(iter(published_originals.values()), "") or next((f["filename"].strip() for f in source_files if f["source_url"] == source_url), "")
+    if not original:
+        info = POLICY_FILE_INFO_SUFFIX.sub("", str(values.get("文件信息") or "")).strip()
+        legacy = str(values.get("来源") or "").strip()
+        original = next((name for name in (info, legacy)
+                         if POLICY_SOURCE_FILENAME.search(name) and not re.search(r"[/\\]", name)), "")
+    if not original and source_files:
+        original = source_files[0]["filename"].strip()
+
+    # The publisher's “原文下载” section is role evidence. A matching title alone is not.
+    known_metadata_names = set(published_originals.values())
+    attachment_names = {}
+
+    def add_attachment(name, url=""):
+        display = policy_attachment_name(name, source_url, url, evidence)
+        token = ("unnamed", url or name) if display.startswith("名称待核实（") else ("name", display)
+        attachment_names[token] = display
+
+    for file in files:
+        name, role, url = (file["filename"] or "").strip(), file["role"], file["source_url"]
+        if not name or role not in {"policy_attachment", "manual_upload"}:
+            continue
+        known_metadata_names.add(name)
+        if policy_image(file) or (role == "policy_attachment" and url in published_originals):
+            continue
+        if name in POLICY_FILE_LAYOUT_NAMES or POLICY_ATTACHMENT_HINT.search(name):
+            continue
+        add_attachment(name, url)
+    legacy_list = str(values.get("政策附件") or "")
+    for name in sorted(known_metadata_names, key=len, reverse=True):
+        legacy_list = re.sub(r"(?:^|(?<=[、\n]))\s*" + re.escape(name) + r"\s*(?=[、\n]|$)", "", legacy_list)
+    # A list number followed by 、 is not itself a filename.
+    legacy_list = re.sub(r"(^|[、\n])\s*\d{1,3}、\s*", r"\1", legacy_list)
+    declared = [name.strip() for name in re.split(r"[、\n]+", legacy_list) if name.strip()]
+    unresolved = any(name == "待核实" or POLICY_ATTACHMENT_HINT.search(name) for name in declared)
+    unresolved |= bool(linked - published_originals.keys()) or any(f["role"] == "attachment_hint" for f in files)
+    for name in declared:
+        if name in POLICY_FILE_LAYOUT_NAMES or POLICY_ATTACHMENT_HINT.search(name):
+            continue
+        add_attachment(name)
+    names = attachment_names.values()
+    attachment_list = ("\n".join(f"{i}. {name}" for i, name in enumerate(names, 1))
+                       if len(names) > 1 else next(iter(names), "待核实" if unresolved else "无"))
+    return values | {"来源": original or ("待核实" if source_url else None), "政策附件": attachment_list}
 
 
 def export_records(conn, kind, review, *, filters=(), as_of=None, db=None, for_archive=False):
@@ -124,9 +314,14 @@ def data_row_height(values, widths):
     return 18 + (max_lines - 1) * 16
 
 
-def write_row(sheet, target, values, *, header=False, widths=None, links=None):
+def write_row(sheet, target, values, *, header=False, widths=None, links=None, numbered_column=None):
     cells = []
-    sheet.row_dimensions[target].height = 24 if header else data_row_height(values, widths)
+    height = 24 if header else data_row_height(values, widths)
+    if numbered_column and isinstance(names := values[numbered_column - 1], str) and "\n" in names:
+        width = widths[numbered_column] - 2
+        lines = sum(max(1, (len(v) + len(WIDE_CHARACTERS.findall(v)) + width - 1) // width) for v in names.splitlines())
+        height = max(height, min(409, 18 + (lines - 1) * 16))
+    sheet.row_dimensions[target].height = height
     for i, value in enumerate(values, 1):
         if isinstance(value, str):
             value = ILLEGAL_CHARACTERS_RE.sub("", value)
@@ -190,10 +385,11 @@ def excel_filename(kind, stamp=None):
 
 
 def save_excel(conn, review, target, strict=False, *, kinds_filter=None, template=False, filters=(),
-               policy_manifest=None, as_of=None, db=None):
+               policy_manifest=None, as_of=None, db=None, file_evidence=None):
     workbook = Workbook(write_only=not template)
     try:
-        return _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters, policy_manifest, as_of, db)
+        return _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters, policy_manifest,
+                           as_of, db, file_evidence)
     except BaseException:
         if workbook.write_only:
             for sheet in workbook:
@@ -205,7 +401,7 @@ def save_excel(conn, review, target, strict=False, *, kinds_filter=None, templat
         raise
 
 
-def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters, policy_manifest, as_of, db):
+def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, filters, policy_manifest, as_of, db, file_evidence):
     if template:
         workbook.remove(workbook.active)
     affected = set()
@@ -221,6 +417,9 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
             fields += ("记录编号", "原件与附件")
         widths = {i: 46 if field in WIDE_FIELDS else max(16, len(field) * 2 + 3)
                   for i, field in enumerate(fields, 1)}
+        if kind == "policies" and not template:
+            for field in ("来源", "政策附件"):
+                widths[fields.index(field) + 1] = 36
         for i, width in widths.items():
             sheet.column_dimensions[get_column_letter(i)].width = width
         row_index = 1
@@ -249,6 +448,10 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
                     hints.append("填写工作台院系名称。留空保留已有的关联院系。")
                 if hint := "\n".join(filter(None, hints)):
                     sheet.cell(row_index, index).comment = Comment(hint, "知识库工作台")
+        policy_files = policy_excel_files(conn) if kind == "policies" and not template else {}
+        if kind == "policies" and not template and file_evidence is None:
+            file_evidence = policy_file_evidence(conn)
+        numbered_column = fields.index("政策附件") + 1 if kind == "policies" and not template else None
         row_index += 1
         if template:
             write_row(sheet, row_index, [None] * len(fields), widths=widths)
@@ -260,6 +463,8 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
                     if kind == "patents":
                         entry = entry | {field: str(entry[field]) for field in PATENT_NUMBER_FIELDS
                                          if entry.get(field) is not None}
+                    if kind == "policies":
+                        entry = policy_excel_values(entry, row["source_url"], policy_files.get(row["id"], ()), file_evidence)
                     values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
                     url = row["source_url"] or ""
                     links = {}
@@ -270,7 +475,7 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
                         values[-2:] = [code, "查看原件与附件"]
                         links[len(fields)] = Hyperlink(ref=f"{get_column_letter(len(fields))}{row_index}",
                                                        location=f"'{POLICY_FILES}'!A{original_index[code]}")
-                    write_row(sheet, row_index, values, widths=widths, links=links)
+                    write_row(sheet, row_index, values, widths=widths, links=links, numbered_column=numbered_column)
                     row_index += 1
         sheet.auto_filter.ref = sheet.dimensions if template else f"A1:{get_column_letter(len(fields))}{row_index-1}"
     if policy_manifest is not None:
@@ -461,12 +666,14 @@ def bundle_file(db, review, strict=False, *, school=False, include_originals=Tru
             truncated = 0
             workbooks = ("policies",) if policies else ("research",) if school else BUNDLE_WORKBOOKS
             with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=1) as archive:
-                manifest = (archive_originals(db, conn, archive, review, kinds=kinds)
+                evidence = policy_file_evidence(conn) if "policies" in kinds else None
+                manifest = (archive_originals(db, conn, archive, review, kinds=kinds, evidence=evidence)
                             if include_originals else None)
                 for kind in workbooks:
                     selected = SCHOOL_KINDS if kind == "research" else (kind,)
                     truncated += save_excel(conn, review, workbook, strict, kinds_filter=selected, as_of=as_of, db=db,
-                                            policy_manifest=manifest if kind == "policies" and manifest else None)
+                                            policy_manifest=manifest if kind == "policies" and manifest else None,
+                                            file_evidence=evidence)
                     archive.write(workbook, "华东师大扶持政策.xlsx" if policies else excel_filename(kind, stamp),
                                   compress_type=ZIP_STORED)
                 if include_originals:
@@ -516,14 +723,28 @@ def archive_component(value):
     return clean_filename(portable)
 
 
+def policy_archive_path(code, file_id, display_name, source_name, used):
+    folder = code if re.fullmatch(r"[0-9]{1,20}", code) else f"file-{file_id}"
+    prefix = f"attachments/policy/{folder}/"
+    # Excel treats a literal # as a document fragment in a local hyperlink.
+    name = archive_component(display_name or source_name).replace("#", "＃")
+    extension = Path(name).suffix
+    stem = name.removesuffix(extension)
+    if not extension:
+        extension = Path(source_name).suffix
+    number = 1
+    while True:
+        tail = (f" ({number})" if number > 1 else "") + extension
+        budget = ZIP_MAX_PATH_BYTES - len((prefix + tail).encode("utf-8"))
+        short = stem.encode("utf-8")[:budget].decode("utf-8", "ignore").rstrip(" .")
+        path = prefix + short + tail
+        if path.casefold() not in used:
+            used.add(path.casefold())
+            return path
+        number += 1
+
+
 def archive_path(group, code, title, file_id, source_name):
-    if group == POLICY:
-        # Keep Excel's external relationship short and identical to the ZIP member name.
-        folder = code if re.fullmatch(r"[0-9]{1,20}", code) else f"file-{file_id}"
-        suffix = Path(source_name).suffix.lower()
-        if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
-            suffix = ".bin"
-        return f"attachments/policies/{folder}/{file_id:04d}{suffix}"
     label = archive_component(f"{code}_{title}")
     filename = archive_component(source_name)
     prefix = f"attachments/{group}/{label}/{file_id:04d}_"
@@ -543,8 +764,9 @@ def archive_path(group, code, title, file_id, source_name):
     return prefix + filename
 
 
-def archive_originals(db, conn, archive, review, *, kinds):
+def archive_originals(db, conn, archive, review, *, kinds, evidence):
     manifest = []
+    policy_paths = set()
     policy_config = getattr(db, "config", {}).get("sources", {}).get("shanghai_policies", {})
     mirrors = {f"policy_attachment:{url}": mirror["sha256"]
                for url, mirror in policy_config.get("attachment_mirrors", {}).items()}
@@ -556,8 +778,7 @@ def archive_originals(db, conn, archive, review, *, kinds):
             relevant = relevant.where(table.c.review_status == review)
         by_record = defaultdict(list)
         for file in conn.execute(relevant.order_by(attachments.c.id)).mappings():
-            if kind == "policies" and (file["role"] in {"page_image", "policy_ocr"}
-                                       or (file["mime_type"] or "").lower().startswith("image/")):
+            if kind == "policies" and (file["role"] in {"page_image", "policy_ocr"} or policy_image(file)):
                 continue
             by_record[file["record_id"]].append(file)
         group = f"{spec.sheet}_{spec.label}" if spec.sheet == RESEARCH else spec.sheet
@@ -614,9 +835,16 @@ def archive_originals(db, conn, archive, review, *, kinds):
                         role = copy_roles[file["source_url"]]
                     elif file["source_url"].startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="):
                         role = "policy_reprint"
+                display_name = file["filename"]
+                if kind == "policies" and role in {"policy_attachment", "manual_upload"}:
+                    official = evidence[0].get(row["source_url"], {})
+                    if role == "policy_attachment" and file["source_url"] in official:
+                        role, display_name = "policy_original", official[file["source_url"]]
+                    elif display_name:
+                        display_name = policy_attachment_name(display_name, row["source_url"], file["source_url"], evidence)
                 item.update({"种类": role, "状态": file["fetch_status"], "来源": file["source_url"],
                              "原因": file["error_message"] or "", "sha256": file["sha256"] or "",
-                             "类型": file["mime_type"] or "", "字节": file["size_bytes"] or "", "文件名": file["filename"]})
+                             "类型": file["mime_type"] or "", "字节": file["size_bytes"] or "", "文件名": display_name})
                 if role == "attachment_hint" and not item["原因"]:
                     item["原因"] = "附件由原发布页提供，请打开原始入口查看。"
                 if file["fetch_status"] in {"downloaded", "manual"}:
@@ -625,11 +853,14 @@ def archive_originals(db, conn, archive, review, *, kinds):
                         item.update({"状态": "failed", "原因": reason})
                     elif path:
                         key = None
-                        if kind == "policies" and role == "policy_attachment" and file["sha256"]:
-                            key = (file["sha256"], file["mime_type"], Path(file["filename"]).suffix.lower())
+                        if kind == "policies" and file["role"] == "policy_attachment" and file["sha256"]:
+                            key = (file["sha256"], file["mime_type"], display_name, Path(file["filename"]).suffix.lower())
                         arc = packed_attachments.get(key)
                         if arc is None:
-                            arc = archive_path(group, code, title, file["id"], file["filename"])
+                            if kind == "policies":
+                                arc = policy_archive_path(code, file["id"], display_name, file["filename"], policy_paths)
+                            else:
+                                arc = archive_path(group, code, title, file["id"], file["filename"])
                             try:
                                 method = ZIP_STORED if Path(arc).suffix.lower() in COMPRESSED_SUFFIXES else ZIP_DEFLATED
                                 archive.write(path, arc, compress_type=method)

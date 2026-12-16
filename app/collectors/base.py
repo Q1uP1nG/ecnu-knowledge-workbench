@@ -68,9 +68,10 @@ def link(base, value, host=None):
 
 
 class FetchError(RuntimeError):
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, *, connection_failed=False):
         super().__init__(message)
         self.status = status
+        self.connection_failed = connection_failed
 
 
 class BaseCollector(ABC):
@@ -134,7 +135,7 @@ class BaseCollector(ABC):
         raise FetchError("采集请求重定向次数过多")
 
     def fetch(self, url, *, params=None, data=None, json_body=None, headers=None, follow_redirects=True,
-              cache_response=True, https_redirect_host=None, cache_if=None, require_body=False):
+              cache_response=True, https_redirect_host=None, cache_if=None, require_body=False, fail_fast_connect=False):
         method = "GET" if data is None and json_body is None else "POST"
         host = urlsplit(url).netloc
         retries = self.http["retries"]
@@ -195,7 +196,10 @@ class BaseCollector(ABC):
             except (NetworkBoundary, ResponseTooLarge) as exc:
                 raise FetchError(str(exc)) from None
             except httpx.RequestError as exc:
-                error = FetchError(f"网络请求失败（{type(exc).__name__}）")
+                connect_failure = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                error = FetchError(f"网络请求失败（{type(exc).__name__}）", connection_failed=connect_failure)
+                if fail_fast_connect and connect_failure:
+                    raise error from None
             if attempt == retries:
                 raise error
             self.ctx.log("warning", f"{error}，准备第 {attempt + 1} 次重试", public_url(url))

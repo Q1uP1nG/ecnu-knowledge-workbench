@@ -610,6 +610,11 @@ sources:
         type: application
         title_keywords: ["女大学生", "女性创新创业", "挑战杯", "创业计划", "创新创业大赛"]
         require_notice: true
+        # 校新闻网公告曾发布同类赛事；主栏目连不上时补采，不等同于完整覆盖。
+        fallback_listing:
+          url: https://news.dhu.edu.cn/6411/list.htm
+          list_link: '.news_UlA li h3 a[href]'
+          next_page: '.wp_paging .page_nav a, a.next, a[rel="next"], a[title="下一页"]'
       - url: https://fwh.shnu.edu.cn/16613/list.htm
         type: application
         title_keywords: ["上海市女大学生创新创业大赛"]

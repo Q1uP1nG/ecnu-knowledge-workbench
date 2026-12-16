@@ -1440,8 +1440,9 @@ class PolicyCollector(NoticeCollector):
             return False
         if outside_policy_area(title + "\n" + str(info.get("department") or ""), district):
             return False
-        for line in lines:
-            if (re.search(r"(?:须|应|限|仅|注册地|注册登记地|工商注册|纳税地|注册在|注册于|面向).{0,18}(?:区|市|省)(?:内|注册|登记|辖区|的企业|范围|[，。；]|$)"
+        # An event venue in a separate clause does not restrict applicants' registration.
+        for line in (part.strip() for text in lines for part in re.split(r"[，,。；;]", text)):
+            if (re.search(r"(?:须|应|限|仅|注册地|注册登记地|工商注册|纳税地|注册在|注册于|面向).{0,18}(?:区|市|省)(?:内|注册|登记|辖区|的企业|范围|$)"
                           r"|在.{2,12}[区市省](?:内|依法)?(?:注册|登记)", line)
                     or re.fullmatch(r".{2,22}(?:人民政府|科学技术委员会|科学技术局|人力资源和社会保障局)", line)):
                 # Joint calls may explicitly accept entities registered in Shanghai and other provinces.
