@@ -24,12 +24,12 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.hyperlink import Hyperlink
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from . import store
-from .policy_identity import is_base_designation, is_learning_recap, wechat_article_url, wechat_non_policy
+from .policy_identity import CLOUD_POLICY_PREFIX, is_base_designation, is_learning_recap, wechat_article_url, wechat_non_policy
 from .attachments import attachment_read_lease, archive_matches, clean_filename, original_path
-from .db import attachments, org, paper_org, records, snapshots, sources
+from .db import attachments, org, paper_org, policy_keys, records, snapshots, sources
 from .errors import NotFound
 from .schema import (AMOUNTS, APPLICATION_STATUS, POLICY_CALCULATED, CHOICES, COMPANY, DATES, HINTS, INTEGERS, LONG_FIELDS, PATENT_NUMBER_FIELDS,
                      LEARNING_ACTIVITY, POLICY, RESEARCH, SERVICE, SPECS)
@@ -66,7 +66,7 @@ POLICY_EXCEL_FILE_ROLES = POLICY_SOURCE_FILE_ROLES | {"policy_attachment", "manu
 POLICY_ATTACHMENT_HINT = re.compile(r"^(?:见|详见)(?:原文|原发布页|附件发布页)|[（(](?:二维码|小程序)[）)]|^https?://", re.I)
 POLICY_FILE_LAYOUT_NAMES = {"无", "待核实", "见政策附件栏"}
 POLICY_FILE_INFO_SUFFIX = re.compile(r"[（(](?:HTML|PDF|DOCX?|WORD|XLSX?|EXCEL|ZIP|7Z|PNG|JPEG|WEBP)\s*[，,].*[）)]$", re.I)
-POLICY_SOURCE_FILENAME = re.compile(r"\.(?:s?html?|pdf|docx?|xlsx?|zip|7z|png|jpe?g|webp)$", re.I)
+POLICY_SOURCE_FILENAME = re.compile(r"\.(?:s?html?|pdf|docx?|xlsx?|wps|pptx|zip|7z|png|jpe?g|webp)$", re.I)
 
 POLICY_FILE_URL_TOKEN = re.compile(r"(?:[0-9]{6,}|[0-9a-f-]{16,}|(?=[A-Za-z0-9_-]*[A-Za-z])(?=(?:[A-Za-z_-]*\d){4})[A-Za-z0-9_-]{25,})", re.I)
 POLICY_ATTACHMENT_NUMBER = re.compile(r"^\s*\d{1,3}[.．、]\s*(?=\S.*\.[A-Za-z0-9]+$)")
@@ -118,16 +118,19 @@ def startup_attachment_labels(data):
 
 def policy_file_evidence(conn):
     from .collectors.base import link
+    from .collectors.notices import archived_originals
+    from .collectors.policies import POLICY_PDF_COVERS
     from .collectors.startup_sh import PROFESSIONAL, public_data
 
     table = records["policies"]
+    hosts = ("stcsm.sh.gov.cn", "jw.dhu.edu.cn", *POLICY_PDF_COVERS)
+    pages = or_(*(snapshots.c.url.startswith(f"https://{prefix}{host}/") for host in hosts for prefix in ("", "www.")))
     current = (select(snapshots.c.url, snapshots.c.content_gzip,
                       func.row_number().over(partition_by=snapshots.c.url,
                                              order_by=(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc())).label("rank"))
                .where(snapshots.c.source_id == "shanghai_policies", snapshots.c.http_status == 200,
                       (snapshots.c.url == PROFESSIONAL) | (
-                          (snapshots.c.url.like("https://stcsm.sh.gov.cn/%")
-                           | snapshots.c.url.like("https://jw.dhu.edu.cn/%"))
+                          pages
                           & snapshots.c.content_type.like("text/html%")
                           & snapshots.c.url.in_(select(table.c.source_url))))
                .subquery())
@@ -141,6 +144,18 @@ def policy_file_evidence(conn):
         except (ValueError, TypeError, OSError, EOFError, zlib.error):
             continue
         document = BeautifulSoup(raw, "lxml")
+        if selector := POLICY_PDF_COVERS.get(urlsplit(page).hostname.removeprefix("www.")):
+            heading = document.select_one("#ivs_title, .text-tit .flex-tit, .text-tit > div[title]:first-child")
+            title = " ".join(t.strip() for t in heading.find_all(string=True, recursive=False) if t.strip()) if heading else ""
+            covers = archived_originals(page, title or "政策原文", document, raw, None, extra=document.select(selector))
+            for cover in covers[1:]:
+                if not urlsplit(cover.url).path.lower().endswith(".pdf"):
+                    continue
+                name = cover.filename
+                if title and re.fullmatch(r"hfbf\d+_?[a-z]?\.pdf", name, re.I):
+                    name = clean_filename(title + ".pdf")
+                primary[page][cover.url] = name
+            continue
         if urlsplit(page).hostname == "jw.dhu.edu.cn":
             for body in document.select(".wp_articlecontent"):
                 players = body.select(".wp_pdf_player[pdfsrc]")
@@ -185,7 +200,7 @@ def policy_attachment_name(raw_name, page, url, evidence):
 def policy_excel_files(conn):
     by_record = defaultdict(list)
     query = (select(attachments.c.record_id, attachments.c.role, attachments.c.source_url, attachments.c.filename,
-                    attachments.c.mime_type)
+                    attachments.c.mime_type, attachments.c.fetch_status, attachments.c.sha256)
              .where(attachments.c.kind == "policies", attachments.c.role.in_(POLICY_EXCEL_FILE_ROLES))
              .order_by(attachments.c.id))
     for file in conn.execute(query).mappings():
@@ -197,11 +212,32 @@ def policy_image(file):
     return (file.get("mime_type") or "").lower().startswith("image/")
 
 
-def policy_excel_values(values, source_url, files, evidence):
+def policy_originals(source_url, files, evidence):
+    published = evidence[0].get(source_url, {})
+    if not published:
+        return {}
+    documents = [f for f in files if f["role"] == "policy_attachment" and not policy_image(f)]
+    names = {f["source_url"]: published[f["source_url"]] for f in documents if f["source_url"] in published}
+    # An identical PDF can also be archived from a second publisher's page.
+    by_hash = {f["sha256"]: names[f["source_url"]] for f in documents if f.get("sha256") and f["source_url"] in names}
+    for file in documents:
+        if file.get("sha256") in by_hash:
+            names.setdefault(file["source_url"], by_hash[file["sha256"]])
+    return names
+
+
+def policy_excel_values(values, source_url, files, evidence, *, unavailable=()):
+    def missing(file):
+        return (file.get("fetch_status") in ("failed", "link_only")
+                or (file["source_url"], file.get("sha256") or "") in unavailable)
+
     source_files = [f for f in files if f["role"] in POLICY_SOURCE_FILE_ROLES and (f["filename"] or "").strip()]
     linked = {f["source_url"] for f in files if f["role"] == "policy_attachment" and not policy_image(f)}
-    published_originals = {url: name for url, name in evidence[0].get(source_url, {}).items() if url in linked}
-    original = next(iter(published_originals.values()), "") or next((f["filename"].strip() for f in source_files if f["source_url"] == source_url), "")
+    published_originals = policy_originals(source_url, files, evidence)
+    available = {f["source_url"] for f in files if not missing(f)}
+    original = next((name for url, name in published_originals.items() if url in available), "")
+    if not original:
+        original = next((f["filename"].strip() for f in source_files if f["source_url"] == source_url), "")
     if not original:
         info = POLICY_FILE_INFO_SUFFIX.sub("", str(values.get("文件信息") or "")).strip()
         legacy = str(values.get("来源") or "").strip()
@@ -213,11 +249,22 @@ def policy_excel_values(values, source_url, files, evidence):
     # The publisher's “原文下载” section is role evidence. A matching title alone is not.
     known_metadata_names = set(published_originals.values())
     attachment_names = {}
+    versions = defaultdict(dict)
 
-    def add_attachment(name, url=""):
+    def add_attachment(name, url="", *, missing=False, sha=""):
         display = policy_attachment_name(name, source_url, url, evidence)
         token = ("unnamed", url or name) if display.startswith("名称待核实（") else ("name", display)
-        attachment_names[token] = display
+        if missing:
+            attachment_names.setdefault(token, display + "（未取得）")
+        else:
+            if sha and token[0] == "name":
+                copies = versions[display]
+                number = copies.setdefault(sha, len(copies) + 1)
+                if number > 1:
+                    suffix = Path(display).suffix
+                    display = f"{display.removesuffix(suffix)} ({number}){suffix}"
+                    token = ("version", display)
+            attachment_names[token] = display
 
     for file in files:
         name, role, url = (file["filename"] or "").strip(), file["role"], file["source_url"]
@@ -228,7 +275,7 @@ def policy_excel_values(values, source_url, files, evidence):
             continue
         if name in POLICY_FILE_LAYOUT_NAMES or POLICY_ATTACHMENT_HINT.search(name):
             continue
-        add_attachment(name, url)
+        add_attachment(name, url, missing=missing(file), sha=file.get("sha256"))
     legacy_list = str(values.get("政策附件") or "")
     for name in sorted(known_metadata_names, key=len, reverse=True):
         legacy_list = re.sub(r"(?:^|(?<=[、\n]))\s*" + re.escape(name) + r"\s*(?=[、\n]|$)", "", legacy_list)
@@ -247,6 +294,28 @@ def policy_excel_values(values, source_url, files, evidence):
     return values | {"来源": original or ("待核实" if source_url else None), "政策附件": attachment_list}
 
 
+def verified_reprints(conn, rows):
+    """Group only unedited, matching cloud copies with a verified official record in this export."""
+    candidates = {row["id"]: row for row in rows if row["source_id"] == "shanghai_policies"
+                  and not row["locked_fields"] and row["review_status"] == "pending" and row["evidence_date"]}
+    owners = {key: record for key, record in conn.execute(
+        select(policy_keys.c.key, policy_keys.c.record_id).where(policy_keys.c.key.startswith("policy-cloud:")))}
+    separate = set(conn.scalars(select(attachments.c.record_id).where(
+        attachments.c.kind == "policies", attachments.c.role != "policy_reprint")))
+    pairs = defaultdict(list)
+    for record, row in candidates.items():
+        url = row["source_url"] or ""
+        if record in separate or not url.startswith(CLOUD_POLICY_PREFIX):
+            continue
+        owner = owners.get("policy-cloud:" + unquote(url.removeprefix(CLOUD_POLICY_PREFIX)))
+        original = candidates.get(owner)
+        if (original is not None and not (original["source_url"] or "").startswith(CLOUD_POLICY_PREFIX)
+                and row["evidence_date"] == original["evidence_date"]
+                and row["values"].get("政策名称") == original["values"].get("政策名称")):
+            pairs[owner].append(record)
+    return pairs
+
+
 def export_records(conn, kind, review, *, filters=(), as_of=None, db=None, for_archive=False):
     table = records[kind]
     query = (select(table.c.id, table.c.record_code, table.c.source_url, table.c["values"])
@@ -254,12 +323,17 @@ def export_records(conn, kind, review, *, filters=(), as_of=None, db=None, for_a
     if kind == "faculty":
         query = query.outerjoin(org, org.c.id == table.c.org_unit_id).add_columns(org.c.name.label("linked_unit"))
     if kind == "policies":
-        query = query.add_columns(table.c.locked_fields, table.c.source_id)
+        query = query.add_columns(table.c.locked_fields, table.c.source_id, table.c.review_status, table.c.evidence_date)
         if not for_archive:
             query = store.policy_archive_status(query)
             as_of = as_of or store.local_date()
-    for row in conn.execute(query).mappings():
-        if kind == "policies" and not set(row["locked_fields"] or ()) & {"政策名称", "政策摘要"}:
+    rows = conn.execute(query).mappings()
+    if kind != "policies":
+        yield from rows
+        return
+    visible = []
+    for row in rows:
+        if not set(row["locked_fields"] or ()) & {"政策名称", "政策摘要"}:
             values = row["values"]
             title, summary = values.get("政策名称") or "", values.get("政策摘要") or ""
             if (row["source_id"] == "shanghai_policies" and not row["locked_fields"]
@@ -272,7 +346,15 @@ def export_records(conn, kind, review, *, filters=(), as_of=None, db=None, for_a
                 continue
             if wechat_article_url(row["source_url"]) and wechat_non_policy(title, summary.splitlines()):
                 continue
-        yield record_view(kind, row, as_of=as_of, db=db, conn=conn) if kind == "policies" and not for_archive else row
+        visible.append(row)
+    pairs = verified_reprints(conn, visible)
+    grouped = {record for copies in pairs.values() for record in copies}
+    for row in visible:
+        if row["id"] in grouped:
+            continue
+        if for_archive and row["id"] in pairs:
+            row = dict(row, reprint_ids=pairs[row["id"]])
+        yield row if for_archive else record_view(kind, row, as_of=as_of, db=db, conn=conn)
 
 
 def column_names(kind, *, include_calculated=False):
@@ -406,6 +488,10 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
         workbook.remove(workbook.active)
     affected = set()
     original_index = policy_file_index(workbook, policy_manifest) if policy_manifest is not None else {}
+    unavailable = defaultdict(set)
+    for item in policy_manifest or ():
+        if item["库"] == POLICY and item["状态"] == "failed":
+            unavailable[item["编号"]].add((item["来源"], item["sha256"]))
     for kind, sheet_name in EXCEL_SHEETS.items():
         if kinds_filter is not None and kind not in kinds_filter:
             continue
@@ -464,14 +550,15 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
                         entry = entry | {field: str(entry[field]) for field in PATENT_NUMBER_FIELDS
                                          if entry.get(field) is not None}
                     if kind == "policies":
-                        entry = policy_excel_values(entry, row["source_url"], policy_files.get(row["id"], ()), file_evidence)
+                        code = row["record_code"] or f'{row["id"]:04d}'
+                        entry = policy_excel_values(entry, row["source_url"], policy_files.get(row["id"], ()),
+                                                    file_evidence, unavailable=unavailable.get(code, ()))
                     values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
                     url = row["source_url"] or ""
                     links = {}
                     if kind == "policies" and url.startswith(("https://", "http://")):
                         links[fields.index("来源") + 1] = url
                     if paired:
-                        code = row["record_code"] or f'{row["id"]:04d}'
                         values[-2:] = [code, "查看原件与附件"]
                         links[len(fields)] = Hyperlink(ref=f"{get_column_letter(len(fields))}{row_index}",
                                                        location=f"'{POLICY_FILES}'!A{original_index[code]}")
@@ -788,6 +875,9 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
             base = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",
                     "包内": "", "来源": row["source_url"], "原因": "", "sha256": "", "类型": "", "字节": "", "文件名": ""}
             files = by_record.get(row["id"], ())
+            for copy_id in row.get("reprint_ids", ()):
+                files = [*files, *by_record.get(copy_id, ())]
+            official = policy_originals(row["source_url"], files, evidence) if kind == "policies" else {}
             paths = {}
             reprints = [file for file in files if file["role"] in {"policy_reprint", "contest_reprint"}]
             copy_roles = {file["source_url"]: file["role"] for file in reprints}
@@ -833,11 +923,10 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
                         continue
                     if file["source_url"] in copy_roles:
                         role = copy_roles[file["source_url"]]
-                    elif file["source_url"].startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="):
+                    elif file["source_url"].startswith(CLOUD_POLICY_PREFIX):
                         role = "policy_reprint"
                 display_name = file["filename"]
                 if kind == "policies" and role in {"policy_attachment", "manual_upload"}:
-                    official = evidence[0].get(row["source_url"], {})
                     if role == "policy_attachment" and file["source_url"] in official:
                         role, display_name = "policy_original", official[file["source_url"]]
                     elif display_name:

@@ -341,6 +341,20 @@ class PolicySources(TestCase):
             self.assertEqual(browser.fetch_html(url), page.content.return_value)
         check.assert_not_called()
 
+    def test_wechat_direct_connection_error_falls_back_without_masking_both_errors(self):
+        from app.collectors.base import FetchError
+
+        url = "https://mp.weixin.qq.com/s/venture-course"
+        self.collector.options["wechat_links"] = url
+        with patch.object(self.collector, "fetch", side_effect=FetchError("网络请求失败（ConnectTimeout）")), \
+             patch.object(self.collector, "_js_browser") as browser:
+            render = browser.return_value.fetch_html
+            render.return_value = "<div>rendered</div>"
+            self.assertEqual(self.collector.article_html(url), b"<div>rendered</div>")
+            render.side_effect = RuntimeError("浏览器未能加载公开页面")
+            with self.assertRaisesRegex(RuntimeError, "ConnectTimeout.*浏览器未能加载公开页面"):
+                self.collector.article_html(url)
+
     def test_wechat_browser_accepts_tracking_changes_and_rejects_other_articles(self):
         browser = JSBrowser({"max_response_bytes": 4096}, wait_ms=0)
         url = "https://mp.weixin.qq.com/s?__biz=account&mid=1234&idx=1&sn=check"
@@ -495,6 +509,68 @@ class PolicySources(TestCase):
         detail, = self.collector.entries(url, variant.encode(), "")
         self.assertIn("赛道与组别", detail.values["政策摘要"])
         self.assertEqual(detail.values["申报截止时间"], "")
+
+    def test_startup_collects_named_competition_templates_once(self):
+        url = startup_sh.SITE + "/cyds/competition/sensing-innovation?year=2026"
+        root = "https://content.westartglobal.com/2026/"
+        details = {"commitmentTemplateFile": {"path": root + "a.doc", "name": "大赛承诺书.doc"},
+                   "bpTemplateFiles": [{"path": root + "b.pptx", "name": "大赛PPT模板.pptx"},
+                                       {"path": root + "c.doc", "name": "商业计划书建议大纲.doc"},
+                                       {"path": "https://example.org/wrong.doc", "name": "其他文档.doc"}],
+                   "applicationTemplateFile": root + "a.doc"}
+        self.collector.startup_events[url] = ("国际智能传感新质创新大赛", "2026", details)
+        raw = '<meta charset="utf-8"><div><div id="intro">参赛团队应如实填报大赛报名材料。</div></div>'.encode()
+        entry, = self.collector.entries(url, raw, "")
+        self.assertEqual([a.filename for a in entry.attachments[1:]],
+                         ["大赛承诺书.doc", "大赛PPT模板.pptx", "商业计划书建议大纲.doc"])
+        self.assertNotIn("商业计划书建议大纲", entry.values["政策摘要"])
+
+    def test_startup_topic_dialogs_are_distinct_replayable_attachments(self):
+        url = startup_sh.SITE + "/cyds/competition/brain-like-intelligence?year=2026"
+        template = "https://content.westartglobal.com/template.docx"
+        self.collector.startup_events[url] = ("创在上海类脑智能专业赛", "2026", {"applicationTemplateFile": template})
+        page = Mock(url=url)
+        page.goto.return_value = SimpleNamespace(ok=True)
+        page.content.return_value = ('<html><body><div><div id="intro">参赛对象为有意在上海创业的团队，'
+                                     '请按赛题要求报名参赛并提交完整的项目资料。</div>'
+                                     '<div id="attachments">赛题附件</div></div></body></html>')
+        cards, dialog = Mock(), Mock()
+        page.locator.side_effect = lambda selector: cards if selector == "#attachments button" else dialog
+        cards.all_inner_texts.return_value = [f"附件 {n}\n课题{n}\n查看详情" for n in range(1, 7)]
+        details = [f'<h2>附件 {n}：课题{n}</h2><p onclick="bad()">独立正文{n}</p><button>我已了解</button>'
+                   for n in range(1, 7)]
+        details[1] += ('<img src="/IMG_DEFAULT.webp" data-topic-src="//content.westartglobal.com/a.png"><script>bad()</script>'
+                       '<a href="https://example.org/data">数据集</a><a href="javascript:bad()">危险链接</a>')
+        browser = JSBrowser(self.collector.http, wait_ms=0)
+        browser._context = Mock(new_page=Mock(return_value=page))
+        fetch = Mock(return_value=httpx.Response(200, content=b"\x89PNG\r\n\x1a\nimage"))
+        with patch.object(self.collector, "_js_browser", return_value=browser), patch.object(self.collector, "snapshot"), \
+             httpx.Client(transport=httpx.MockTransport(fetch)) as self.collector.client:
+            dialog.inner_html.side_effect = details
+            raw = self.collector.article_html(url)
+            entry, = self.collector.entries(url, raw, "")
+            self.assertEqual(len(entry.attachments), 8)
+            self.assertEqual(entry.attachments[1].url, template)
+            self.assertEqual(len({item.url for item in entry.attachments}), 8)
+            self.assertNotIn("独立正文", entry.values["政策摘要"])
+            for n, item in enumerate(entry.attachments[2:], 1):
+                self.assertEqual(item.role, "policy_attachment")
+                self.assertEqual(item.filename, f"附件{n} 课题{n}.html")
+                self.assertIn(item.filename, entry.values["政策附件"])
+                self.assertIn(f"独立正文{n}", item.content.decode())
+                self.assertNotIn("bad()", item.content.decode())
+                self.assertNotIn("我已了解", item.content.decode())
+            self.assertIn(b"data:image/png;base64,", entry.attachments[3].content)
+            self.assertIn(b"https://example.org/data", entry.attachments[3].content)
+            replay, = self.collector.entries(url, raw, "")
+            self.assertEqual(replay.attachments, entry.attachments)
+            fetch.assert_called_once()
+            self.assertEqual(str(fetch.call_args.args[0].url), "https://content.westartglobal.com/a.png")
+            dialog.inner_html.side_effect = [details[0], details[0], TimeoutError(), *details[3:]]
+            partial, = self.collector.entries(url, self.collector.article_html(url), "")
+            self.assertEqual([item.filename for item in partial.attachments[2:]],
+                             [f"附件{n} 课题{n}.html" for n in (1, 4, 5, 6)])
+            self.assertEqual(self.ctx.log.call_count, 2)
 
     def test_leye_putuo_validates_public_link_author_and_policy_content(self):
         url = "https://mp.weixin.qq.com/s/example"

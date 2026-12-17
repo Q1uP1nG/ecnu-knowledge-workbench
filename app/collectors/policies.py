@@ -3,10 +3,12 @@ import hashlib
 import json
 import re
 import unicodedata
+import zlib
 from pathlib import Path
 from calendar import monthrange
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from functools import partial
 from html import escape
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
@@ -20,7 +22,7 @@ from ..db import attachments, digest, policy_keys, records, snapshots
 from ..errors import Cancelled
 from ..network import host_allowed
 from ..policy_documents import document_lines, has_policy_title, is_policy_document, reflow_pdf
-from ..policy_identity import (COURSE_PROJECT, LEARNING_FORMAT, LEARNING_RECAP, WECHAT_ACCOUNT_SUFFIX, is_learning_activity,
+from ..policy_identity import (CLOUD_POLICY_PREFIX, COURSE_PROJECT, LEARNING_FORMAT, LEARNING_RECAP, WECHAT_ACCOUNT_SUFFIX, is_learning_activity,
                                is_base_designation, is_policy_navigation, learning_title_candidate, own_document_number, policy_aliases,
                                wechat_article_url, wechat_batch, wechat_non_policy)
 from ..policy_ocr import OCRNoText, OCRResult, recognize_image, recognize_pdf_page
@@ -28,8 +30,8 @@ from ..schema import LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED
 from ..store import Entry, local_date
 from . import startup_sh
 from .base import FetchError, clean, link, text_of
-from .js_browser import DetailAddressMismatch, StartupReturnError
-from .notices import NoticeCollector, notice_date
+from .js_browser import StartupReturnError
+from .notices import NoticeCollector, archived_originals, first_nonempty, notice_date
 
 DOCUMENT_CACHE_VERSION = "policy-document-v1"
 LEYE_HOST = "site.maybe88.com"
@@ -133,11 +135,19 @@ LEARNING_DETAILS = re.compile(
 LEARNING_REGISTRATION = re.compile(r"(?:报名|注册)(?:截止(?:时间|日期)?|时间|时段)")
 HAIJU_APPLICATION = re.compile(r"报名|申报|征集|招募参赛|参赛(?:指南|通知|邀请)|赛事(?:章程|规程)")
 HAIJU_AUDIENCE = re.compile(r"观众(?:报名|招募)|招募.{0,8}观众")
-POLICY_DOCUMENT_LINKS = {
-    "rsj.sh.gov.cn": "#main .col-md-3 a[title$='.pdf' i][href]",
+PDF_BOX = ".pdf-box .pdf-content a.Gover-file0301[href]"
+POLICY_PDF_COVERS = {
+    "sww.sh.gov.cn": ".pdf-cover .download[onclick]",
     "sheitc.sh.gov.cn": ".secondary-wrap .pdf-cover .wjxz a[href]",
-    "fgw.sh.gov.cn": ".pdf-box .pdf-content a.Gover-file0301[href]",
-    "shpt.gov.cn": ".pdf-box .pdf-content a.Gover-file0301[href]",
+    "shanghai.gov.cn": PDF_BOX,
+    "fgw.sh.gov.cn": PDF_BOX,
+    "shpt.gov.cn": PDF_BOX,
+}
+POLICY_DOCUMENT_LINKS = {
+    **POLICY_PDF_COVERS,
+    "sipa.sh.gov.cn": ".be-relevant a[href]",
+    "shanghai.gov.cn": ".gaoj-list a[href^='/cmsres/'], " + PDF_BOX,
+    "rsj.sh.gov.cn": "#main .col-md-3 a[title$='.pdf' i][href]",
     "jrj.sh.gov.cn": "#xgfj a[href]",
     "jtw.sh.gov.cn": ".xgfj-upload .xgfj-upload-btn a[href]",
 }
@@ -1133,7 +1143,8 @@ def policy_outline(article, lines):
 def is_summary_label(line):
     if "\n" in line:
         return False
-    return (re.search(r"\.(?:docx?|xlsx?|pdf|zip|rar|pptx?)$", line, re.I)
+    return (re.search(r"\.(?:docx?|xlsx?|pdf|zip|rar|pptx?|wps)$", line, re.I)
+            or re.fullmatch(r"《[^》]+》已经市政府同意，现印发给你们，请认真按照执行。?", line)
             or re.fullmatch(r"(?:中共)?上海市[^，。；：]{2,40}(?:局|办公室|委员会|政府)", line)
             or len(line) <= 42 and HEADING.match(line) and not re.search(r"[，。；：:]", line))
 
@@ -1143,13 +1154,13 @@ def build_summary(raw_summary, lines, title):
         return raw_summary.strip()
     fallback = ""
     for line in lines:
-        if (len(line) < 20 or line == title or line.startswith(("http", "附件"))
+        if (len(line) < 20 or line == title or f"《{line}》" in title or line.startswith(("http", "附件"))
                 or line.endswith(("：", ":")) or is_summary_label(line)):
             continue
         if not line.startswith(("各有关", "各区", "各高校", "各单位", "为深入", "近期，", "日前，")) and not HEADING.match(line):
             return line.strip()
         fallback = fallback or line
-    return (fallback or title).strip()
+    return (fallback or next((line for line in lines if "现印发给你们" in line), title)).strip()
 
 
 APPLICATION_REQUIREMENT = re.compile(
@@ -1458,6 +1469,33 @@ class PolicyCollector(NoticeCollector):
                     continue
             yield target, published
 
+    def wechat_html(self, url, identity):
+        # Public articles often include the entire body before any client scripts run.
+        try:
+            raw = self.fetch(url, follow_redirects=False, cache_response=False, fail_fast_connect=True)
+        except FetchError as exc:
+            if exc.status in {403, 404, 410, 429}:
+                raise
+            reason = str(exc)
+        else:
+            page = BeautifulSoup(raw, "lxml")
+            canonical = page.select_one('head meta[property="og:url"]') or page.select_one('head link[rel="canonical"]')
+            address = (canonical.get("content") or canonical.get("href")) if canonical else ""
+            if (wechat_article_url(address, include_checksum=False) == identity
+                    and wechat_article_url(self.response_url, include_checksum=False) == identity
+                    and text_of(page.select_one("#activity-name"))
+                    and text_of(page.select_one("#js_name"))
+                    and first_nonempty(page, "#js_content", allow_images=True) is not None):
+                self.ctx.log("info", "已从原链接读取并核实微信公开文章", url)
+                return raw
+            reason = "未核实原文章地址、标题、公众号或正文"
+        self.ctx.heartbeat()
+        self.ctx.log("info", f"微信原链接直读未成功（{reason}），尝试浏览器加载", url)
+        try:
+            return self._js_browser().fetch_html(url).encode("utf-8")
+        except RuntimeError as exc:
+            raise RuntimeError(f"原链接直读失败（{reason}），{exc}") from exc
+
     def article_html(self, url):
         if urlsplit(url).hostname in DIPA_HOSTS:
             # Only the listing navigation needs rendering. Detail responses already include the article.
@@ -1471,37 +1509,23 @@ class PolicyCollector(NoticeCollector):
                 except FetchError:
                     self.ctx.log("warning", "原发布页未能读取，保留赛事转载和附件入口", primary)
             return raw
-        wechat = wechat_article_url(url, include_checksum=False)
-        if wechat or url.startswith(startup_sh.SITE + "/cyds/"):
+        if wechat := wechat_article_url(url, include_checksum=False):
+            raw = self.wechat_html(url, wechat)
+        elif url.startswith(startup_sh.SITE + "/cyds/"):
             browser = self._js_browser()
+            capture = partial(startup_sh.capture_topics, self) if url in self.startup_events else None
             try:
-                raw = browser.fetch_html(url).encode("utf-8")
+                raw = browser.fetch_html(url, capture=capture).encode("utf-8")
             except StartupReturnError:
                 self.ctx.heartbeat()
                 self.ctx.log("warning", "赛事官网回调未返回原详情页，重新打开详情页一次", url)
                 browser.close()
-                raw = browser.fetch_html(url).encode("utf-8")
-            except DetailAddressMismatch:
-                if not wechat:
-                    raise
-                try:
-                    raw = self.fetch(url, follow_redirects=False, cache_response=False)
-                except FetchError as exc:
-                    raise ValueError(f"微信页面发生跳转，直接请求原文章失败（{exc}）") from exc
-                page = BeautifulSoup(raw, "lxml")
-                canonical = page.select_one('head meta[property="og:url"]') or page.select_one('head link[rel="canonical"]')
-                address = (canonical.get("content") or canonical.get("href")) if canonical else ""
-                if (wechat_article_url(self.response_url, include_checksum=False) != wechat
-                        or wechat_article_url(address, include_checksum=False) != wechat
-                        or not page.select_one("#activity-name")
-                        or not page.select_one("#js_content")
-                        or not text_of(page.select_one("#js_name"))):
-                    raise ValueError("微信页面发生跳转，直接请求后仍未核实原文章")
-                self.ctx.log("info", "微信页面发生跳转，已从原链接读取公开文章", url)
-            if "wechat_links" not in self.options:
-                self.snapshot(url, digest(["rendered", url]), raw, "text/html", 200)
-            return raw
-        return super().article_html(url)
+                raw = browser.fetch_html(url, capture=capture).encode("utf-8")
+        else:
+            return super().article_html(url)
+        if "wechat_links" not in self.options:
+            self.snapshot(url, digest(["rendered", url]), raw, "text/html", 200)
+        return raw
 
     def detail_selectors(self, url):
         selectors = super().detail_selectors(url)
@@ -1511,6 +1535,10 @@ class PolicyCollector(NoticeCollector):
                                 "published": ".panel-heading .publish-time"}
         if links := POLICY_DOCUMENT_LINKS.get(host.removeprefix("www.")):
             selectors = selectors | {"document_attachments": links}
+        if host in {"sipa.sh.gov.cn", "sww.sh.gov.cn", "www.shanghai.gov.cn"}:
+            selectors = selectors | {
+                "title_exclude": ".dropdown, .dropdown-menu, #ivs_title > small, #ivs_title > p, #ivs_title #myList, #ivs_title .zihao",
+            }
         if host in DIPA_HOSTS:
             return selectors | {
                 "title": ".gp-article .gp-title", "article": ".gp-article .gp-content",
@@ -1594,7 +1622,7 @@ class PolicyCollector(NoticeCollector):
                     entry = next(self.entries(url, raw, "", metadata={"manual_wechat": True}), None)
                     if entry is None:
                         self.ctx.count("skipped")
-                        self.ctx.log("info", f"第 {line} 行未识别为扶持政策，已跳过", url)
+                        self.ctx.log("info", f"第 {line} 行已读取文章，未通过政策或创业创新活动筛选，已跳过", url)
                         continue
                     keys = {entry.key, *entry.aliases}
                     if accepted & keys:
@@ -1893,7 +1921,10 @@ class PolicyCollector(NoticeCollector):
             return
         raw_code = item.get("code")
         code = str(raw_code).strip() if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool) else ""
-        fallback = f"https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code={quote(code, safe='')}" if code else ""
+        fallback = CLOUD_POLICY_PREFIX + quote(code, safe="") if code else ""
+        verified = (self.config.get("ssme_cloud") or {}).get("verified_originals", {}).get(code)
+        if verified and (replay_urls is None or verified in (replay_pages or {})):
+            original = verified
         allowed_hosts = self.http["source_hosts"].get(self.ctx.source_id, ())
         allowed_original = bool(original) and host_allowed((urlsplit(original).hostname or "").lower(), allowed_hosts)
         if not fallback and not allowed_original:
@@ -1935,13 +1966,9 @@ class PolicyCollector(NoticeCollector):
         if not preferred:
             if not has_content:
                 return
-            files = item.get("attachments")
-            files = files if isinstance(files, list) else ()
-            attachment_links = "".join(f'<a href="{escape(str(file["url"]))}">{escape(str(file.get("name") or "附件"))}</a>'
-                                       for file in files if isinstance(file, dict) and file.get("url"))
             wrapped = (f'<meta charset="utf-8"><h1 class="title-info">{escape(title)}</h1>'
                        f'<div class="titles">{escape(published)}</div>'
-                       f'<article class="wp_articlecontent">{content}{attachment_links}</article>').encode()
+                       f'<article class="wp_articlecontent">{content}</article>').encode()
             entries = self.entries(fallback or url, wrapped, published, metadata=item | {
                 "policy_reprint": True, "policy_title_conflict": title_conflict,
             })
@@ -2132,6 +2159,9 @@ class PolicyCollector(NoticeCollector):
         api_url = cfg["url"]
         page_size = int(cfg.get("page_size", 20))
         max_pages = int(cfg.get("max_pages", 5))
+        from_year = self.config.get("collection_scope", {}).get("from_year")
+        refresh_pages = int(self.config.get("page_limit", 5))
+        known = None
         areas = cfg.get("areas") or ["上海市"]
         categories = cfg.get("categories") or ["申报通知", "政策法规"]
         cap = self.options.get(self.cap_option) or 0
@@ -2165,14 +2195,28 @@ class PolicyCollector(NoticeCollector):
                     except Exception as exc:
                         self.ctx.failure(f"企业服务云接口请求失败：{exc}", api_url)
                         break
-                    data_list = info.get("dataList") or []
+                    data_list = info["dataList"]
                     if not data_list:
                         break
+                    # The feed is newest first. A mixed or undated page cannot prove the year boundary.
+                    if from_year and all(isinstance(item, dict) and
+                                         (year := policy_year(str(item.get("publishTime") or ""), "")) and year < from_year
+                                         for item in data_list):
+                        break
+                    if page_num > refresh_pages and known is None and getattr(self.ctx, "mode", None) == "incremental":
+                        with self.ctx.db.engine.connect() as conn:
+                            known = set(conn.scalars(select(policy_keys.c.key).where(
+                                policy_keys.c.key.startswith("policy-cloud:"))))
                     for item in data_list:
                         if cap and emitted >= cap:
                             self.ctx.partial = True
                             return
                         try:
+                            if not isinstance(item, dict):
+                                raise ValueError("服务云记录格式有误")
+                            if (known and page_num > refresh_pages and not item.get("attachments")
+                                    and "policy-cloud:" + str(item.get("code") or "").strip() in known):
+                                continue
                             for entry in self.cloud_entries(item, listing_type):
                                 if entry.url not in seen_urls:
                                     self.ctx.emit(entry)
@@ -2186,9 +2230,62 @@ class PolicyCollector(NoticeCollector):
                         break
                     total = info.get("total")
                     has_more = not str(total).isdigit() or int(total) <= 0 or page_num * page_size < int(total)
-                    if page_num == max_pages and has_more:
+                    if not has_more:
+                        break
+                    if page_num == max_pages:
                         self.ctx.partial = True
                         self.ctx.log("info", f"企业服务云{area}·{cat}达到 {max_pages} 页上限，后续页面未采集", api_url)
+
+        if not cap and self.options.get("download_attachments") and not self.ctx.dry_run:
+            self.restore_cloud_attachments(api_url, seen_urls)
+
+    def restore_cloud_attachments(self, api_url, seen_urls):
+        # A policy can move off the last listing page before a new parser sees its files.
+        table = records["policies"]
+        existing = select(attachments.c.record_id).where(
+            attachments.c.kind == "policies", attachments.c.role == "policy_attachment")
+        query = select(table.c.source_url, table.c["values"], table.c.evidence_date, table.c.locked_fields).where(
+            table.c.source_id == self.ctx.source_id, table.c.source_url.startswith(CLOUD_POLICY_PREFIX),
+            table.c.unique_key == table.c.source_url, ~table.c.id.in_(existing))
+        pages = select(snapshots.c.content_gzip).where(
+            snapshots.c.source_id == self.ctx.source_id, snapshots.c.url == api_url,
+            snapshots.c.http_status == 200).order_by(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc())
+        with self.ctx.db.engine.connect() as conn:
+            pending = {url: (values, date) for url, values, date, locked in conn.execute(query)
+                       if url not in seen_urls and not locked and values.get("政策附件") in (None, "", "无")}
+            if not pending:
+                return
+            matches = []
+            for compressed in conn.scalars(pages):
+                self.ctx.heartbeat()
+                try:
+                    items = cloud_response(gzip.decompress(compressed))["dataList"]
+                except (ValueError, OSError, EOFError, zlib.error):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    url = CLOUD_POLICY_PREFIX + quote(str(item.get("code") or "").strip(), safe="")
+                    prior = pending.pop(url, None)
+                    if prior and item.get("attachments"):
+                        matches.append((url, item, prior))
+                if not pending:
+                    break
+        for url, item, (values, published) in matches:
+            category = "guidance" if item.get("newsCategory") == "政策法规" else "application"
+            try:
+                for entry in self.cloud_entries(item, category, replay_urls=set()):
+                    if (entry.key != url or not published or published != entry.evidence_date
+                            or values.get("政策名称") != entry.values.get("政策名称")):
+                        continue
+                    documents = tuple(replace(a, fetchable=True) for a in entry.attachments
+                                      if a.role == "policy_attachment")
+                    if documents:
+                        self.ctx.emit(Entry("policies", url, {
+                            "政策名称": values["政策名称"], "政策附件": entry.values["政策附件"],
+                        }, url, evidence_date=published, attachments=documents, policy_reprint=True))
+            except (TypeError, ValueError) as exc:
+                self.ctx.log("warning", f"服务云历史附件无法补提：{exc}", url)
 
     def matches(self, title, listing):
         kind = listing.get("type", "guidance")
@@ -2245,6 +2342,20 @@ class PolicyCollector(NoticeCollector):
 
     def html_entries(self, url, raw, listing_date, *, metadata=None, document_text=None):
         title, article, published, originals = self.parts(url, raw, listing_date)
+        files = metadata.get("attachments") if isinstance(metadata, dict) else None
+        if isinstance(files, list) and files and (len(originals) == 1 or metadata.get("policy_reprint")):
+            # Cloud copies use filePath/fileName. Keep their labels out of the policy body.
+            links = BeautifulSoup("", "lxml")
+            for file in files:
+                if not isinstance(file, dict):
+                    continue
+                target = file.get("url") or file.get("filePath")
+                if isinstance(target, str) and target.strip():
+                    name = file.get("name") or file.get("fileName") or "附件"
+                    links.append(links.new_tag("a", href=target, title=str(name)))
+            known = {item.url for item in originals}
+            extra = archived_originals(url, title, links, raw, "a[href]")[1:]
+            originals = (*originals, *(item for item in extra if item.url not in known))
         leye = urlsplit(url).hostname == LEYE_HOST
         if (urlsplit(url).hostname == "www.sh-italent.com"
                 and not self.matches(title, {"url": url, "type": "application", "title_keywords": ("海聚英才", "海聚大赛")})):

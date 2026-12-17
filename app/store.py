@@ -3,7 +3,7 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -23,7 +23,7 @@ from .patent_identity import (PUBLICATION_NUMBER, application_parts, patent_key,
 from .patent_storage import (PATENT_METADATA_FIELDS, application_checksum_conflicts, application_key,
                              document_revocation, revoked_patent_numbers,
                              save_patent_documents, save_patent_keys, source_patent_metadata)
-from .policy_identity import WECHAT_ACCOUNT_SUFFIX, wechat_article_url
+from .policy_identity import CLOUD_POLICY_PREFIX, WECHAT_ACCOUNT_SUFFIX, wechat_article_url
 from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
                      POLICY_EVIDENCE, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
 from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
@@ -384,7 +384,21 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
     elif entry.kind == "policies":
         ids = set(conn.scalars(select(policy_keys.c.record_id).where(policy_keys.c.key.in_(lookup))))
         ids.update(conn.scalars(select(table.c.id).where(table.c.unique_key.in_(lookup))))
-        if not found and entry.policy_reprint and entry.url.startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="):
+        # Older disputed copies lack a cloud alias. Require the same code, dated issue and title.
+        if not ids and not found and not entry.policy_reprint and entry.evidence_date:
+            code = next((key.removeprefix("policy-cloud:") for key in lookup if key.startswith("policy-cloud:")), "")
+            if code:
+                page = CLOUD_POLICY_PREFIX + quote(code, safe="")
+                # A second reprint can change the source URL while the initial key stays intact.
+                matches = conn.execute(select(table.c.id, table.c["values"]).where(
+                    table.c.unique_key.startswith("policy-reprint-conflict:" + CLOUD_POLICY_PREFIX),
+                    table.c.source_url.startswith(CLOUD_POLICY_PREFIX),
+                    or_(table.c.unique_key == f"policy-reprint-conflict:{page}", table.c.source_url == page),
+                    table.c.evidence_date == entry.evidence_date)).mappings().all()
+                if len(matches) == 1 and re.sub(r"\s+", "", matches[0]["values"].get("政策名称") or "") == re.sub(
+                        r"\s+", "", values["政策名称"]):
+                    ids.add(matches[0]["id"])
+        if not found and entry.policy_reprint and entry.url.startswith(CLOUD_POLICY_PREFIX):
             disputed_key = f"policy-reprint-conflict:{entry.url}"
             alternate_key = {entry.url: disputed_key, disputed_key: entry.url}.get(entry.key)
             if alternate_key and values.get("政策摘要"):

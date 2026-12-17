@@ -4,6 +4,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .db import digest
 
+CLOUD_POLICY_PREFIX = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="
 WECHAT_PUBLIC_HOST = "mp.weixin.qq.com"
 WECHAT_ACCOUNT_SUFFIX = "微信公众号"
 WECHAT_BATCH_LIMIT = 50

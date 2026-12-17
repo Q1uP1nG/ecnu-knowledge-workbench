@@ -21,6 +21,7 @@ from .network import NetworkBoundary, ReadBudget, checked_addresses, host_allowe
 TYPES = {
     ".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".doc": "application/msword", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".wps": "application/kswps", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".xls": "application/vnd.ms-excel", ".zip": "application/zip", ".7z": "application/x-7z-compressed", ".png": "image/png",
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 }
@@ -113,7 +114,7 @@ def fill_paper_pdf_name(conn, record_id, filename):
 def check_signature(mime, prefix):
     if mime == "application/pdf":
         return b"%PDF-" in prefix[:1024]
-    if mime in ("application/msword", "application/vnd.ms-excel"):
+    if mime in ("application/msword", "application/vnd.ms-excel", TYPES[".wps"]):
         return prefix.startswith(bytes.fromhex("D0CF11E0A1B11AE1"))
     if mime == "application/x-7z-compressed":
         return prefix.startswith(b"7z\xbc\xaf\x27\x1c")
@@ -354,6 +355,8 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
             if original.role == "page_image" and mime not in IMAGE_TYPES:
                 raise ValueError("来源未返回图片")
             size = response.headers.get("content-length", "")
+            if size == "0" and original.role == "policy_attachment":
+                raise ValueError("下载入口返回空文件，未取得附件")
             if size.isdigit() and int(size) > db.config["attachments"]["max_bytes"]:
                 raise ValueError("原件超过单文件大小上限")
             extension = next(ext for ext, value in TYPES.items() if value == mime)
@@ -375,7 +378,7 @@ def upload_original(db, kind, record_id, upload, expected_updated_at=None):
     filename = clean_filename(upload.filename or "")
     mime = TYPES.get(Path(filename).suffix.lower())
     if mime is None:
-        raise ValueError("支持 PDF、Word、Excel、ZIP、7z、PNG、JPEG、GIF 和 WebP")
+        raise ValueError("支持 PDF、Word、Excel、WPS、PPTX、ZIP、7z、PNG、JPEG、GIF 和 WebP")
     with attachment_read_lease(db):
         meta = store_content(db, iter(lambda: upload.file.read(65536), b""), mime)
         return _save_upload(db, kind, record_id, filename, meta, expected_updated_at)

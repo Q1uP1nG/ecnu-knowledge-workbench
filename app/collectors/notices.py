@@ -69,11 +69,15 @@ def article_lines(article):
 
 def archived_originals(url, title, article, raw, selector, *, extra=()):
     originals = {url: Original("page_html", url, clean_filename(f"{title}.html"), raw)}
-    links = [(anchor, "") for anchor in article.select(selector)]
+    links = [(anchor, "") for anchor in article.select(selector)] if selector else []
     links.extend((anchor, title) for anchor in extra)
     host = urlsplit(url).hostname
     for anchor, document_title in links:
         embedded_pdf = anchor.get("pdfsrc") if "wp_pdf_player" in anchor.get("class", ()) else ""
+        if document_title and anchor.has_attr("onclick") and not anchor.has_attr("href"):
+            match = re.fullmatch(r"""\s*window\.open\(\s*(['"])(/cmsres/[\w./-]+\.pdf)\1\s*\);?\s*""",
+                                 anchor["onclick"], re.I)
+            embedded_pdf = match[2] if match else ""
         target = link(url, (anchor.get("href") or embedded_pdf or "").strip(), host if document_title else None)
         if not target or target == url:
             continue
@@ -233,9 +237,10 @@ class NoticeCollector(BaseCollector):
         soup = BeautifulSoup(raw, "lxml")
         selectors = selectors or self.detail_selectors(url)
         title_node = first_nonempty(soup, selectors["title"])
-        if title_node is not None and title_node.select_one(".dropdown, .dropdown-menu"):
+        title_exclude = selectors.get("title_exclude", ".dropdown, .dropdown-menu")
+        if title_node is not None and title_node.select_one(title_exclude):
             title_node = BeautifulSoup(str(title_node), "lxml")
-            for menu in title_node.select(".dropdown, .dropdown-menu"):
+            for menu in title_node.select(title_exclude):
                 menu.decompose()
         title = clean(title_node.get_text()) if title_node is not None else ""
         if not title and soup.title:

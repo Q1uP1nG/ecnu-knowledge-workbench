@@ -99,7 +99,7 @@ class JSBrowser:
                 return
         session.send("Fetch.failRequest", params | {"errorReason": "BlockedByClient"})
 
-    def fetch_html(self, url):
+    def fetch_html(self, url, *, capture=None):
         origin = urlsplit(url)
         self._ensure_open()
         page = self._context.new_page()
@@ -157,6 +157,10 @@ class JSBrowser:
                 html = page.content()
             except Exception as exc:
                 raise RuntimeError("浏览器页面渲染未完成") from exc
+            if capture:
+                html = capture(page, html)
+                if not requested_page(page.url):
+                    raise DetailAddressMismatch("浏览器详情页返回了其他地址")
             if len(html.encode("utf-8")) > self.config["max_response_bytes"]:
                 raise ValueError("渲染后的浏览器页面超出大小上限")
             return html

@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from starlette.requests import ClientDisconnect, Request
 
-from app.attachments import store_content
+from app.attachments import TYPES, store_content
 from app.collectors import COLLECTORS
 from app.collectors.base import clean
 from app.collectors.faculty import profile_key
@@ -50,6 +50,31 @@ class PhaseTwo(unittest.TestCase):
     def api(self, method, path, **kwargs):
         return self.client.request(method, "/api/" + path, **kwargs)
 
+    def test_wechat_batch_uses_verified_public_html_even_when_browser_times_out(self):
+        urls = [f"https://mp.weixin.qq.com/s/article-{i}" for i in range(5)]
+
+        def direct(collector, url, **options):
+            self.assertFalse(options["follow_redirects"])
+            self.assertFalse(options["cache_response"])
+            collector.response_url = url
+            number = urls.index(url)
+            return (f'<html><head><meta charset="utf-8"><meta property="og:url" content="{url}"></head>'
+                    f'<body><h1 id="activity-name">普陀区创业补贴第{number}批申报通知</h1>'
+                    '<a id="js_name">乐业普陀</a><em id="publish_time">2026年10月1日</em>'
+                    f'<div id="js_content"><p>第{number}批科技创业企业可在2026年12月20日前提交申报材料。</p>'
+                    '</div></body></html>').encode()
+
+        with patch.object(PolicyCollector, "fetch", autospec=True, side_effect=direct), \
+             patch.object(JSBrowser, "fetch_html", side_effect=RuntimeError("浏览器未能加载公开页面")) as browser:
+            result = RunManager(self.db).execute("shanghai_policies", overrides={"wechat_links": "\n".join(urls)})
+        self.assertEqual((result["failed"], result["inserted"]), (0, 5), result)
+        browser.assert_not_called()
+        with self.db.engine.connect() as conn:
+            archived = conn.execute(attachments.select().where(attachments.c.role == "page_html")).mappings().all()
+        self.assertEqual({row["source_url"] for row in archived}, set(urls))
+        for row in archived:
+            self.assertIn(row["source_url"].encode(), (self.db.attachment_root / row["relative_path"]).read_bytes())
+
     def test_wechat_import_deduplicates_continues_and_archives_policies(self):
         first = "https://mp.weixin.qq.com/s/first-article"
         alias = "https://mp.weixin.qq.com/s?__biz=account&mid=2039&idx=1&sn=other"
@@ -67,7 +92,6 @@ class PhaseTwo(unittest.TestCase):
                     f'<div id="js_content">{body}</div></body></html>')
 
         pages = {
-            first: DetailAddressMismatch("浏览器详情页返回了其他地址"),
             blocked: DetailAddressMismatch("浏览器详情页返回了其他地址"),
             second: article(title, "创新项目服务号", f'<a href="/forms/notice.pdf">{title}.pdf</a>'),
             news: article("喜报｜重点创业孵化载体名单出炉", "创新项目服务号", "<p>活动圆满结束。</p>"),
@@ -81,11 +105,12 @@ class PhaseTwo(unittest.TestCase):
                 raise html
             return html
 
-        def fetch_public(collector, url, *, follow_redirects, cache_response):
+        def fetch_public(collector, url, *, follow_redirects, cache_response, **options):
             self.assertFalse(follow_redirects)
             self.assertFalse(cache_response)
-            self.assertIn(url, (first, blocked))
             collector.response_url = url
+            if url not in (first, blocked):
+                return b"<html><body>Loading</body></html>"
             html = article("普陀区创业场地补贴申请通知", "乐业普陀", "<p>申请截止时间：12月20日。</p>")
             return html.replace(
                 "</head>", f'<link rel="canonical" href="{alias}"><meta property="og:url" content="{first}"></head>'
@@ -119,10 +144,12 @@ class PhaseTwo(unittest.TestCase):
             run = result["run"]
             self.assertEqual(run["mode"], "wechat")
             self.assertEqual((run["status"], run["inserted"], run["failed"], run["skipped"]), ("partial", 3, 2, 4), result)
-            self.assertEqual(fetch.call_args_list, [call(first), call(blocked), call(second), call(news), call(course)])
+            self.assertEqual(fetch.call_args_list, [call(blocked), call(second), call(news), call(course)])
             download.assert_called_once()
         self.assertTrue(any(log["level"] == "error" and log["url"] == blocked for log in result["logs"]))
         self.assertTrue(any(log["level"] == "info" and "已从原链接读取" in log["message"] for log in result["logs"]))
+        self.assertTrue(any(log["url"] == news and "已读取" in log["message"] and "筛选" in log["message"]
+                            for log in result["logs"]))
         self.assertTrue(any(log["level"] == "error" and "第 3 行" in log["message"] for log in result["logs"]))
         source_after = self.db.source("shanghai_policies")
         for key in ("options", "cursor_json", "last_batch_at", "last_synced_at"):
@@ -165,7 +192,8 @@ class PhaseTwo(unittest.TestCase):
         wrong = url + "&chksm=obsolete"
         raw = ('<meta charset="utf-8"><h1 id="activity-name">创业公开课报名通知</h1>'
                '<a id="js_name">乐业普陀</a><div id="js_content"><p>课程介绍创业与市场验证。</p></div>')
-        with patch.object(JSBrowser, "fetch_html", side_effect=[RuntimeError("页面未能加载"), raw]) as fetch:
+        with patch.object(PolicyCollector, "fetch", return_value=b"<html>Loading</html>"), \
+             patch.object(JSBrowser, "fetch_html", side_effect=[RuntimeError("页面未能加载"), raw]) as fetch:
             result = RunManager(self.db).execute("shanghai_policies", overrides={"wechat_links": f"{wrong}\n{url}\n{wrong}"})
         self.assertEqual((result["failed"], result["inserted"], result["skipped"]), (1, 1, 1), result)
         self.assertEqual(fetch.call_args_list, [call(wrong), call(url)])
@@ -560,6 +588,28 @@ class PhaseTwo(unittest.TestCase):
         self.assertEqual(self.api("DELETE", path).status_code, 204)
         self.assertEqual(self.api("GET", f'attachments/{file["id"]}').status_code, 404)
 
+    def test_policy_bundle_pairs_verified_cloud_alias_and_keeps_its_copy(self):
+        cloud = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=one"
+        url = "https://www.shanghai.gov.cn/nw12344/20301110/doc.html"
+        values = {"政策名称": "上海市中小企业行动方案", "政策摘要": "支持本市中小企业。"}
+        with self.db.write() as conn:
+            for page, key, role, aliases in (
+                (url, url, "page_html", ("policy-cloud:one",)),
+                (cloud, "policy-reprint-conflict:" + cloud, "policy_reprint", ()),
+            ):
+                entry = Entry("policies", key, values, page, aliases=aliases, evidence_date="2030-11-10")
+                _, record = upsert_entry(conn, "shanghai_policies", entry, return_id=True)
+                meta = store_content(self.db, [f"<p>{page}</p>".encode()], "text/html", html=True)
+                conn.execute(attachments.insert().values(kind="policies", record_id=record, identity=role+":"+page,
+                    role=role, filename=role+".html", source_url=page, fetch_status="downloaded", **meta))
+        with ZipFile(BytesIO(self.api("GET", "export/bundle?scope=policies").content)) as archive:
+            sheet = load_workbook(BytesIO(archive.read("华东师大扶持政策.xlsx"))).active
+            self.assertEqual(sheet.max_row, 2)
+            self.assertEqual(sheet["K2"].hyperlink.target, url)
+            files = json.loads(archive.read("manifest.json"))["原件"]
+            self.assertEqual({x["编号"] for x in files}, {sheet["Y2"].value})
+            self.assertEqual({x["来源"] for x in files}, {cloud, url})
+
     def test_policy_bundle_links_each_same_title_record_to_its_own_files(self):
         identifiers = []
         with self.db.write() as conn:
@@ -607,6 +657,7 @@ class PhaseTwo(unittest.TestCase):
                 self.assertNotIn("#", file["包内"])
             missing, = [row for row in index.iter_rows() if row[2].value == "未下载的申请表.docx"]
             self.assertEqual(missing[4].value, "未取得")
+            self.assertIn("未下载的申请表.docx（未取得）", policies["L3"].value)
             self.assertIsNone(missing[5].hyperlink)
             self.assertEqual(missing[6].hyperlink.target, "https://kjy.ecnu.edu.cn/form.docx")
 
@@ -650,12 +701,28 @@ class PhaseTwo(unittest.TestCase):
             index = load_workbook(BytesIO(bundle.read(name)))["政策原件与附件"]
             self.assertEqual(unquote(index["F2"].hyperlink.target), unquote(index["F3"].hyperlink.target))
             self.assertNotEqual(index["G2"].hyperlink.target, index["G3"].hyperlink.target)
+            self.assertEqual(index.parent.worksheets[0]["L2"].value, "1. 申报指南.pdf\n2. 申报指南 (2).pdf")
+
+    def test_policy_bundle_reports_corrupted_file_in_both_sheets(self):
+        page = "https://www.shpt.gov.cn/test.html"
+        stored = store_content(self.db, [b"%PDF-1.4\n%%EOF\n"], "application/pdf")
+        with self.db.write() as conn:
+            _, record = upsert_entry(conn, "shanghai_policies", Entry(
+                "policies", page, {"政策名称": "科技创新申报通知"}, page), return_id=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=record,
+                identity="guide", role="policy_attachment", filename="指南.pdf",
+                source_url=page + "/guide.pdf", fetch_status="downloaded", **stored))
+        (self.db.attachment_root / stored["relative_path"]).write_bytes(b"broken")
+        with ZipFile(BytesIO(self.api("GET", "export/bundle?scope=policies").content)) as archive:
+            book = load_workbook(BytesIO(archive.read("华东师大扶持政策.xlsx")))
+            self.assertEqual(book.worksheets[1]["E2"].value, "未取得")
+            self.assertEqual(book.active["L2"].value, "指南.pdf（未取得）")
 
     def test_policy_spreadsheet_uses_original_and_attachment_filenames(self):
         root = "https://kjy.ecnu.edu.cn/policies"
         cases = (
             ("新产品申报通知", {"来源": "沪科发〔2026〕12号", "政策附件": "指南、细则.pdf、见原发布页附件"},
-             "申报政策原件.html", "1. 指南、细则.pdf\n2. 申请表.docx"),
+             "申报政策原件.html", "1. 指南、细则.pdf（未取得）\n2. 申请表.docx"),
             ("园区项目征集通知", {"来源": "园区公众号", "文件信息": "征集通知.html（HTML，123 字节）"},
              "征集通知.html", "无"),
             ("创新人才申报通知", {"来源": "原发布机构", "政策附件": "见原文附件清单（二维码）"},
@@ -674,7 +741,8 @@ class PhaseTwo(unittest.TestCase):
                         ("page_html", "申报政策原件.html", url, "downloaded",
                          store_content(self.db, [b"<html></html>"], "text/html", html=True)),
                         ("policy_attachment", "指南、细则.pdf", f"{root}/guide.pdf", "failed", {}),
-                        ("manual_upload", "申请表.docx", "", "manual", {}),
+                        ("manual_upload", "申请表.docx", "", "manual",
+                         store_content(self.db, [b"PK\x03\x04form"], TYPES[".docx"])),
                     ):
                         conn.execute(attachments.insert().values(
                             kind="policies", record_id=ident, identity=role+filename, role=role,
@@ -806,7 +874,7 @@ class PhaseTwo(unittest.TestCase):
             sheet = workbook["扶持政策知识库"]
             self.assertEqual(sheet["K2"].value, "项目申报通知.pdf")
             self.assertEqual(sheet["K2"].hyperlink.target, notice)
-            self.assertEqual(sheet["L2"].value, "1. 申请表.docx\n2. 申报说明.docx\n3. 项目申报通知.pdf")
+            self.assertEqual(sheet["L2"].value, "1. 申请表.docx（未取得）\n2. 申报说明.docx（未取得）\n3. 项目申报通知.pdf")
             self.assertEqual(sheet["L3"].value,
                              "1. 承诺书（团队）.pdf\n2. 承诺书（企业）.pdf\n3. 名称待核实（PDF）\n4. 名称待核实（PDF）")
             self.assertGreater(sheet.row_dimensions[3].height, 65)
@@ -830,6 +898,86 @@ class PhaseTwo(unittest.TestCase):
                 item = next(f for f in files if f["来源"] == url)
                 self.assertEqual(Path(item["包内"]).name, expected)
                 self.assertIn(url.encode(), archive.read(item["包内"]))
+
+    def test_city_pdf_cover_uses_policy_title_and_leaves_related_files_as_attachments(self):
+        import gzip
+
+        url = "https://www.shanghai.gov.cn/nw12344/20261029/abc.html"
+        title = "上海市人民政府办公厅关于印发《上海市推动中小企业高质量发展行动方案》的通知"
+        body = (f'<meta charset="utf-8"><div id="ivs_title">{title}<p>印发日期：2026-10-26</p></div>'
+                '<div class="pdf-box"><div class="pdf-content"><a class="Gover-file0301" '
+                'href="/cmsres/1.pdf" title="hfbf2627b.pdf"></a></div></div>'
+                '<a href="/cmsres/2.pdf">申请表.pdf</a>').encode()
+        with self.db.write() as conn:
+            upsert_entry(conn, "shanghai_policies", Entry("policies", url, {"政策名称": title}, url))
+            conn.execute(snapshots.insert().values(source_id="shanghai_policies", url=url, request_url=url,
+                request_key=url, content_hash=hashlib.sha256(body).hexdigest(), content_type="text/html",
+                http_status=200, fetched_at="2026-10-29", last_seen_at="2026-10-29", content_gzip=gzip.compress(body)))
+            primary, _ = policy_file_evidence(conn)
+            self.assertEqual(primary[url], {"https://www.shanghai.gov.cn/cmsres/1.pdf": title + ".pdf"})
+
+    def test_policy_pdf_download_panels_and_identical_mirrors_are_originals(self):
+        import gzip
+
+        title = "关于开展创新产品项目申报的通知"
+        panels = {
+            "www.sheitc.sh.gov.cn": '<div class="secondary-wrap"><div class="pdf-cover"><div class="wjxz">'
+                                     '<a href="/cmsres/1.pdf">文件下载</a></div></div></div>',
+            "sww.sh.gov.cn": """<div class="pdf-cover"><div class="download"
+                                onclick="window.open('/cmsres/1.pdf')">文件下载</div></div>""",
+            "fgw.sh.gov.cn": '<div class="pdf-box"><div class="pdf-content">'
+                             '<a class="Gover-file0301" href="/cmsres/1.pdf"></a></div></div>',
+        }
+        with self.db.write() as conn:
+            for host, panel in panels.items():
+                page = f"https://{host}/notice.html"
+                _, record = upsert_entry(conn, "shanghai_policies", Entry(
+                    "policies", page, {"政策名称": title}, page), return_id=True)
+                body = (f'<meta charset="utf-8"><div id="ivs_title">{title}</div>' + panel).encode()
+                conn.execute(snapshots.insert().values(source_id="shanghai_policies", url=page, request_url=page,
+                    request_key=page, content_hash=hashlib.sha256(body).hexdigest(), content_type="text/html",
+                    http_status=200, fetched_at="2026-12-17", last_seen_at="2026-12-17", content_gzip=gzip.compress(body)))
+                for path in ("1", "mirror", "form"):
+                    original = path != "form"
+                    meta = store_content(self.db, [b"%PDF-1.4\n" + (b"body" if original else b"form")], "application/pdf")
+                    conn.execute(attachments.insert().values(kind="policies", record_id=record, identity=path,
+                        role="policy_attachment", filename=title + ".pdf" if original else "申请表.pdf",
+                        source_url=f"https://{host}/cmsres/{path}.pdf", fetch_status="downloaded", **meta))
+        with ZipFile(BytesIO(self.api("GET", "export/bundle?scope=policies").content)) as archive:
+            book = load_workbook(BytesIO(archive.read("华东师大扶持政策.xlsx")))
+            self.assertEqual([row[10:12] for row in list(book.active.values)[1:]], [(title + ".pdf", "申请表.pdf")] * 3)
+            for item in json.loads(archive.read("manifest.json"))["原件"]:
+                expected = "policy_attachment" if item["来源"].endswith("form.pdf") else "policy_original"
+                self.assertEqual(item["种类"], expected)
+
+    def test_startup_topics_survive_repeat_collection_and_both_exports(self):
+        url = "https://www.startup-sh.cn/cyds/competition/brain-like-intelligence?year=2026"
+        title = "创在上海国际创新创业大赛类脑智能专业赛"
+        topics = "".join(f'<template data-startup-topic="{n}">&lt;h2&gt;附件 {n}：题目{n}&lt;/h2&gt;'
+                         f'&lt;p&gt;赛题内容{n}&lt;/p&gt;</template>' for n in range(1, 7))
+        html = ('<html><body><div><div id="intro">参赛对象为有意在上海创业的团队，'
+                '请按赛题要求报名参赛并提交完整的项目资料。</div></div>' + topics + '</body></html>')
+
+        def articles(collector):
+            collector.startup_events[url] = (title, "2026", {})
+            yield url, ""
+
+        with patch.object(PolicyCollector, "articles", articles), patch.object(JSBrowser, "fetch_html", return_value=html), \
+             patch.object(PolicyCollector, "collect_ssme_cloud"):
+            for action in ("inserted", "skipped"):
+                result = RunManager(self.db).execute("shanghai_policies")
+                self.assertEqual((result[action], result["failed"]), (1, 0), result)
+        names = [f"附件{n} 题目{n}.html" for n in range(1, 7)]
+        standalone = load_workbook(BytesIO(self.api("GET", "export/xlsx?kind=policies").content))
+        with ZipFile(BytesIO(self.api("GET", "export/bundle?scope=policies").content)) as archive:
+            files = [item for item in json.loads(archive.read("manifest.json"))["原件"] if item["种类"] == "policy_attachment"]
+            self.assertEqual([item["文件名"] for item in files], names)
+            bundled = load_workbook(BytesIO(archive.read("华东师大扶持政策.xlsx")))
+            for book in (standalone, bundled):
+                self.assertEqual(book.active["L2"].value.splitlines(), [f"{n}. {name}" for n, name in enumerate(names, 1)])
+            for n, item in enumerate(files, 1):
+                self.assertEqual(bundled["政策原件与附件"][f"F{n+2}"].hyperlink.target, item["包内"])
+                self.assertIn(f"赛题内容{n}", archive.read(item["包内"]).decode())
 
     def test_policy_with_only_a_qr_hint_has_one_manifest_entry(self):
         url = "https://kjy.ecnu.edu.cn/notice.htm"

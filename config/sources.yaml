@@ -23,7 +23,7 @@ http:
     ecnu_lens_scholar: [api.lens.org]
     ecnu_science_park: [kjy.ecnu.edu.cn, ecnu.edu.cn]
     ecnu_kjc_transfer: [kjc.ecnu.edu.cn, ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, mp.weixin.qq.com, site.maybe88.com]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, site.maybe88.com]
 sources:
   ecnu_lens_patents:
     label: 华东师大专利 · Lens
@@ -540,8 +540,13 @@ sources:
     ssme_cloud:
       enabled: true
       url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc
+      # Same notices on the issuing authority's website when the feed links to WeChat or a moved page.
+      verified_originals:
+        4027455c-dd92-429a-a27c-e848a3fab0ab: https://stcsm.sh.gov.cn/zwgk/kjzc/zcwj/qtzcwj/20260615/799f411dd31a42dfb9fcdfb58bdde81e.html
+        9a8a460e-5c5a-42cf-9717-6bf4c52016ea: https://www.shpt.gov.cn/zhengwu/sbzn-yspt/2026/197/204630.html
+        b156c210-648f-4ab1-a118-764e1bb77b18: https://www.shpt.gov.cn/zhengwu/sbzn-yspt/2026/194/204561.html
       page_size: 20
-      max_pages: 5
+      max_pages: 50
       areas: ["上海市", "普陀区"]
       categories: ["申报通知", "政策法规"]
     cqc_news:

@@ -120,6 +120,43 @@ class PolicyCompleteness(TestCase):
         self.cloud([self.item(code="one"), self.item(code="two")], page_size=2, total=2)
         self.assertFalse(self.ctx.partial)
 
+    def test_cloud_reaches_page_six_and_stops_at_out_of_scope_year(self):
+        cfg = self.ctx.config["ssme_cloud"] | {"page_size": 1, "areas": ["上海市"], "categories": ["申报通知"]}
+        pages = [self.payload([self.item(code=str(i))], 300) for i in range(6)]
+        pages.append(self.payload([self.item(code="expired", publishTime="2025-12-30")], 300))
+        with patch.object(self.collector, "fetch", side_effect=pages) as fetch:
+            self.collector.collect_ssme_cloud(cfg)
+        self.assertEqual(fetch.call_count, 7)
+        self.assertEqual(self.ctx.emit.call_count, 6)
+        self.assertFalse(self.ctx.partial)
+        self.ctx.failure.assert_not_called()
+
+    def test_cloud_stops_after_exact_full_page_and_keeps_undated_items(self):
+        cfg = self.ctx.config["ssme_cloud"] | {"page_size": 1, "areas": ["上海市"], "categories": ["申报通知"]}
+        pages = [self.payload([self.item(code="first", publishTime="")], 2),
+                 self.payload([self.item(code="second")], 2)]
+        with patch.object(self.collector, "fetch", side_effect=pages) as fetch:
+            self.collector.collect_ssme_cloud(cfg)
+        self.assertEqual(fetch.call_count, 2)
+        self.ctx.failure.assert_not_called()
+
+    def test_only_incremental_skips_known_deep_pages_without_file_metadata(self):
+        from app.store import upsert_entry
+
+        entry, = self.collector.cloud_entries(self.item(), "application", replay_urls=set())
+        with self.db.write() as conn:
+            upsert_entry(conn, self.ctx.source_id, entry)
+        cfg = self.ctx.config["ssme_cloud"] | {"page_size": 1, "areas": ["上海市"], "categories": ["申报通知"]}
+        self.ctx.config["page_limit"] = 1
+        pages = [self.payload([self.item(code="new")], 2), self.payload([self.item()], 2)]
+        for mode, count in (("incremental", 1), ("full", 2)):
+            self.ctx.mode = mode
+            self.ctx.emit.reset_mock()
+            with patch.object(self.collector, "fetch", side_effect=pages):
+                self.collector.collect_ssme_cloud(cfg)
+            self.assertEqual(self.ctx.emit.call_count, count)
+            self.ctx.failure.assert_not_called()
+
     def test_department_hint_survives_html_archive_reparse(self):
         self.cloud([self.item()])
         entry = self.ctx.emit.call_args.args[0]
