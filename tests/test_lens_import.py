@@ -310,6 +310,22 @@ class LensAndImport(unittest.TestCase):
             for message in conn.scalars(select(logs.c.message)):
                 self.assertNotIn(TOKEN, message)
 
+    def test_inactive_patents_are_excluded_and_live_match_retires_only_its_own_record(self):
+        active = LensPatentCollector.patent_entry(PATENT_RECORD)
+        with self.db.write() as conn:
+            for status in ("EXPIRED", "DISCONTINUED", "REVOKED", "INVALID", " inactive "):
+                inactive = LensPatentCollector.patent_entry(PATENT_RECORD | {"legal_status": {"patent_status": status}})
+                self.assertEqual(upsert_entry(conn, SOURCE_ID, inactive, return_id=True), ("skipped", None))
+            self.assertEqual(upsert_entry(conn, SOURCE_ID, active), "inserted")
+            self.assertEqual(upsert_entry(conn, SOURCE_ID, inactive), "skipped")
+        self.assertEqual(len(self.all("patents")), 1)
+        with self.db.write() as conn:
+            self.assertEqual(upsert_entry(conn, SOURCE_ID, inactive, live_collection=True), "skipped")
+            self.assertEqual(upsert_entry(conn, SOURCE_ID, active), "skipped")
+        self.assertEqual(len(self.all("patents")), 0)
+        with self.assertRaisesRegex(ValueError, "失效专利"):
+            clean_values("patents", {"法律状态": "无效"}, validate=True)
+
     def test_lens_incremental_offset_and_offline_replay(self):
         document = PATENT_RECORD | {
             "lens_id": "123-456-789-000-001", "doc_number": "113456789",
@@ -342,12 +358,9 @@ class LensAndImport(unittest.TestCase):
             result = manager.execute(SOURCE_ID, overrides={"replay_cache": True})
             fetch.assert_not_called()
         self.assertEqual((result["inserted"], result["failed"]), (0, 0))
-        first_record, second_record = self.all("patents")
+        first_record, = self.all("patents")
         self.assertEqual(first_record["values"]["专利名称"], "光学检测装置")
-        self.assertEqual(second_record["values"]["专利名称"], "Second invention")
-        self.assertEqual(second_record["values"]["专利类型"], "实用新型")
-        self.assertEqual(second_record["values"]["技术摘要"], "Second abstract")
-        self.assertEqual(second_record["values"]["法律状态"], "无效")
+        self.assertEqual(second["skipped"], 1)
         self.assertIsNone(first_record["org_unit_id"])
 
     def test_lens_resume_stays_inside_offset_limit(self):

@@ -134,6 +134,10 @@ def probe_lens_scholar(collector):
 
 
 PROBES = {
+    "ecnu_library_patents": lambda collector: collector.collect(),
+    "ecnu_crossref": lambda collector: collector.collect(),
+    "ecnu_ops_patents": lambda collector: collector.collect(),
+    "ecnu_patent_pool": lambda collector: collector.collect(),
     "ecnu_faculty": probe_faculty,
     "ecnu_openalex_papers": probe_papers,
     "ecnu_science_park": probe_park,

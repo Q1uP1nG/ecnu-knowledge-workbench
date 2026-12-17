@@ -68,7 +68,7 @@ RECORD_SORTS = ("updated_desc", "year_desc", "year_asc")
 RESEARCH_INPUTS = {
     "faculty": {"姓名", "联系邮箱", "代表性成果", "研究方向关键词", "研究方向详述"},
     "papers": {"论文标题", "DOI/链接", "技术领域关键词", "作者", "第一作者", "通讯作者/联系人"},
-    "patents": {"专利名称", "发明人", "技术摘要", "技术领域关键词"},
+    "patents": {"专利名称", "专利号", "发明人", "技术摘要", "技术领域关键词"},
 }
 
 
@@ -377,9 +377,19 @@ def policy_attachment_match(conn, entry, values):
     return matches[0] if len(matches) == 1 else None
 
 
-def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None):
+def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None, live_collection=False):
     spec, table = SPECS[entry.kind], records[entry.kind]
     values = clean_values(entry.kind, entry.values)
+    if entry.kind == "patents" and values.get("法律状态") == "无效":
+        # Only a live, exact Lens identity can retire an existing patent. Never match by title.
+        if source_id == "ecnu_lens_patents" and live_collection:
+            ids = tuple(key for key in entry.aliases if key.startswith("lens:"))
+            existing = find_patent_number(conn, ids) if ids else None
+            if (existing and existing["source_id"] == source_id and not existing["is_manual_locked"]
+                    and not existing["locked_fields"] and existing["source_url"] == entry.url):
+                delete_row(conn, "patents", existing)
+                request_refresh(conn, retry=True)
+        return ("skipped", None) if return_id else "skipped"
     preserve_policy_original = False
     if entry.kind == "papers":
         values.update(paper_text_changes(values))
@@ -423,6 +433,10 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
     if entry.kind == "patents":
         found = find_patent(conn, lookup, values[spec.title], found)
         if found:
+            if entry.patent_application_number_derived and application_checksum_conflicts(conn, found, primary):
+                # A computed digit cannot override an explicit source digit or become its alias.
+                values.pop("专利号", None)
+                lookup = tuple(key for key in lookup if key != primary)
             if application_checksum_conflicts(conn, found, application or primary):
                 if stable_patent is None:
                     raise Conflict("来源申请号与已保存申请号的校验位冲突")
@@ -461,10 +475,12 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
         if len(matches) > 1:
             raise Conflict("同名企业有多条记录，请核对统一社会信用代码")
         found = next(iter(matches), None)
+    if source_id == "ecnu_crossref" and (entry.kind != "papers" or not found or found["is_manual_locked"]):
+        return ("skipped", None) if return_id else "skipped"
     source_authors = {field: values[field] for field in AUTHOR_FIELDS if field in values} if entry.kind == "papers" else {}
     if entry.kind == "papers" and found:
         previous = found["values"]
-        if source_id == "ecnu_lens_scholar":
+        if source_id in {"ecnu_lens_scholar", "ecnu_crossref"}:
             abstract = values.get("技术摘要")
             if (abstract and not previous.get("技术摘要") and "技术摘要" not in found["locked_fields"]
                     and doi_key(previous.get("DOI/链接")) == doi_key(values.get("DOI/链接"))
@@ -564,8 +580,12 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
         values = {key: value for key, value in values.items() if value is not None or not previous.get(key)}
         if source_id == "ecnu_lens_patents" and not same_source:
             # Keep the school notice as primary evidence while allowing Lens to fill gaps.
+            old = previous.get("专利号") or ""
+            upgrade = (re.fullmatch(r"[0-9]{12}", old) and not found["is_manual_locked"]
+                       and (values.get("专利号") or "").startswith("ZL" + old + "."))
             values = {key: value for key, value in values.items()
-                      if not previous.get(key) or key in {"授权年份", "法律状态", "技术领域关键词"}}
+                      if not previous.get(key) or key in {"授权年份", "法律状态", "技术领域关键词"}
+                      or (key == "专利号" and upgrade)}
             for key in ("授权年份", "法律状态", "技术领域关键词"):
                 if values.get(key) is None:
                     values.pop(key, None)
@@ -577,6 +597,8 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
             if conn.scalar(select(patent_keys.c.key).where(patent_keys.c.record_id == found["id"],
                                                           patent_keys.c.key.like("lens:%")).limit(1)):
                 values.pop("法律状态")
+        if found["is_manual_locked"] or "专利号" in found["locked_fields"]:
+            values.pop("专利号", None)
         if previous.get("专利号") and values.get("专利号"):
             old_key = patent_key("", previous["专利号"])
             new_key = patent_key("", values["专利号"])
@@ -1109,10 +1131,16 @@ def record_filters(table, query, review, *, unit_scope="all", profile_state="all
         if core_problem_state not in states:
             raise ValueError("无法识别核心问题状态")
         filters.append(states[core_problem_state])
-    if link_review != "all":
-        if link_review != "ambiguous":
-            raise ValueError("无法识别关联核对条件")
+    if link_review == "ambiguous":
         filters.append(ambiguous_research_links(table))
+    elif table is records["patents"] and link_review in {"legacy", "unlinked"}:
+        linked = select(patent_faculty.c.patent_id)
+        if link_review == "legacy":
+            filters.append(table.c.id.in_(linked.where(patent_faculty.c.evidence.startswith("legacy:"))))
+        else:
+            filters.append(~table.c.id.in_(linked))
+    elif link_review != "all":
+        raise ValueError("无法识别关联核对条件")
     if year_from is not None or year_to is not None:
         year = record_year(table)
         if any(value is not None and not 1600 <= value <= 2200 for value in (year_from, year_to)):
@@ -1286,32 +1314,37 @@ def delete_record(db, kind, record_id, expected, *, block_recrawl=True):
             raise NotFound("记录不存在")
         if expected and expected != row["updated_at"]:
             raise Conflict("记录已有更新，请重新打开后删除")
-        keys = [row["unique_key"]]
-        if block_recrawl and kind == "policies":
-            keys.extend(conn.scalars(select(policy_keys.c.key).where(policy_keys.c.record_id == record_id)))
-        if block_recrawl and kind == "patents":
-            keys.extend(conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == record_id)))
-            keys.extend(patent_lookup_keys((row["number_key"],)))
-        if block_recrawl and kind == "companies":
-            name_key = company_name_key(row["values"].get("企业名称"))
-            other_names = conn.scalars(select(table.c["values"]["企业名称"].as_string()).where(table.c.id != record_id))
-            if all(company_name_key(name) != name_key for name in other_names):
-                keys.append(name_key)
-        if kind == "papers":
-            if block_recrawl:
-                keys.extend(conn.scalars(select(paper_keys.c.key).where(paper_keys.c.record_id == record_id)))
-            conn.execute(delete(paper_keys).where(paper_keys.c.record_id == record_id))
-            conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id))
-        if block_recrawl:
-            conn.execute(insert(tombstones).on_conflict_do_nothing(),
-                         [{"kind": kind, "key": key, "record_key": row["unique_key"]} for key in set(keys)])
-        if kind in ("papers", "patents"):
-            conn.execute(delete(research_link_overrides).where(
-                research_link_overrides.c.target_kind == kind, research_link_overrides.c.record_id == record_id))
-        conn.execute(delete(attachments).where(attachments.c.kind == kind, attachments.c.record_id == record_id))
-        conn.execute(delete(table).where(table.c.id == record_id))
+        delete_row(conn, kind, row, block_recrawl=block_recrawl)
         if kind in RESEARCH_INPUTS:
             request_refresh(conn, retry=True)
+
+
+def delete_row(conn, kind, row, *, block_recrawl=True):
+    table, record_id = records[kind], row["id"]
+    keys = [row["unique_key"]]
+    if block_recrawl and kind == "policies":
+        keys.extend(conn.scalars(select(policy_keys.c.key).where(policy_keys.c.record_id == record_id)))
+    if block_recrawl and kind == "patents":
+        keys.extend(conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == record_id)))
+        keys.extend(patent_lookup_keys((row["number_key"],)))
+    if block_recrawl and kind == "companies":
+        name_key = company_name_key(row["values"].get("企业名称"))
+        other_names = conn.scalars(select(table.c["values"]["企业名称"].as_string()).where(table.c.id != record_id))
+        if all(company_name_key(name) != name_key for name in other_names):
+            keys.append(name_key)
+    if kind == "papers":
+        if block_recrawl:
+            keys.extend(conn.scalars(select(paper_keys.c.key).where(paper_keys.c.record_id == record_id)))
+        conn.execute(delete(paper_keys).where(paper_keys.c.record_id == record_id))
+        conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id))
+    if block_recrawl:
+        conn.execute(insert(tombstones).on_conflict_do_nothing(),
+                     [{"kind": kind, "key": key, "record_key": row["unique_key"]} for key in set(keys)])
+    if kind in ("papers", "patents"):
+        conn.execute(delete(research_link_overrides).where(
+            research_link_overrides.c.target_kind == kind, research_link_overrides.c.record_id == record_id))
+    conn.execute(delete(attachments).where(attachments.c.kind == kind, attachments.c.record_id == record_id))
+    conn.execute(delete(table).where(table.c.id == record_id))
 
 
 def list_tombstones(db, kind=None):

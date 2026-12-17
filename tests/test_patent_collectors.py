@@ -22,7 +22,7 @@ class PatentCollectors(unittest.TestCase):
         self.assertEqual({key: entry.values[key] for key in (
             "专利号", "申请号", "申请日", "公开/公告号", "公开/公告日", "授权年份",
         )}, {
-            "专利号": "202611232307", "申请号": "CN202611232307.3", "申请日": "2026-08-14",
+            "专利号": "ZL202611232307.3", "申请号": "CN202611232307.3", "申请日": "2026-08-14",
             "公开/公告号": "CN122799983B", "公开/公告日": "2026-10-30", "授权年份": 2026,
         })
         self.assertEqual(entry.patent_documents, ({
@@ -30,7 +30,8 @@ class PatentCollectors(unittest.TestCase):
             "stage": "grant_announcement", "pub_date": "2026-10-30", "normalized_key": "patent:122799983",
         },))
         self.assertIn("patent:122799983", entry.aliases)
-        self.assertNotIn("patent:202611232307.3", entry.aliases)
+        self.assertIn("patent:202611232307.3", entry.aliases)
+        self.assertIn("patent:202611232307", entry.aliases)
         self.assertTrue(entry.patent_application_number_derived)
 
     def test_lens_uses_a_source_check_digit_from_the_matching_application_reference(self):

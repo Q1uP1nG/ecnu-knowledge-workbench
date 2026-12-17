@@ -457,6 +457,8 @@
               <label v-if="yearKinds.includes(kind)" class="inline-field">关联核对
                 <select v-model="linkReview" aria-label="关联核对" @change="applyFilters">
                   <option value="all">全部</option><option value="ambiguous">同名待核对</option>
+                  <option v-if="kind === 'patents'" value="legacy">含历史待核关联</option>
+                  <option v-if="kind === 'patents'" value="unlinked">未关联教师</option>
                 </select>
               </label>
               <div v-if="yearKinds.includes(kind)" class="year-controls">
@@ -866,6 +868,9 @@
                   <button type="button" class="text-button" :disabled="uploading || saving" @click="openRelated(target, item)">{{ item.title }}</button>
                   <small>{{ [item.detail, item.author_name, item.evidence !== 'manual' && relationEvidence(item.evidence)].filter(Boolean).join(' · ') }}
                     <span v-if="item.evidence === 'manual'" class="relation-manual">{{ relationEvidence(item.evidence) }}</span>
+                    <button v-if="item.evidence?.startsWith('legacy:')" type="button" class="text-button"
+                            :disabled="saving || relationEdits[target]?.busy"
+                            @click="changeRelated(target, item, 'confirm')">确认关联</button>
                     <button type="button" class="text-button relation-reason-toggle" :aria-expanded="!!relationReason(target, item)"
                             @click="toggleRelationReason(target, item)">{{ relationReason(target, item) ? '收起理由' : '查看理由' }}</button>
                   </small>

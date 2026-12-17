@@ -10,6 +10,7 @@ from .db import now, paper_faculty, patent_faculty, records
 from .faculty_identity import canonical_faculty, faculty_groups, unique_faculty
 from .paper_authors import MANUAL_EVIDENCE, UNIQUE_SCHOOL_NAME
 from .paper_faculty import active_affiliations, link_overrides, plan_faculty_links
+from .patent_identity import cn_grant_number, patent_search_numbers
 from .store import norm
 
 
@@ -169,6 +170,51 @@ def inventor_links(candidates, scoped, academic_teachers, domains, coworkers, co
     return matched
 
 
+def profile_patents(text):
+    numbers = {number for raw in patent_search_numbers(text) if (number := cn_grant_number(raw))}
+    return norm(text), numbers
+
+
+def independent_patent_evidence(works, achievements, profiles, frequencies, identities, academic_teachers, names):
+    """Only direct evidence can seed a portfolio. Never recurse through inferred links."""
+    evidence = defaultdict(dict)
+    seeds = defaultdict(set)
+    candidates = []
+    titles = Counter(norm(signature[0]) for _, _, _, signature in works)
+    for row, inventors, scoped, (title, facts, _, groups) in works:
+        rid = row["id"]
+        number = cn_grant_number(row["values"].get("专利号"))
+        title_key = norm(title)
+        inventors_here = {norm(name) for name, _ in inventors}
+        verified = topic_evidence(profiles, frequencies, title, facts, set().union(*(ids for _, ids in inventors)))
+        for name, teachers in inventors:
+            # Manual exclusions must not turn a namesake into a unique match.
+            teacher = unique_faculty(identities, names.get(norm(person_name(name)), set()))
+            if teacher not in teachers or teacher not in academic_teachers or name in scoped:
+                continue
+            text, numbers = achievements[teacher]
+            if number and number in numbers:
+                evidence[rid][teacher] = "profile_patent_number"
+            elif len(title_key) >= 14 and titles[title_key] == 1 and title_key in text:
+                evidence[rid][teacher] = "profile_patent_title"
+            if not groups:
+                continue
+            peers = {peer for peer in inventors_here if len(peer) >= 2 and peer != norm(name)}
+            if not peers:
+                continue
+            if teacher in evidence[rid] or teacher in verified:
+                for group in groups:
+                    for peer in peers:
+                        seeds[teacher, group, peer].add(title_key)
+            else:
+                candidates.append((rid, teacher, groups, peers, title_key))
+    for rid, teacher, groups, peers, title_key in candidates:
+        if any(seeds.get((teacher, group, peer), set()) - {title_key}
+               for group in groups for peer in peers):
+            evidence[rid][teacher] = "ipc_peer"
+    return evidence
+
+
 def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
     patents = records["patents"]
 
@@ -181,16 +227,19 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
             if not codes or codes - targets.keys():
                 raise ValueError("请提供存在的专利编号")
             record_ids = set(targets.values())
-        included, excluded = link_overrides(conn, "patents", record_ids)
+        included, excluded = link_overrides(conn, "patents")
+        if record_ids is not None:
+            included = {pair: link for pair, link in included.items() if pair[0] in record_ids}
         valid, teacher_units, academic = active_affiliations(conn)
         groups_by_faculty = faculty_groups(conn)
         academic_teachers = {teacher for teacher, unit in teacher_units.items() if unit in academic}
         faculty = records["faculty"]
         writings, coworkers = paper_evidence(conn)
-        names, own_text = defaultdict(set), {}
+        names, own_text, achievements = defaultdict(set), {}, {}
         for teacher, profile in conn.execute(select(faculty.c.id, faculty.c["values"])):
             if teacher in teacher_units and (key := norm(person_name(profile.get("姓名")))):
                 names[key].add(teacher)
+                achievements[teacher] = profile_patents(profile.get("代表性成果") or "")
                 own_text[teacher] = " ".join(filter(None, (
                     profile.get("研究方向关键词"), profile.get("研究方向详述"), *writings[teacher])))
 
@@ -200,7 +249,8 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
             title = values["专利名称"]
             facts = " ".join(filter(None, (title, values.get("技术摘要"), values.get("技术领域关键词"))))
             classes, groups = classification(values.get("技术领域关键词"))
-            candidates = candidate_rows(values.get("发明人"), names)
+            candidates = [(name, {t for t in teachers if (row["id"], t) not in excluded})
+                          for name, teachers in candidate_rows(values.get("发明人"), names)]
             confirmed_unit = row["org_unit_id"] if row["org_unit_basis"] in {"source", "manual"} or (
                 "@org_unit_id" in row["locked_fields"]) else None
             scoped = scoped_candidates(candidates, confirmed_unit, teacher_units, groups_by_faculty)
@@ -212,6 +262,8 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
             text = own_text.get(teacher, "")
             profiles[teacher] = topics(text), terms(text)
             frequencies.update(profiles[teacher][1])
+        independent = independent_patent_evidence(works, achievements, profiles, frequencies,
+                                                  groups_by_faculty, academic_teachers, names)
         ipc_classes, ipc_groups, portfolios = scoped_portfolios(works, profiles, frequencies, coworkers)
         for teacher, titles in portfolios.items():
             patent_text = " ".join(titles)
@@ -238,6 +290,12 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
                     domains[teacher] = "ipc_match"
             matched = inventor_links(candidates, scoped, academic_teachers, domains,
                                      coworkers, co_patents, patent_id, row["confirmed_unit"] in valid, groups_by_faculty)
+            # Apply after coworker matching so these links cannot propagate to further inventors.
+            for name, teachers in candidates:
+                for teacher in teachers & independent[patent_id].keys():
+                    proof = independent[patent_id][teacher]
+                    if name not in matched or proof.startswith("profile_patent_"):
+                        matched[name] = teacher, proof
             matched = {name: pair for name, pair in matched.items() if (patent_id, pair[0]) not in excluded}
             seen_people = set()
             for name, (teacher, evidence) in matched.items():
@@ -267,7 +325,8 @@ def link_faculty_patents(db, *, dry_run=False, patent_codes=None):
                 if (pair not in desired and pair not in excluded and link["evidence"] != MANUAL_EVIDENCE
                         and teacher in legacy_candidates[patent_id]):
                     # Keep unresolved historical links without using their unit to establish new matches.
-                    desired[patent_id, teacher] = dict(link)
+                    proof = link["evidence"].removeprefix("legacy:")
+                    desired[patent_id, teacher] = dict(link, evidence="legacy:" + proof)
                     legacy_retained += 1
         desired.update(included)
         report, writes = plan_faculty_links(conn, patent_faculty, "patent_id", desired, dry_run, record_ids=record_ids)

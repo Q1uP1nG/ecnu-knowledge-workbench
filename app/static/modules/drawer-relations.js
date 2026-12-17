@@ -145,6 +145,8 @@ export default {
         return;
       }
       const offset = this.related[target]?.offset || 0;
+      if (action === "confirm" && !await this.askConfirm("确认历史关联",
+          `确认与「${row.title}」的关联？此后自动刷新将保留这条人工决定。`, "确认关联")) return;
       if (action === "exclude" && !await this.askConfirm("解除关联",
           `确定解除与「${row.title}」的关联？解除后，自动刷新科研关联不会再重新挂回这条记录。`, "解除关联")) return;
       if (action === "restore" && !await this.askConfirm("恢复自动判断",
@@ -163,7 +165,7 @@ export default {
           this.loadExcluded(target, this.relatedExcluded[target]?.offset || 0, token)];
         if (this.relationSearch[target]) updates.push(this.searchRelations(target, this.relationSearch[target].offset));
         if (this.page === "units") updates.push(this.loadUnitAssets());
-        if (this.page === "library" && this.appliedFilter.link_review === "ambiguous") updates.push(this.loadRecords());
+        if (this.page === "library" && this.appliedFilter.link_review) updates.push(this.loadRecords());
         await Promise.all(updates);
         if (this.isRelationSession(token)) {
           this.showNotice({ exclude: "关联已解除", restore: "已恢复自动判断，下次科研关联刷新时生效" }[action] || "人工关联已添加");
@@ -175,11 +177,13 @@ export default {
       }
     },
     relationEvidence(value) {
+      if (value?.startsWith("legacy:")) return "历史待核 · 原依据为" + this.relationEvidence(value.slice(7));
       return { orcid: "ORCID", email: "署名邮箱", profile_doi: "教师主页成果 DOI",
         author_id: "已核对作者 ID", name_unit: "全名与署名院系", patent_unit: "专利同院系唯一姓名",
         unique_school_name: "校内姓名唯一", cnki_unit: "知网同院系姓名",
         school_name: "全校科研教师唯一姓名", support_name: "支撑单位唯一姓名",
-        co_inventors: "共同发明记录", coauthor: "已关联的合著论文",
+        profile_patent_number: "教师主页专利号一致", profile_patent_title: "教师主页专利名称一致",
+        ipc_peer: "其他专利的分类小组和共同发明人一致", co_inventors: "共同发明记录", coauthor: "已关联的合著论文",
         topic_match: "研究方向或论文主题", ipc_match: "已核对的专利分类", manual: "人工关联" }[value] || value;
     },
   },

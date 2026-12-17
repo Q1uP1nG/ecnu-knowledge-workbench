@@ -30,7 +30,8 @@ export function readRoute(hash) {
       profileState: ["complete", "bare", "bare_with_outputs", "bare_no_outputs"].includes(q.get("profile_state"))
         ? q.get("profile_state") : "all",
       coreState: Object.hasOwn(coreLabels, q.get("core_problem_state")) ? q.get("core_problem_state") : "all",
-      linkReview: supportsYear && q.get("link_review") === "ambiguous" ? "ambiguous" : "all",
+      linkReview: kind === "patents" && ["legacy", "unlinked"].includes(q.get("link_review"))
+        ? q.get("link_review") : supportsYear && q.get("link_review") === "ambiguous" ? "ambiguous" : "all",
       pageSize: pageSizes.includes(size) ? size : 20,
       number: positive(q.get("page")) ? Math.min(Number(q.get("page")), 1000000000) : 1 };
   }

@@ -30,6 +30,10 @@ from .store import Conflict, upsert_entry
 
 STATUS_KEYS = ("inserted", "updated", "skipped", "failed")
 OPTIONS = {
+    "ecnu_library_patents": {},
+    "ecnu_crossref": {"max_papers": (0, 200000)},
+    "ecnu_ops_patents": {"from_date": ()},
+    "ecnu_patent_pool": {},
     "ecnu_faculty": {"max_units": (0, 1000), "max_teachers_per_unit": (0, 10000),
                      "skip_recent_days": (0, 3650)},
     "ecnu_openalex_papers": {"max_papers": (0, 200000), "publication_year": (1600, 2200),
@@ -197,7 +201,11 @@ class RunContext:
     def emit(self, entry):
         if self.stop.is_set():
             raise Cancelled("工作台正在关闭")
-        if self.enricher is not None:
+        inactive = entry.kind == "patents" and entry.values.get("法律状态") == "无效"
+        if inactive and (self.dry_run or self.options.get("replay_cache")):
+            self.count("skipped")
+            return "skipped"
+        if self.enricher is not None and not inactive:
             additions = self.enricher.enrich(entry.kind, dict(entry.values), entry.url)
             entry = replace(entry, values=entry.values | {name: value for name, value in additions.items()
                                                         if entry.values.get(name) is None and
@@ -210,7 +218,8 @@ class RunContext:
         prior_faculty = {} if entry.faculty_research_source and not self.options.get("replay_cache") else None
         with self.db.write() as conn:
             self.active(conn)
-            result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True, prior_faculty=prior_faculty)
+            result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True, prior_faculty=prior_faculty,
+                                             live_collection=not self.options.get("replay_cache"))
             if record_id and (entry.attachments or prior_faculty is not None):
                 table = records[entry.kind]
                 created_at = conn.scalar(select(table.c.created_at).where(table.c.id == record_id))

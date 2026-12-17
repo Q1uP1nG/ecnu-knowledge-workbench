@@ -7,10 +7,11 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 
 from app.collectors.lens_patents import SOURCE_ID, LensPatentCollector
-from app.db import Database, patent_keys, patent_revoked_keys
+from app.db import Database, patent_keys, patent_revoked_keys, records
+from scripts.backfill_cn_grants import backfill
 from app.export import EXCEL_SHEETS, excel_file
 from app.importer import import_xlsx
 from app.main import create_app
@@ -43,6 +44,59 @@ class PatentNumberWorkflows(TestCase):
 
     def ids(self, query):
         return sorted(row["id"] for row in list_records(self.db, "patents", query=query)["items"])
+
+    def legacy(self, stem, **overrides):
+        entry = lens_work("", "122" + stem[-6:], "B", application=stem)
+        _, rid = self.ingest(entry)
+        table = records["patents"]
+        with self.db.write() as conn:
+            values = conn.scalar(select(table.c["values"]).where(table.c.id == rid))
+            conn.execute(update(table).where(table.c.id == rid).values(
+                values=values | {"专利号": stem}, unique_key="patent:" + stem, number_key="patent:" + stem, **overrides))
+            conn.execute(delete(patent_keys).where(patent_keys.c.record_id == rid, patent_keys.c.key.like("patent:%._")))
+        return entry, rid
+
+    def test_legacy_grant_upgrade_search_and_replay(self):
+        entry, rid = self.legacy("202310699603")
+        self.assertEqual(entry.values["专利号"], "ZL202310699603.4")
+        self.assertEqual(self.ingest(entry), ("updated", rid))
+        self.assertEqual(self.ingest(entry), ("skipped", rid))
+        for number in ("202310699603", "CN202310699603.4", "ZL202310699603.4"):
+            self.assertEqual(self.ids(number), [rid])
+        self.assertEqual(self.ids("ZL202310699603.5"), [])
+
+    def test_grant_backfill_guards_and_aliases(self):
+        entry, rid = self.legacy("202310699603")
+        self.legacy("202310699604", locked_fields=["专利号"])
+        self.legacy("202310699605", is_manual_locked=True)
+        _, bad = self.legacy("202310699607")
+        _, empty = self.legacy("202310699608")
+        _, foreign = self.legacy("202310699609")
+        table = records["patents"]
+        with self.db.write() as conn:
+            for index, change in ((bad, {"申请号": "CN202310699607.0"}),
+                                  (empty, {"专利号": None}), (foreign, {"申请号": "US202310699609.5"})):
+                data = conn.scalar(select(table.c["values"]).where(table.c.id == index))
+                conn.execute(update(table).where(table.c.id == index).values(values=data | change))
+        self.ingest(lens_work("", "112345678", "A", application="202310699606"))
+        self.ingest(lens_work("", "112345679", "B", country="US", application="19/527,061"))
+
+        def snapshot():
+            with self.db.engine.connect() as conn:
+                return {r.id: dict(r._mapping) for r in conn.execute(select(table))}
+        before = snapshot()
+        self.assertEqual(backfill(self.db).get("回填"), 1)
+        after = snapshot()
+        self.assertEqual(backfill(self.db).get("回填", 0), 0)
+        self.assertEqual(after, snapshot())
+        self.assertEqual([i for i in before if before[i] != after[i]], [rid])
+        self.assertEqual(after[rid]["unique_key"], before[rid]["unique_key"])
+        self.assertEqual(after[rid]["number_key"], "patent:202310699603.4")
+        self.assertEqual(after[rid]["values"]["专利号"], "ZL202310699603.4")
+        with self.db.engine.connect() as conn:
+            keys = set(conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == rid)))
+            self.assertTrue({"patent:202310699603", "patent:202310699603.4"} <= keys)
+        self.assertEqual(self.ingest(entry), ("skipped", rid))
 
     def test_live_grant_then_older_publication_preserves_both_and_search_is_exact(self):
         primary = "202611232307"
@@ -153,7 +207,7 @@ class PatentNumberWorkflows(TestCase):
         sheet = load_workbook(BytesIO(payload))[EXCEL_SHEETS["patents"]]
         header = next(row for row in sheet.iter_rows() if "专利名称" in [cell.value for cell in row])
         cells = {cell.value: sheet.cell(cell.row + 1, cell.column) for cell in header if cell.value}
-        for column, expected in {"专利号": "202611232307.3", "申请号": "CN202611232307.3",
+        for column, expected in {"专利号": "ZL202611232307.3", "申请号": "CN202611232307.3",
                                  "公开/公告号": "CN122799983B"}.items():
             self.assertEqual((cells[column].data_type, cells[column].value), ("s", expected))
         self.assertEqual(cells["申请日"].value, "2026-08-14")

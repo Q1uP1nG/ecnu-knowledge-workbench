@@ -155,6 +155,9 @@ class RunForm(BaseModel):
     wechat_links: str | None = Field(default=None, max_length=WECHAT_PASTE_LIMIT)
 
 
+LinkReview = Literal["all", "ambiguous", "legacy", "unlinked"]
+
+
 class BulkTarget(BaseModel):
     id: int = Field(gt=0)
     created_at: str = Field(min_length=1, max_length=80)
@@ -174,7 +177,7 @@ class BulkReviewForm(BaseModel):
     unit_id: int | None = None
     year_from: int | None = None
     year_to: int | None = None
-    link_review: Literal["all", "ambiguous"] = "all"
+    link_review: LinkReview = "all"
 
 
 class EnrichForm(BaseModel):
@@ -531,7 +534,7 @@ def create_app(db_path=None):
                     unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all",
                     after_id: int | None = Query(None, gt=0), year_from: int | None = None,
                     year_to: int | None = None, sort: str = "updated_desc", related_kind: str | None = None,
-                    related_id: int | None = None, link_review: Literal["all", "ambiguous"] = "all"):
+                    related_id: int | None = None, link_review: LinkReview = "all"):
         ensure_kind(kind)
         if (related_kind is None) != (related_id is None):
             raise ValueError("同时提供关联来源类别和记录 ID")
@@ -717,7 +720,7 @@ def create_app(db_path=None):
     def export_xlsx(review: str | None = None, strict: bool = False, scope: str = "all", kind: str | None = None,
                     q: str = "", unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all",
                     unit_id: int | None = None, year_from: int | None = None, year_to: int | None = None,
-                    link_review: Literal["all", "ambiguous"] = "all"):
+                    link_review: LinkReview = "all"):
         school = school_scope(scope)
         if kind is not None and kind not in EXCEL_NAMES:
             raise ValueError("无法识别 Excel 导出类别")

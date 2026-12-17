@@ -118,11 +118,33 @@ Web 定时默认关闭。在 **采集与调度 → 采集计划** 可以按来�
 
 学校来源有记录或有效证据变动时，Web、内置定时和 CLI 共用科研关联刷新。采集源页面会单独显示刷新状态，失败可重试。关联依次计算论文和专利，在写事务内核对输入版本后保存差异。CLI 单来源采集的派生刷新失败会返回失败退出码，已采集的记录仍会保留。本地 CLI 采集试跑与 Excel 预检使用临时库，存在工作库时使用它的 SQLite 一致副本。
 
+### 不依赖 Lens 的科研采集
+
+工作台重启后可以分别调度各来源。原有 `run-all --scope school` 保持不变。执行下面的科研批次会更新业务库，处理 OpenAlex、Crossref、科技处公示，再合并专利线索。这个批次不调用 Lens。图书馆和 OPS 仅在工作台开启对应自动采集后加入批次。
+
+```powershell
+.\.venv\Scripts\python.exe cli.py run-all --scope research
+```
+
+`--scope all` 中 Lens、图书馆和 OPS 也按开关参与。未启用显示 skipped，已启用但失败会保留单源错误，批次显示 partial。必需源失败仍会返回非零退出码。单独运行来源不受开关限制。工作台采集计划会提示最近一次失败或部分完成。
+
+* 论文以 OpenAlex 为主。Crossref 每批默认查询 200 个缺摘要 DOI，按稳定散列顺序轮转，仅更新精确匹配且未锁定的空白摘要。不会创建新论文或替换原来源。已有数据的两轮百条抽样没有补到摘要，实际收益应按更新数评估。
+* OPS 需要在 [EPO 开发者平台](https://developers.epo.org/node/961) 注册应用，在工作台进程环境设置 `EPO_CONSUMER_KEY` 和 `EPO_CONSUMER_SECRET`。增量回查 14 天，全量默认回查 365 天。可用 `--from-date YYYY-MM-DD` 指定起点，指定日期的任务不会推进增量进度。未使用真实凭据完成在线验收，首次启用前建议先试查。
+* 从国知局或其他获授权渠道导出的清单，转为 UTF-8 CSV 放入 `data/patent-discovery/grant-inbox/`。推荐表头为 `授权公告号,专利权人,专利名称,发明人`，前两列必填。多权利人用分号或顿号分隔。仅提取含完整校名的中国 B、U、S 授权公告号。当前未接入国知局自动下载。
+* 专利线索合并任务会重读教师主页、图书馆和 OPS 的历次成功落盘证据及公告清单，按当前库重新排除已入库和被拦截号码。结果见 `data/patent-discovery/pool/<时间戳>/` 下的 review.csv、queue.jsonl、evidence.jsonl 和 summary.json。历史线索会保留，待查数量不能当作新增授权数。后续按公告号、法律状态、当前权利人和佐证单独核验。合并任务不直接写专利库。
+
+```powershell
+# 单独试跑，临时库验证
+.\.venv\Scripts\python.exe cli.py run --source ecnu_crossref --max-papers 20 --dry-run
+.\.venv\Scripts\python.exe cli.py run --source ecnu_ops_patents --dry-run
+.\.venv\Scripts\python.exe cli.py run --source ecnu_patent_pool --dry-run
+```
+
 ### Lens 授权专利
 
 登录 Lens.org，在 `API & Data` 页面申请 Patent API。个人可申请非商业、有限学术用途试用，获批后有效期为 14 天。长期自动采集需通过机构订阅。获批后在 `Your Active Access` 生成 Token。[Lens Patent API 申请指南](https://support.lens.org/knowledge-base/lens-patent-and-scholar-api/) · [Lens API 使用条款](https://about.lens.org/lens-api-terms-of-use/)
 
-通过运行工作台或 CLI 的进程环境设置 `LENS_API_TOKEN`。继承此环境的进程可以采集，快照与日志只保存业务信息。默认按华师大中英文申请人名称检索中国授权及 Lens 标识为已授权的 PCT 记录。可在 `config/sources.yaml` 调整 `applicants` 和 `jurisdictions`。批次按公开日期保存进度，专利号与科技处公示共享去重入口。学校定时批次继续运行现有的三个来源，`run-all --scope all` 包含 Lens。[Lens API 入门](https://docs.api.lens.org/getting-started.html) · [专利查询](https://docs.api.lens.org/request-patent.html)
+通过运行工作台或 CLI 的进程环境设置 `LENS_API_TOKEN`。继承此环境的进程可以采集，快照与日志只保存业务信息。默认按华师大中英文申请人名称检索中国授权及 Lens 标识为已授权的 PCT 记录。可在 `config/sources.yaml` 调整 `applicants` 和 `jurisdictions`。批次按公开日期保存进度，专利号与科技处公示共享去重入口。学校定时批次继续运行现有的三个来源，`run-all --scope all` 只运行已启用的 Lens 来源。[Lens API 入门](https://docs.api.lens.org/getting-started.html) · [专利查询](https://docs.api.lens.org/request-patent.html)
 
 Windows 工作台、CLI 和探测脚本也可读取当前 Windows 用户以 DPAPI 加密保存在 `%LOCALAPPDATA%/ECNUWorkbench/lens-api-token.dpapi` 的凭据。显式设置的 `LENS_API_TOKEN` 优先。换 Windows 用户运行时需单独配置凭据。
 

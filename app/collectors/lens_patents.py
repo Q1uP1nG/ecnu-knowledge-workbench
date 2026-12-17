@@ -7,7 +7,8 @@ from zoneinfo import ZoneInfo
 from ..db import digest
 from ..lens_credential import windows_saved_token
 from ..patent_documents import GRANT_ANNOUNCEMENT, PUBLICATION, patent_date, publication_document, publication_summary
-from ..patent_identity import application_parts, complete_cn_application_number, patent_key, patent_number_key
+from ..patent_identity import (application_parts, cn_grant_number, complete_cn_application_number,
+                               patent_key, patent_lookup_keys, patent_number_key)
 from ..store import Entry
 from .base import lens_cache_valid, BaseCollector, FetchError, clean
 from .transfer import person_names
@@ -168,10 +169,20 @@ class LensPatentCollector(BaseCollector):
         evidence = patent.get("date_published") or published.get("date") or ""
         granted = legal.get("grant_date") or (evidence if document_type in GRANTED else "")
         year = re.match(r"\d{4}", granted)
-        status = str(legal.get("patent_status") or "").upper()
+        status = str(legal.get("patent_status") or "").strip().upper()
         lens_id = str(patent.get("lens_id") or "").upper()
         url = f"https://www.lens.org/lens/patent/{lens_id}" if LENS_ID.fullmatch(lens_id) else ""
         aliases = tuple(patent_key("", value) for value in (app, app_ref, publication) if value)
+        granted_cn = (application_country == "CN" and jurisdiction in ("", "CN")
+                      and (not document or document["jurisdiction"] in ("", "CN"))
+                      and (document_type in (*GRANTED, "GRANTED") or patent_date(legal.get("grant_date"))
+                           or status in ("GRANTED", "PATENTED")
+                           or document and document["stage"] == GRANT_ANNOUNCEMENT))
+        if granted_cn and application and (not raw_reference or reference and reference[1] == application[1]):
+            formatted = cn_grant_number(completed_application or raw_application, application_date)
+            if formatted and (not reference or not reference[2] or formatted.endswith("." + reference[2])):
+                number = formatted
+                aliases += patent_lookup_keys((patent_key("", number),))
         if document:
             aliases += (document["normalized_key"],)
         if url:

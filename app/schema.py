@@ -63,7 +63,7 @@ CHOICES = {
     "需求分类（技术/服务）": ("技术", "服务"),
     "专利类型": ("发明专利", "实用新型", "外观设计"),
     "技术成熟度": ("实验室阶段", "样机阶段", "可量产"),
-    "法律状态": ("授权", "无效"),
+    "法律状态": ("授权",),
     "项目类型": ("横向课题", "成果转化", "联合研发", "政府课题"),
     "是否可对外展示": ("是", "否"),
 }
@@ -115,6 +115,8 @@ def clean_values(kind, values, *, validate=False):
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw) or not any(char.isalnum() for char in raw):
                 raise ValueError(f"{field}须为 1–64 位字母、数字、连字符或下划线，且至少含一个字母或数字")
             return raw.upper()
+        if kind == "patents" and field == "法律状态" and value in ("无效", "失效"):
+            raise ValueError("失效专利不入库，请删除已失效的记录")
         if field in CHOICES and value not in CHOICES[field]:
             raise ValueError(f"{field}超出可选范围")
         if field in DATES and not (field == "申报截止时间" and value == "长期"):

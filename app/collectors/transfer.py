@@ -276,7 +276,7 @@ class TransferCollector(NoticeCollector):
             if not kind and re.fullmatch(r"(?:CN|ZL)?20\d{2}[123]\d{7}(?:\.[\dX])?", number):
                 kind = {"1": "发明专利", "2": "实用新型", "3": "外观设计"}[re.sub(r"^(?:CN|ZL)", "", number)[4]]
             status = item.get("status", "")
-            if "无效" in status:
+            if re.search(r"无效|失效|期限届满|专利权终止|未缴年费终止|^终止$", status):
                 status = "无效"
             elif "授权" in status and not FILED.search(status):
                 status = "授权"

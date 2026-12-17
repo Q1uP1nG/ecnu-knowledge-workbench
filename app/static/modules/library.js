@@ -43,13 +43,14 @@ export default {
         f.unit_id && (this.unitName(f.unit_id) || "院系 #" + f.unit_id), years, f.unit_scope === "academic" && "仅教学科研院系",
         f.profile_state && f.profile_state !== "all" && profileLabels[f.profile_state],
         f.core_problem_state && f.core_problem_state !== "all" && coreLabels[f.core_problem_state],
-        f.link_review === "ambiguous" && "同名待核对"].filter(Boolean);
+        f.link_review === "ambiguous" && "同名待核对", f.link_review === "legacy" && "含历史待核关联",
+        f.link_review === "unlinked" && "未关联教师"].filter(Boolean);
     },
     currentPage() { return Math.floor(this.offset / this.listSize) + 1; },
     totalPages() { return Math.max(1, Math.ceil((this.records.total || 0) / this.listSize)); },
     hasLibraryFilter() {
       return Boolean(this.query.trim() || this.review || this.researchKinds.includes(this.kind) && this.libraryUnitId ||
-        this.yearKinds.includes(this.kind) && (this.yearFrom != null || this.yearTo != null || this.linkReview === "ambiguous") ||
+        this.yearKinds.includes(this.kind) && (this.yearFrom != null || this.yearTo != null || this.linkReview !== "all") ||
         this.kind === "papers" && this.coreState !== "all" ||
         this.kind === "faculty" && (this.unitScope !== "all" || this.profileState !== "all"));
     },
@@ -146,7 +147,7 @@ export default {
       if (this.yearKinds.includes(this.kind)) {
         if (this.yearFrom != null) filters.year_from = this.yearFrom;
         if (this.yearTo != null) filters.year_to = this.yearTo;
-        if (this.linkReview === "ambiguous") filters.link_review = this.linkReview;
+        if (this.linkReview !== "all") filters.link_review = this.linkReview;
       }
       return filters;
     },

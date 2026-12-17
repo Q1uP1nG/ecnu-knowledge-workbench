@@ -1613,6 +1613,63 @@ class SchoolCompletion(unittest.TestCase):
                                                     patent_faculty.c.evidence))),
                              {(patent, optical, "topic_match"), (patent, device, "coauthor")})
 
+    def test_patent_profile_and_peer_evidence_is_independent_and_non_recursive(self):
+        title = "一种用于工业环境的高性能低噪声检测装置"
+        with self.db.write() as conn:
+            teacher = self.teacher(conn, "author", "李明", "x", 代表性成果=f"CN202310699603.4，{title}")
+            self.teacher(conn, "wang1", "王一", "x", 代表性成果=title)
+            self.teacher(conn, "wang2", "王一", "y")
+
+            def add(key, name, people, ipc, number=None):
+                return upsert_entry(conn, None, Entry("patents", key, {
+                    "专利名称": name, "发明人": people, "技术领域关键词": ipc, "专利号": number}, ""),
+                    return_id=True)[1]
+
+            first = add("a", "装置甲", "李明、张三", "G06F13/38", "ZL202310699603.4")
+            second = add("b", title, "李明、王一", "")
+            third = add("c", "装置乙", "李明、张三、孙五", "G06F13/38")
+            add("d", "装置丙", "李明、孙五", "G06F13/38")
+            add("e", "装置丁", "李明、张三", "G06F13/39")
+            code = conn.scalar(select(records["patents"].c.record_code).where(records["patents"].c.id == third))
+        self.assertEqual(link_faculty_patents(self.db, patent_codes=[code])["by_evidence"], {"ipc_peer": 1})
+        result = link_faculty_patents(self.db)
+        self.assertEqual(result["by_evidence"], {"profile_patent_number": 1, "profile_patent_title": 1, "ipc_peer": 1})
+        with self.db.write() as conn:
+            self.assertEqual(set(conn.execute(select(patent_faculty.c.patent_id, patent_faculty.c.faculty_id))),
+                             {(first, teacher), (second, teacher), (third, teacher)})
+            conn.execute(insert(research_link_overrides).values(target_kind="patents", record_id=first,
+                         faculty_id=teacher, action="exclude", updated_at=now()))
+        self.assertEqual(link_faculty_patents(self.db, patent_codes=[code])["removed"], 1)
+
+    def test_legacy_patent_links_can_be_filtered_and_confirmed(self):
+        with self.db.write() as conn:
+            teacher = self.teacher(conn, "author", "李明", "x")
+            pid = upsert_entry(conn, None, Entry("patents", "old", {"专利名称": "旧记录", "发明人": "李明"},
+                               "", org_id=self.units["x"]), return_id=True)[1]
+            upsert_entry(conn, None, Entry("patents", "new", {"专利名称": "无关联"}, ""))
+            conn.execute(update(records["patents"]).where(records["patents"].c.id == pid).values(org_unit_basis="legacy"))
+            conn.execute(insert(patent_faculty).values(patent_id=pid, faculty_id=teacher,
+                         inventor_name="李明", source_id="", evidence="patent_unit"))
+        self.assertEqual(link_faculty_patents(self.db)["by_evidence"], {"legacy:patent_unit": 1})
+        self.assertEqual(link_faculty_patents(self.db)["updated"], 0)
+        with TestClient(create_app(self.path)) as client:
+            url = "/api/records/patents"
+            for review, title in (("legacy", "旧记录"), ("unlinked", "无关联")):
+                params = {"link_review": review}
+                listed = client.get(url, params=params).json()
+                self.assertEqual([x["values"]["专利名称"] for x in listed["items"]], [title])
+                book = load_workbook(BytesIO(client.get("/api/export/xlsx", params=params | {"kind": "patents"}).content))
+                rows = list(book.active.values)
+                self.assertEqual([x[rows[0].index("专利名称")] for x in rows[1:]], [title])
+                book.close()
+            path = f"{url}/{pid}/related"
+            relation = client.get(path).json()
+            response = client.post(path, json={"target": "faculty", "target_id": teacher,
+                "source_created_at": relation["source_created_at"], "target_created_at": relation["items"][0]["created_at"]})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(client.get(url, params={"link_review": "legacy"}).json()["total"], 0)
+        self.assertEqual(link_faculty_patents(self.db)["by_evidence"], {"manual": 1})
+
     def test_legacy_name_only_affiliation_cannot_seed_ipc_evidence(self):
         patents = records["patents"]
         with self.db.write() as conn:

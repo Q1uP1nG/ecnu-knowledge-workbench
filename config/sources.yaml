@@ -19,12 +19,42 @@ http:
   source_hosts:
     ecnu_faculty: [ecnu.edu.cn]
     ecnu_openalex_papers: [api.openalex.org]
+    ecnu_library_patents: [lib.ecnu.edu.cn]
+    ecnu_crossref: [api.crossref.org]
+    ecnu_ops_patents: [ops.epo.org]
     ecnu_lens_patents: [api.lens.org]
     ecnu_lens_scholar: [api.lens.org]
     ecnu_science_park: [kjy.ecnu.edu.cn, ecnu.edu.cn]
     ecnu_kjc_transfer: [kjc.ecnu.edu.cn, ecnu.edu.cn]
     shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, mp.weixin.qq.com]
 sources:
+  ecnu_crossref:
+    label: 华东师大论文 · Crossref 摘要补全
+    cron: "40 4 * * *"
+    options: {max_papers: 200}
+  ecnu_ops_patents:
+    label: 华东师大专利 · EPO OPS（待查队列）
+    cron: "10 5 * * *"
+    options: {from_date: null}
+    full_days: 365
+    overlap_days: 14
+    applicants: [East China Normal University, 华东师范大学]
+  ecnu_patent_pool:
+    label: 华东师大专利 · 合并线索与公告清单
+    cron: "50 5 * * *"
+    options: {}
+  ecnu_library_patents:
+    label: 华东师大图书馆 · 专利简报（待查队列）
+    cron: "30 5 * * 3"
+    options: {}
+    page_limit: 12
+    expected_publications:
+      ecnu-2025q2-82.txt: 99
+      9f3e352b-1e56-42ca-a187-4ed16f887d7a.pdf: 99
+    indexes:
+      - https://lib.ecnu.edu.cn/87/50/c45480a624464/page.psp
+    pdfs:
+      - https://lib.ecnu.edu.cn/_upload/article/files/78/79/998e75904d86b4ff1fbd99866c45/9f3e352b-1e56-42ca-a187-4ed16f887d7a.pdf
   ecnu_lens_patents:
     label: 华东师大专利 · Lens
     cron: "20 4 * * 6"
