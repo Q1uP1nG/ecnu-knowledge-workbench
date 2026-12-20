@@ -280,7 +280,9 @@ def find_patent(conn, keys, title, found=None):
     table = records["patents"]
     title_key = patent_key(title, "")
     number = table.c["values"]["专利号"].as_string()
-    candidates = select(table).where(table.c.unique_key == title_key, or_(number.is_(None), number == ""))
+    # A published application can have no grant number yet still have a distinct identity.
+    candidates = select(table).where(table.c.unique_key == title_key, or_(number.is_(None), number == ""),
+                                     blank_field(table, "申请号"), blank_field(table, "公开/公告号"))
     if not any(key.startswith("patent:") for key in keys):
         candidates = select(table).where(table.c["values"]["专利名称"].as_string() == title)
     hits = conn.execute(candidates.limit(2)).mappings().all()
@@ -431,7 +433,11 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
     fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids or ()), entry.evidence_date])
     found = stable_patent or conn.execute(select(table).where(table.c.unique_key == entry.key)).mappings().one_or_none()
     if entry.kind == "patents":
-        found = find_patent(conn, lookup, values[spec.title], found)
+        if source_id == "ecnu_kjc_transfer" and any(key.startswith("patent:") for key in lookup):
+            # Never use a notice title to join otherwise unrelated applications.
+            found = find_patent_number(conn, lookup)
+        else:
+            found = find_patent(conn, lookup, values[spec.title], found)
         if found:
             if entry.patent_application_number_derived and application_checksum_conflicts(conn, found, primary):
                 # A computed digit cannot override an explicit source digit or become its alias.
@@ -578,7 +584,14 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
                 return ("updated", found["id"]) if return_id else "updated"
             return ("skipped", found["id"]) if return_id else "skipped"
         values = {key: value for key, value in values.items() if value is not None or not previous.get(key)}
-        if source_id == "ecnu_lens_patents" and not same_source:
+        if source_id == "ecnu_kjc_transfer":
+            # A notice may supplement an identified record, never replace its bibliography.
+            values = {k: v for k, v in values.items() if v and not previous.get(k)}
+            source_url, source_id = found["source_url"], found["source_id"]
+            if found["org_unit_id"] is not None:
+                org_id, patent_basis = found["org_unit_id"], found["org_unit_basis"]
+            evidence_date = found["evidence_date"]
+        elif source_id == "ecnu_lens_patents" and not same_source:
             # Keep the school notice as primary evidence while allowing Lens to fill gaps.
             old = previous.get("专利号") or ""
             upgrade = (re.fullmatch(r"[0-9]{12}", old) and not found["is_manual_locked"]

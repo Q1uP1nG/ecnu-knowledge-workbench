@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from ..db import org, records
 from ..patent_documents import APPLICATION_PUBLICATION, GRANT_ANNOUNCEMENT, patent_date, publication_document, publication_summary
-from ..patent_identity import patent_key
+from ..patent_identity import cn_grant_number, patent_key
 from ..store import Entry, education_affiliation, norm
 from .base import clean, text_of
 from .faculty import person_name
@@ -42,7 +42,8 @@ FIELDS = {
     "price": r"(?:拟)?(?:转化|交易|合同)(?:价格|金额|收入)",
 }
 LABEL = re.compile(r"(?:" + "|".join(f"(?P<{key}>{value})" for key, value in FIELDS.items()) + r")(?:\d+)?[:：]?")
-FILED = re.compile(r"专利申请权|申请阶段|申请中|尚未授权")
+FILED = re.compile(r"专利申请权|申请阶段|申请中|未授权|未获授权|未获批|待授权|未被授权")
+NON_PATENT = re.compile(r"软件著作权|软著|软件版权|技术秘密|非专利技术|集成电路布图设计")
 SPLIT_AMOUNT = re.compile(r"(?<![\d.,])\d+(?:[ \t\u00a0\u3000]+\d+)+(?:\.\d+)?(?=[ \t\u00a0\u3000]*(?:亿元|万元|千元|元))")
 MODES = (
     ("专利申请权转让", r"专利申请权转让"),
@@ -89,9 +90,17 @@ def notice_fields(article, lines):
                 items.append({})
             target = items[-1] if items and key in item_fields else common
             target[key] = value
-    for line in lines:
+    # Inline Word spans can split one title, number and type into separate article_lines.
+    paragraphs = [part.strip() for node in article.select("p,li") if not node.find_parent("table")
+                  for part in node.get_text().splitlines()]
+    original_lines = dict.fromkeys(lines)
+    for line in dict.fromkeys([*original_lines, *paragraphs]):
         if (match := INLINE_PATENT.match(line)) and NUMBER.search(match[2]):
-            items.append(dict(zip(("name", "number", "type"), match.groups())))
+            item = dict(zip(("name", "number", "type"), match.groups()))
+            if item not in items:
+                items.append(item)
+            continue
+        if line not in original_lines:
             continue
         label, *value = re.split(r"[：:]", line, maxsplit=1)
         key = label_key(label)
@@ -195,6 +204,9 @@ class TransferCollector(NoticeCollector):
 
     @staticmethod
     def patent_identifiers(item):
+        # A mixed notice may include software registrations and other non-patent IDs.
+        if NON_PATENT.search(item.get("type", "")) or NON_PATENT.search(item["name"]):
+            return "", {}, ()
         explicit_application = item.get("application_number")
         application = patent_number({"name": "", "number": explicit_application})
         if explicit_application and not application:
@@ -203,9 +215,17 @@ class TransferCollector(NoticeCollector):
                 application = document["full_number"]
         notice_number = patent_number(item)
         legacy = notice_number if item.get("number") or notice_number.startswith("ZL") else application or notice_number
+        if re.fullmatch(r"\d{2}/\d{3},\d{3}", legacy):
+            application = "US" + legacy
+        elif re.fullmatch(r"\d{8}\.\d", legacy) and "欧洲" in item["name"]:
+            application = "EP" + legacy
         if not application and re.fullmatch(r"(?:CN)?(?:\d{12}(?:\.[0-9X])?|\d{8}\.[0-9X])", legacy):
             application = legacy
         documents = {}
+        if notice_number and not notice_number.startswith("ZL") and PUBLICATION_NUMBER.fullmatch(notice_number):
+            doc = publication_document(notice_number, pub_date=item.get("publication_date"))
+            if doc and doc["kind_code"]:
+                documents[doc["full_number"]] = doc
         sections = (("grant_announcement", GRANT_ANNOUNCEMENT),
                     ("application_publication", APPLICATION_PUBLICATION), ("publication", None))
         dated = [field for field, _ in sections if item.get(field)]
@@ -246,7 +266,7 @@ class TransferCollector(NoticeCollector):
         )):
             partner = clean(match[1])
         name = re.sub(r"[（(]公示已结束[）)]", "", title)
-        topics = [item["name"] for item in items if item.get("name")]
+        topics = list(dict.fromkeys(item["name"] for item in items if item.get("name")))
         intro = "；".join(filter(None, (f"公示成果：{'；'.join(topics)}" if topics else "",
                                          f"拟转化方式：{method}" if method else "")))
         if not intro:
@@ -260,30 +280,36 @@ class TransferCollector(NoticeCollector):
                 "项目时间": published[:4], "负责人": responsible or people,
                 "是否可对外展示": "是", "备注": clean_transfer_amounts(notes),
             }, url, org_id=project_org, evidence_date=published, attachments=originals)
+        seen = set()
         for item in items:
             name = item.get("name")
             if not name:
                 continue
             number, identifiers, publications = self.patent_identifiers(item)
-            if "现金奖励" in title and not number:
+            # Unnumbered works remain searchable in the project, even under a patent heading.
+            if not number or not (number.startswith("ZL") or identifiers["申请号"] or publications):
                 continue
-            if re.search(r"软件著作权|软件版权|计算机软件", name) and not number:
+            signature = tuple(sorted(item.items()))
+            if signature in seen:
                 continue
-            explicit = name in method and bool(re.search(r"专利(?:申请)?权[“《「]\s*" + re.escape(name), method))
-            if not ("专利" in title or number or explicit or re.search(r"专利", item.get("type", ""))):
-                continue
+            seen.add(signature)
             kind = next((kind for kind in ("发明专利", "实用新型", "外观设计") if kind in item.get("type", "")), "")
             if not kind and re.fullmatch(r"(?:CN|ZL)?20\d{2}[123]\d{7}(?:\.[\dX])?", number):
                 kind = {"1": "发明专利", "2": "实用新型", "3": "外观设计"}[re.sub(r"^(?:CN|ZL)", "", number)[4]]
             status = item.get("status", "")
             if re.search(r"无效|失效|期限届满|专利权终止|未缴年费终止|^终止$", status):
                 status = "无效"
-            elif "授权" in status and not FILED.search(status):
-                status = "授权"
-            elif not FILED.search(title + status) and (number.startswith("ZL") or "专利权转让" in modes or "专利实施许可" in modes):
+            elif not FILED.search(status) and (
+                number.startswith("ZL") or any(doc["stage"] == GRANT_ANNOUNCEMENT for doc in publications)
+                or re.fullmatch(r"(?:已获|已)?授权|专利权有效", status)
+            ):
                 status = "授权"
             else:
                 status = ""
+            # The lookup identifier can also be an application or publication number.
+            grant_number = number if number.startswith("ZL") else ""
+            if not grant_number and status == "授权":
+                grant_number = cn_grant_number(identifiers["申请号"], identifiers["申请日"]) or ""
             year = re.search(r"20\d{2}", item.get("year", ""))
             inventors = "、".join(person_names(item.get("people")))
             unit, basis = affiliation_evidence(self.ctx.db, item.get("unit") or common.get("unit") or body,
@@ -291,8 +317,8 @@ class TransferCollector(NoticeCollector):
             aliases = [document["normalized_key"] for document in publications]
             if identifiers["申请号"]:
                 aliases.append(patent_key("", identifiers["申请号"]))
-            yield Entry("patents", patent_key(name, number), {
-                "专利名称": name, "专利号": number, "专利类型": kind, "发明人": inventors, **identifiers,
+            yield Entry("patents", patent_key(name, identifiers["申请号"] or number), {
+                "专利名称": name, "专利号": grant_number, "专利类型": kind, "发明人": inventors, **identifiers,
                 "技术摘要": item.get("summary") or common.get("summary"), "法律状态": status,
                 "授权年份": int(year[0]) if year else None, "原始文件名": originals[0].filename,
             }, url, org_id=unit, org_unit_basis=basis, evidence_date=published, attachments=originals,
