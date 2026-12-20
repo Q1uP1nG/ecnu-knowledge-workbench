@@ -4,7 +4,7 @@ attachments:
   private_dns_hosts: [ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, sheitc.sh.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, ssme.sh.gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, yeeol.com, dhu.edu.cn]
   source_hosts:
     ecnu_kjc_transfer: [ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, sh-italent.com, shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, mmbiz.qpic.cn]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, sh-italent.com, shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, mmbiz.qpic.cn, site.maybe88.com, cmpmatch-files.oss-cn-beijing.aliyuncs.com]
   park_hosts: [kjy.ecnu.edu.cn, ecnu.edu.cn]
   paper_hosts: [arxiv.org, nih.gov, europepmc.org, hal.science, biorxiv.org, medrxiv.org, nature.com, springer.com, springernature.com, wiley.com, mdpi.com, frontiersin.org, plos.org, openreview.net, acm.org, ieee.org, science.org, sciencedirect.com, elsevier.com, taylorandfrancis.com, tandfonline.com, oup.com, cambridge.org, iop.org, ecnu.edu.cn, osf.io, zenodo.org, doi.org]
 http:
@@ -26,7 +26,7 @@ http:
     ecnu_lens_scholar: [api.lens.org]
     ecnu_science_park: [kjy.ecnu.edu.cn, ecnu.edu.cn]
     ecnu_kjc_transfer: [kjc.ecnu.edu.cn, ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, mp.weixin.qq.com]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, site.maybe88.com]
 sources:
   ecnu_crossref:
     label: 华东师大论文 · Crossref 摘要补全
@@ -472,6 +472,7 @@ sources:
       attachment: 'a[href]'
   shanghai_policies:
     label: 扶持政策 · 科技园、校科技处、上海市及创业大赛
+    collection_scope: {from_year: 2026, district: 普陀区}
     cron: "35 5 * * 2"
     options:
       max_policies: 0
@@ -569,8 +570,13 @@ sources:
     ssme_cloud:
       enabled: true
       url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc
+      # Same notices on the issuing authority's website when the feed links to WeChat or a moved page.
+      verified_originals:
+        4027455c-dd92-429a-a27c-e848a3fab0ab: https://stcsm.sh.gov.cn/zwgk/kjzc/zcwj/qtzcwj/20260615/799f411dd31a42dfb9fcdfb58bdde81e.html
+        9a8a460e-5c5a-42cf-9717-6bf4c52016ea: https://www.shpt.gov.cn/zhengwu/sbzn-yspt/2026/197/204630.html
+        b156c210-648f-4ab1-a118-764e1bb77b18: https://www.shpt.gov.cn/zhengwu/sbzn-yspt/2026/194/204561.html
       page_size: 20
-      max_pages: 5
+      max_pages: 50
       areas: ["上海市", "普陀区"]
       categories: ["申报通知", "政策法规"]
     cqc_news:
@@ -580,6 +586,10 @@ sources:
     startup_sh: true
     leye_putuo_articles: []
     listings:
+      # 乐业普陀常设办事指南，2016 是站点目录名。
+      - url: "https://site.maybe88.com/cyh/2016/cyh/wxcyh/public/index.php/home/policy?local=1&category=3&district=9"
+        type: leye_putuo
+        list_link: 'a[href*="?id="]'
       # 1. 华东师大科技园 & 校科技处（全量主要栏目）
       - url: https://kjy.ecnu.edu.cn/47074/list.htm
         type: guidance
@@ -635,6 +645,11 @@ sources:
         type: application
         title_keywords: ["女大学生", "女性创新创业", "挑战杯", "创业计划", "创新创业大赛"]
         require_notice: true
+        # 校新闻网公告曾发布同类赛事；主栏目连不上时补采，不等同于完整覆盖。
+        fallback_listing:
+          url: https://news.dhu.edu.cn/6411/list.htm
+          list_link: '.news_UlA li h3 a[href]'
+          next_page: '.wp_paging .page_nav a, a.next, a[rel="next"], a[title="下一页"]'
       - url: https://fwh.shnu.edu.cn/16613/list.htm
         type: application
         title_keywords: ["上海市女大学生创新创业大赛"]

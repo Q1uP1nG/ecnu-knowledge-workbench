@@ -1,10 +1,10 @@
-import { api, downloadFile, jsonResponse } from "../api.js?v=prepared-downloads";
+import { api, downloadFile, jsonResponse } from "../api.js?v=zip-timeout";
 
 export default {
   data() {
     return {
       excelKind: "research", exportKind: "services", exportReview: "", exportScope: "all", includeOriginals: true,
-      exchangeTab: "import", exportFormat: "xlsx", downloading: {}, strictExport: false,
+      exchangeTab: "import", exportFormat: "xlsx", downloading: {}, strictExport: false, zipSeconds: null,
       importFile: null, importReview: "pending", overwriteReview: false, importResult: null, importBusy: false, importError: "",
       importPolicy: { can_preview: false, can_write: false }, dragImport: false,
     };
@@ -49,12 +49,16 @@ export default {
       if (this.downloading[key] || currentList && !this.selectionCurrent) return;
       this.downloading[key] = true;
       this.error = "";
+      let timer;
       try {
         const filters = currentList ? { ...this.appliedFilter, kind: this.kind } : { review: this.exportReview };
         if (path === "xlsx" && !currentList) filters.kind = this.excelKind;
         if (path === "bundle") {
           filters.scope = this.exportScope;
           filters.include_originals = String(this.includeOriginals);
+          const start = Date.now();
+          this.zipSeconds = 0;
+          timer = setInterval(() => { this.zipSeconds = Math.floor((Date.now() - start) / 1000); }, 1000);
         }
         if (path === "xlsx" || path === "bundle") {
           if (!currentList && this.strictExport) filters.strict = "true";
@@ -66,9 +70,19 @@ export default {
           this.showNotice(path === "bundle"
             ? `${count}的 Excel 文本已截断，包内有完整 JSONL。`
             : `${count}含超长文本，完整内容可从 JSONL 或 ZIP 取得。`);
+        } else if (path === "bundle") {
+          this.showNotice("ZIP 已生成，已请求浏览器下载。可在下载列表中查看进度。");
         }
-      } catch (err) { this.error = err.message; }
-      finally { this.downloading[key] = false; }
+      } catch (err) {
+        this.error = path === "bundle" && err.name === "TimeoutError"
+          ? "ZIP 生成超时，请缩小导出范围，或取消包含归档原件与附件后重试。" : err.message;
+      } finally {
+        if (path === "bundle") {
+          clearInterval(timer);
+          this.zipSeconds = null;
+        }
+        this.downloading[key] = false;
+      }
     },
     async downloadTemplate() {
       if (this.downloading.template) return;

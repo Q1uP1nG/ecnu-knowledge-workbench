@@ -21,6 +21,7 @@ from .network import NetworkBoundary, ReadBudget, checked_addresses, host_allowe
 TYPES = {
     ".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".doc": "application/msword", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".wps": "application/kswps", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".xls": "application/vnd.ms-excel", ".zip": "application/zip", ".7z": "application/x-7z-compressed", ".png": "image/png",
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 }
@@ -113,7 +114,7 @@ def fill_paper_pdf_name(conn, record_id, filename):
 def check_signature(mime, prefix):
     if mime == "application/pdf":
         return b"%PDF-" in prefix[:1024]
-    if mime in ("application/msword", "application/vnd.ms-excel"):
+    if mime in ("application/msword", "application/vnd.ms-excel", TYPES[".wps"]):
         return prefix.startswith(bytes.fromhex("D0CF11E0A1B11AE1"))
     if mime == "application/x-7z-compressed":
         return prefix.startswith(b"7z\xbc\xaf\x27\x1c")
@@ -128,17 +129,15 @@ def check_signature(mime, prefix):
     return prefix.startswith((b"PK\x03\x04", b"PK\x05\x06"))
 
 
-def archive_matches(path, expected_sha256):
-    if path is None:
+def archive_matches(path, stored_sha256, expected_sha256=None):
+    if path is None or not stored_sha256 or (expected_sha256 and stored_sha256 != expected_sha256):
         return False
-    if not expected_sha256:
-        return True
     try:
         digest = hashlib.sha256()
         with path.open("rb") as file:
             for chunk in iter(lambda: file.read(1024 * 1024), b""):
                 digest.update(chunk)
-        return digest.hexdigest() == expected_sha256
+        return digest.hexdigest() == stored_sha256
     except OSError:
         return False
 
@@ -172,7 +171,7 @@ def store_content(db, chunks, mime, *, html=False, expected_sha256=None):
         relative = f"blobs/{digest[:2]}/{digest}"
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists() or (expected_sha256 and not archive_matches(target, expected_sha256)):
+        if not archive_matches(target, digest):
             os.replace(temp_path, target)
         return dict(relative_path=relative, size_bytes=size, sha256=digest, mime_type=mime, fetched_at=now())
     finally:
@@ -214,9 +213,16 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
                 and row["fetch_status"] == "failed" and row["error_message"] in GONE_ERRORS.values()
                 and (row["fetched_at"] or "") > (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()):
             return
-    if (original.content is None and row["fetch_status"] in {"manual", "downloaded"}
-            and (not expected_sha256 or row["sha256"] == expected_sha256)
-            and archive_matches(original_path(db, row["relative_path"]), expected_sha256)):
+
+    def usable_copy(item):
+        if item["fetch_status"] not in {"manual", "downloaded"}:
+            return False
+        path = original_path(db, item["relative_path"])
+        if kind == "policies" or expected_sha256:
+            return archive_matches(path, item["sha256"], expected_sha256)
+        return path is not None
+
+    if original.content is None and usable_copy(row):
         return
     try:
         if original.content is not None:
@@ -240,10 +246,8 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
         if updated["fetch_status"] != "downloaded":
             # A failed refresh (including a concurrent one) must keep the last usable copy exportable.
             current = conn.execute(select(attachments.c.relative_path, attachments.c.fetch_status, attachments.c.sha256)
-                                   .where(attachments.c.id == row["id"])).one_or_none()
-            if (current and current.fetch_status in {"manual", "downloaded"}
-                    and (not expected_sha256 or current.sha256 == expected_sha256)
-                    and archive_matches(original_path(db, current.relative_path), expected_sha256)):
+                                   .where(attachments.c.id == row["id"])).mappings().one_or_none()
+            if current and usable_copy(current):
                 updated = {"error_message": f"本次刷新未成功，保留上次归档。{updated['error_message']}"}
         saved = conn.execute(update(attachments).where(attachments.c.id == row["id"],
             attachments.c.kind == kind, attachments.c.record_id == record_id, attachments.c.identity == identity,
@@ -351,6 +355,8 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
             if original.role == "page_image" and mime not in IMAGE_TYPES:
                 raise ValueError("来源未返回图片")
             size = response.headers.get("content-length", "")
+            if size == "0" and original.role == "policy_attachment":
+                raise ValueError("下载入口返回空文件，未取得附件")
             if size.isdigit() and int(size) > db.config["attachments"]["max_bytes"]:
                 raise ValueError("原件超过单文件大小上限")
             extension = next(ext for ext, value in TYPES.items() if value == mime)
@@ -372,7 +378,7 @@ def upload_original(db, kind, record_id, upload, expected_updated_at=None):
     filename = clean_filename(upload.filename or "")
     mime = TYPES.get(Path(filename).suffix.lower())
     if mime is None:
-        raise ValueError("支持 PDF、Word、Excel、ZIP、7z、PNG、JPEG、GIF 和 WebP")
+        raise ValueError("支持 PDF、Word、Excel、WPS、PPTX、ZIP、7z、PNG、JPEG、GIF 和 WebP")
     with attachment_read_lease(db):
         meta = store_content(db, iter(lambda: upload.file.read(65536), b""), mime)
         return _save_upload(db, kind, record_id, filename, meta, expected_updated_at)

@@ -179,6 +179,15 @@ class PolicyOCR(TestCase):
         self.assertFalse(extract_fund_tags(["已有1.7万家企业获资金资助。", "累计支持1万名人才。", "奖励10万户。被资助5万个项目。 "]))
         self.assertIn("1000元人民币", extract_fund_tags(["对企业给予1000元人民币补贴。 "]))
 
+    def test_long_png_poster_reduces_before_ocr_tiling(self):
+        path = self.directory / "poster.png"
+        with Image.new("RGBA", (800, 4000), "white") as image:
+            image.save(path)
+        with patch("app.policy_ocr.MAX_PIXELS", 1_000_000), \
+             patch("app.policy_ocr._recognize_tile", return_value=prediction()) as recognize:
+            self.assertEqual(recognize_image(path).lines[:len(POLICY_LINES)], POLICY_LINES)
+        self.assertEqual([call.args[0].size for call in recognize.call_args_list], [(400, 1800), (400, 280)])
+
     def test_oversized_png_is_rejected_before_pixel_decode(self):
         path = self.directory / "large.png"
         path.write_bytes(b"fake")

@@ -4,7 +4,7 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -24,7 +24,7 @@ from .patent_identity import (PUBLICATION_NUMBER, application_parts, patent_key,
 from .patent_storage import (PATENT_METADATA_FIELDS, application_checksum_conflicts, application_key,
                              document_revocation, revoked_patent_numbers,
                              save_patent_documents, save_patent_keys, source_patent_metadata)
-from .policy_identity import WECHAT_ACCOUNT_SUFFIX, wechat_article_url
+from .policy_identity import CLOUD_POLICY_PREFIX, WECHAT_ACCOUNT_SUFFIX, wechat_article_url
 from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
                      POLICY_EVIDENCE, POLICY_REVIEW, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
 from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
@@ -169,11 +169,16 @@ def policy_archive_status(query):
         policy_attachment_missing(table.c.id).label("missing_policy_attachment"), peers.c.peer_ids)
 
 
-def record_view(kind, row, *, as_of=None):
+def record_view(kind, row, *, as_of=None, db=None, conn=None):
     result = dict(row)
     if kind != "policies":
         return result
-    values = dict(result["values"])
+    today = as_of or local_date()
+    if db is not None and conn is not None and result.get("source_id") == "shanghai_policies":
+        from .collectors.policies import archived_policy_values
+        values = archived_policy_values(db, conn, result, today)
+    else:
+        values = dict(result["values"])
     source = values.get("来源")
     locked = result.get("locked_fields") or ()
     if (not values.get("发布部门") and "发布部门" not in locked
@@ -185,7 +190,6 @@ def record_view(kind, row, *, as_of=None):
     reason = ""
     start = values.get("申报开始时间")
     deadline = values.get("申报截止时间")
-    today = as_of or local_date()
     try:
         if start and date.fromisoformat(start).isoformat() != start:
             raise ValueError
@@ -216,10 +220,17 @@ def record_view(kind, row, *, as_of=None):
                     reason = "正文尚待补全或 OCR 核对，尚未确认截止日"
                 elif start:
                     reason = "已取得申报开始日，尚未提取到截止日"
+                elif period := re.search(r"报名时间：([^。；\n]{1,34}月[上中下]旬)(?:。|\n|$)", values.get("政策摘要") or ""):
+                    reason = f"原文报名时间为{period[1]}，未明确具体截止日"
+                elif relative := re.search(
+                    r"(?:自|在)[^，。；\n]{1,28}(?:之日起|当月起)\s*\d+(?:个月|年)(?:（\d+个月）)?内(?:提出)?申请",
+                    values.get("政策摘要") or "",
+                ):
+                    reason = f"按申请人实际日期计算，原文要求{relative[0]}"
                 elif re.search(r"(?:申报|报名|受理)(?:时间|期限|安排).{0,12}(?:另行通知|另行公布|以.{0,10}通知为准)",
                                values.get("政策摘要") or ""):
                     reason = "原文说明申报时间另行公布或以单独通知为准"
-                elif re.search(r"管理办法|实施意见|行动方案|实施细则|若干措施", values.get("政策名称") or ""):
+                elif re.search(r"管理(?:暂行)?办法|实施意见|行动方案|实施细则|若干措施", values.get("政策名称") or ""):
                     reason = "办法、意见或方案中尚未提取到具体申报批次的截止日"
                 else:
                     reason = "现有记录未提取到明确的申报截止日"
@@ -456,10 +467,24 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
     elif entry.kind == "policies":
         ids = set(conn.scalars(select(policy_keys.c.record_id).where(policy_keys.c.key.in_(lookup))))
         ids.update(conn.scalars(select(table.c.id).where(table.c.unique_key.in_(lookup))))
+        # Older disputed copies lack a cloud alias. Require the same code, dated issue and title.
+        if not ids and not found and not entry.policy_reprint and entry.evidence_date:
+            code = next((key.removeprefix("policy-cloud:") for key in lookup if key.startswith("policy-cloud:")), "")
+            if code:
+                page = CLOUD_POLICY_PREFIX + quote(code, safe="")
+                # A second reprint can change the source URL while the initial key stays intact.
+                matches = conn.execute(select(table.c.id, table.c["values"]).where(
+                    table.c.unique_key.startswith("policy-reprint-conflict:" + CLOUD_POLICY_PREFIX),
+                    table.c.source_url.startswith(CLOUD_POLICY_PREFIX),
+                    or_(table.c.unique_key == f"policy-reprint-conflict:{page}", table.c.source_url == page),
+                    table.c.evidence_date == entry.evidence_date)).mappings().all()
+                if len(matches) == 1 and re.sub(r"\s+", "", matches[0]["values"].get("政策名称") or "") == re.sub(
+                        r"\s+", "", values["政策名称"]):
+                    ids.add(matches[0]["id"])
         if not ids and not entry.policy_reprint and source_id == "shanghai_policies":
             if mirror_id := policy_attachment_match(conn, entry, values):
                 ids.add(mirror_id)
-        if not found and entry.policy_reprint and entry.url.startswith("https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="):
+        if not found and entry.policy_reprint and entry.url.startswith(CLOUD_POLICY_PREFIX):
             disputed_key = f"policy-reprint-conflict:{entry.url}"
             alternate_key = {entry.url: disputed_key, disputed_key: entry.url}.get(entry.key)
             if alternate_key and values.get("政策摘要"):
@@ -541,9 +566,11 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
         if preserve_policy_original:
             values = {key: value for key, value in values.items() if not previous.get(key)}
             deadline = previous.get("申报截止时间") or ""
+            period = previous.get("_policy_evidence", {}).get("政策有效性", {})
             if previous.get("政策类型") == LEARNING_ACTIVITY:
                 values.pop("政策有效性", None)
-            elif re.fullmatch(r"20\d{2}-\d{2}-\d{2}", deadline) and deadline < local_date():
+            elif (re.fullmatch(r"20\d{2}-\d{2}-\d{2}", deadline) and deadline < local_date()
+                  and (not period or period["原句"].startswith("按申报截止日推定："))):
                 values["政策有效性"] = "结束"
         elif found and entry.url != found["source_url"] and not (previous_is_reprint and not entry.policy_reprint):
             values = {key: value for key, value in values.items() if value or not previous.get(key)}
@@ -1279,7 +1306,7 @@ def list_records(db, kind, *, query="", review=None, unit_id=None, limit=25, off
         if kind == "policies":
             statement = policy_archive_status(statement)
         as_of = local_date() if kind == "policies" else None
-        rows = [record_view(kind, row, as_of=as_of) for row in conn.execute(statement).mappings()]
+        rows = [record_view(kind, row, as_of=as_of, db=db, conn=conn) for row in conn.execute(statement).mappings()]
         result = {"total": total, "items": unit_links(conn, rows) if kind == "papers" else rows}
         return result | {"platform_scholars": True} if aggregated else result
 

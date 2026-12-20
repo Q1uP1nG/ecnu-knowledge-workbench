@@ -120,6 +120,43 @@ class PolicyCompleteness(TestCase):
         self.cloud([self.item(code="one"), self.item(code="two")], page_size=2, total=2)
         self.assertFalse(self.ctx.partial)
 
+    def test_cloud_reaches_page_six_and_stops_at_out_of_scope_year(self):
+        cfg = self.ctx.config["ssme_cloud"] | {"page_size": 1, "areas": ["上海市"], "categories": ["申报通知"]}
+        pages = [self.payload([self.item(code=str(i))], 300) for i in range(6)]
+        pages.append(self.payload([self.item(code="expired", publishTime="2025-12-30")], 300))
+        with patch.object(self.collector, "fetch", side_effect=pages) as fetch:
+            self.collector.collect_ssme_cloud(cfg)
+        self.assertEqual(fetch.call_count, 7)
+        self.assertEqual(self.ctx.emit.call_count, 6)
+        self.assertFalse(self.ctx.partial)
+        self.ctx.failure.assert_not_called()
+
+    def test_cloud_stops_after_exact_full_page_and_keeps_undated_items(self):
+        cfg = self.ctx.config["ssme_cloud"] | {"page_size": 1, "areas": ["上海市"], "categories": ["申报通知"]}
+        pages = [self.payload([self.item(code="first", publishTime="")], 2),
+                 self.payload([self.item(code="second")], 2)]
+        with patch.object(self.collector, "fetch", side_effect=pages) as fetch:
+            self.collector.collect_ssme_cloud(cfg)
+        self.assertEqual(fetch.call_count, 2)
+        self.ctx.failure.assert_not_called()
+
+    def test_only_incremental_skips_known_deep_pages_without_file_metadata(self):
+        from app.store import upsert_entry
+
+        entry, = self.collector.cloud_entries(self.item(), "application", replay_urls=set())
+        with self.db.write() as conn:
+            upsert_entry(conn, self.ctx.source_id, entry)
+        cfg = self.ctx.config["ssme_cloud"] | {"page_size": 1, "areas": ["上海市"], "categories": ["申报通知"]}
+        self.ctx.config["page_limit"] = 1
+        pages = [self.payload([self.item(code="new")], 2), self.payload([self.item()], 2)]
+        for mode, count in (("incremental", 1), ("full", 2)):
+            self.ctx.mode = mode
+            self.ctx.emit.reset_mock()
+            with patch.object(self.collector, "fetch", side_effect=pages):
+                self.collector.collect_ssme_cloud(cfg)
+            self.assertEqual(self.ctx.emit.call_count, count)
+            self.ctx.failure.assert_not_called()
+
     def test_department_hint_survives_html_archive_reparse(self):
         self.cloud([self.item()])
         entry = self.ctx.emit.call_args.args[0]
@@ -130,6 +167,27 @@ class PolicyCompleteness(TestCase):
         self.cloud([self.item(code=None, originalURL="https://outside.invalid/policy")])
         self.ctx.failure.assert_called_once()
         self.ctx.emit.assert_not_called()
+
+    def test_leye_replay_distinguishes_list_from_details_on_the_same_path(self):
+        listing = next(row["url"] for row in self.ctx.config["listings"] if row.get("type") == "leye_putuo")
+        root = listing.split("?")[0]
+        raw = ('<meta charset="utf-8"><div class="panel-heading"><div class="panel-title">创业赛事补贴（区级）</div>'
+               '<div class="publish-time">2026-03-01</div></div><div class="panel-body"><p>申请对象</p>'
+               '<p>在普陀区注册的创业组织。</p></div>').encode()
+        pages = [(listing, listing, b'<a href="?id=22">guide</a>'), (root+"?id=22", root+"?id=22", raw),
+                 (root+"?id=23", root+"?id=23", raw.replace(b"2026", b"2025"))]
+        with patch.object(self.collector, "cached", side_effect=lambda mime, **_: pages if mime == "text/html" else []):
+            self.collector.replay()
+        self.ctx.failure.assert_not_called()
+        self.ctx.emit.assert_called_once()
+        self.assertEqual(self.ctx.emit.call_args.args[0].url, root+"?id=22")
+
+    def test_cloud_cannot_reimport_excluded_original_as_a_new_reprint(self):
+        item = self.item(originalURL="https://www.shpt.gov.cn/notice.html")
+        raw = (f'<meta charset="utf-8"><h1>{item["name"]}</h1><article><p>申报通知</p>'
+               '<p>2025年12月12日</p></article>').encode()
+        with patch.object(self.collector, "_resolve_ssme_page", return_value=(item["originalURL"], raw)):
+            self.assertFalse(list(self.collector.cloud_entries(item, "application")))
 
     def test_cloud_replay_preserves_metadata_and_never_requests_network(self):
         raw = self.payload([self.item()])
@@ -188,7 +246,8 @@ class PolicyCompleteness(TestCase):
                '<article class="wp_articlecontent"><div class="news_text"><p>详情请点击官网的新闻链接'
                '<a href="https://www.tiaozhanbei.net/article/1227/">查看原文</a></p></div>'
                '<div><p>相关推荐：旧竞赛报名，最高补助100万元。</p></div></article>').encode()
-        row, = self.collector.entries("https://gaoxiao.tiaozhanbei.net/test", raw, "2013-04-22")
+        self.assertFalse(list(self.collector.entries("https://gaoxiao.tiaozhanbei.net/test", raw, "2013-04-22")))
+        row, = self.collector.entries("https://gaoxiao.tiaozhanbei.net/test", raw, "2026-04-22")
         self.assertEqual(row.values["状态"], "待补全文")
         self.assertFalse(row.values["资助金额/力度"])
         self.assertNotIn("相关推荐", row.values["政策摘要"])

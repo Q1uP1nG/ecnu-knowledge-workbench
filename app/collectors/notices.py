@@ -15,7 +15,7 @@ from .base import BaseCollector, FetchError, clean, link, preferred, text_of
 from .js_browser import JSBrowser
 
 SKIP_TITLES = {"分享到", "分享", "打印", "关闭", "字号", "字体", "服务资源库"}
-GENERIC_FILE_LABEL = re.compile(r"(?:点击|文件)?(?:查看|下载)(?:\s*PDF)?", re.I)
+GENERIC_FILE_LABEL = re.compile(r"(?:点击|文件|附件)?(?:查看|下载)(?:\s*(?:PDF|附件|文件))?", re.I)
 
 
 def notice_date(text):
@@ -69,16 +69,22 @@ def article_lines(article):
 
 def archived_originals(url, title, article, raw, selector, *, extra=()):
     originals = {url: Original("page_html", url, clean_filename(f"{title}.html"), raw)}
-    links = [(anchor, "") for anchor in article.select(selector)]
+    links = [(anchor, "") for anchor in article.select(selector)] if selector else []
     links.extend((anchor, title) for anchor in extra)
     host = urlsplit(url).hostname
     for anchor, document_title in links:
         embedded_pdf = anchor.get("pdfsrc") if "wp_pdf_player" in anchor.get("class", ()) else ""
+        if document_title and anchor.has_attr("onclick") and not anchor.has_attr("href"):
+            match = re.fullmatch(r"""\s*window\.open\(\s*(['"])(/cmsres/[\w./-]+\.pdf)\1\s*\);?\s*""",
+                                 anchor["onclick"], re.I)
+            embedded_pdf = match[2] if match else ""
         target = link(url, (anchor.get("href") or embedded_pdf or "").strip(), host if document_title else None)
-        if not target or target in originals:
+        if not target or target == url:
             continue
         path = PurePosixPath(unquote(urlsplit(target).path))
         if path.suffix.lower() not in DOCUMENT_SUFFIXES:
+            continue
+        if target in originals and originals[target].filename != clean_filename(path.name):
             continue
         label = text_of(anchor).strip("[]【】 ")
         if not label or GENERIC_FILE_LABEL.fullmatch(label):
@@ -134,6 +140,12 @@ class NoticeCollector(BaseCollector):
                         break
                 yield target, published
 
+    @staticmethod
+    def fallback_listing(listing):
+        fallback = listing.get("fallback_listing")
+        if fallback:
+            return listing | fallback | {"fallback_listing": None}
+
     def articles(self):
         selectors = self.config["selectors"]
         full_limit = int(self.config.get("full_page_limit", 15))
@@ -153,10 +165,24 @@ class NoticeCollector(BaseCollector):
             latest_date = ""
             try:
                 while url and url not in visited and len(visited) < page_limit:
-                    if render_js:
-                        page = BeautifulSoup(self._js_browser().fetch_html(url), "lxml")
-                    else:
-                        page = self.html(url)
+                    # An independent backup covers only part of the original listing, never the same pagination.
+                    fallback = self.fallback_listing(listing) if not visited and not render_js else None
+                    try:
+                        if render_js:
+                            page = BeautifulSoup(self._js_browser().fetch_html(url), "lxml")
+                        elif fallback:
+                            page = BeautifulSoup(self.fetch(url, fail_fast_connect=True), "lxml")
+                        else:
+                            page = self.html(url)
+                    except FetchError as exc:
+                        if not fallback or not exc.connection_failed:
+                            raise
+                        self.ctx.partial = True
+                        self.ctx.log("warning", f"原栏目连接失败：{exc}；改采同校备用栏目，原栏目覆盖仍不完整", url)
+                        listing = fallback
+                        url = listing["url"]
+                        host = urlsplit(url).hostname
+                        continue
                     visited.add(url)
                     anchors = page.select(listing.get("list_link") or selectors["list_link"])
                     if not anchors:
@@ -212,9 +238,10 @@ class NoticeCollector(BaseCollector):
         soup = BeautifulSoup(raw, "lxml")
         selectors = selectors or self.detail_selectors(url)
         title_node = first_nonempty(soup, selectors["title"])
-        if title_node is not None and title_node.select_one(".dropdown, .dropdown-menu"):
+        title_exclude = selectors.get("title_exclude", ".dropdown, .dropdown-menu")
+        if title_node is not None and title_node.select_one(title_exclude):
             title_node = BeautifulSoup(str(title_node), "lxml")
-            for menu in title_node.select(".dropdown, .dropdown-menu"):
+            for menu in title_node.select(title_exclude):
                 menu.decompose()
         title = clean(title_node.get_text()) if title_node is not None else ""
         if not title and soup.title:
@@ -273,7 +300,8 @@ class NoticeCollector(BaseCollector):
 
     def replay(self, pages=None):
         listings = {}
-        for listing in self.config["listings"]:
+        configured = self.config["listings"]
+        for listing in (*configured, *(item for source in configured if (item := self.fallback_listing(source)))):
             root = urlsplit(listing["url"])
             stem, separator, extension = root.path.rpartition(".")
             if listing.get("numbered_pages"):
@@ -300,7 +328,8 @@ class NoticeCollector(BaseCollector):
             if not candidates or url in seen:
                 continue
             seen.add(url)
-            listing = next((item for pattern, item in candidates if pattern.fullmatch(parsed.path)), None)
+            listing = next((item for pattern, item in candidates if pattern.fullmatch(parsed.path)
+                            and urlsplit(item["url"]).query in ("", parsed.query)), None)
             page = BeautifulSoup(raw, "lxml")
             if listing is not None:
                 for target, published in self.listing_links(url, page, listing):

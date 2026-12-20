@@ -6,12 +6,14 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from bs4 import BeautifulSoup
 from sqlalchemy import select
 
 from app.collectors import startup_sh
 from app.collectors.js_browser import JSBrowser
+from app.collectors.notices import NoticeCollector
 from app.collectors.policies import PolicyCollector, policy_type
 from app.db import CONFIG, Database, records
 from app.errors import Cancelled
@@ -29,10 +31,57 @@ class PolicySources(TestCase):
     def listing(self, **extra):
         return {"url": "https://www.tiaozhanbei.net/tzb/notice", "type": "application", **extra}
 
+    def test_donghua_unreachable_primary_falls_back_once_and_keeps_partial_status(self):
+        primary = "https://jw.dhu.edu.cn/tzggwxszl/list.htm"
+        backup = "https://news.dhu.edu.cn/6411/list.htm"
+        second = "https://news.dhu.edu.cn/6411/list2.htm"
+        target = "https://news.dhu.edu.cn/2026/0322/c9188a424050/page.htm"
+        listing = next(item for item in self.config["listings"] if item["url"] == primary)
+        self.config["listings"] = [listing]
+        self.ctx.dry_run = True
+        self.ctx.wait = Mock()
+
+        def page(body):
+            return httpx.Response(200, content=("<ul class='news_UlA'>" + body + "</ul>").encode())
+
+        for blocked in (httpx.ConnectTimeout, httpx.ConnectError, 403):
+            with self.subTest(blocked=blocked):
+                calls = []
+                self.ctx.partial = False
+                self.ctx.log.reset_mock()
+                self.ctx.failure.reset_mock()
+
+                def respond(request):
+                    url = str(request.url)
+                    calls.append(url)
+                    if url == primary:
+                        if blocked == 403:
+                            return httpx.Response(403)
+                        raise blocked("fixture", request=request)
+                    if url == backup:
+                        return page("<li><h3><a href='/other.htm'>普通公示</a></h3></li>"
+                                    "<li><a class='next' href='list2.htm'>下一页</a></li>")
+                    self.assertEqual(url, second)
+                    return page(f"<li><h3><a href='{target}'>关于开展2026年上海市女大学生创新创业大赛的通知</a></h3>2026-03-22</li>")
+
+                with httpx.Client(transport=httpx.MockTransport(respond)) as self.collector.client:
+                    result = list(NoticeCollector.articles(self.collector))
+                if blocked == 403:
+                    self.assertEqual(calls, [primary])
+                    self.assertEqual(result, [])
+                    self.ctx.failure.assert_called_once()
+                    self.assertFalse(self.ctx.partial)
+                else:
+                    self.assertEqual(calls, [primary, backup, second])
+                    self.assertEqual(result, [(target, "2026-03-22")])
+                    self.ctx.failure.assert_not_called()
+                    self.assertTrue(self.ctx.partial)
+                    self.assertIn("原栏目覆盖仍不完整", self.ctx.log.call_args[0][1])
+
     def test_hai_ju_uses_detail_headline_and_excludes_launch_coverage(self):
         url = "https://www.sh-italent.com/Article/202604/202604150004.shtml"
         listing = next(item for item in self.config["listings"] if "sh-italent.com" in item["url"])
-        signup = '闵行 | 第六届“海聚英才”全球创新创业大赛闵行区选拔赛报名正式启动！'
+        signup = '普陀 | 第六届“海聚英才”全球创新创业大赛普陀区选拔赛报名正式启动！'
 
         def raw(title):
             return (f'<meta charset="utf-8"><title>{title}_上海国际人才网</title>'
@@ -42,7 +91,7 @@ class PolicySources(TestCase):
         entry, = self.collector.entries(url, raw(signup), "2026-04-15")
         self.assertEqual(entry.values["政策名称"], signup)
         self.assertEqual(entry.values["政策类型"], "大赛政策")
-        for title in ('闵行 | 第六届“海聚英才”全球创新创业大赛深圳分赛区正式启动',
+        for title in (signup.replace("普陀", "闵行"), '闵行 | 第六届“海聚英才”全球创新创业大赛深圳分赛区正式启动',
                       '第六届“海聚英才”全球创新创业大会专业观众报名开启'):
             with self.subTest(title=title):
                 self.assertFalse(self.collector.matches(title, listing))
@@ -61,10 +110,81 @@ class PolicySources(TestCase):
         self.assertFalse(self.config.get("direct_urls"))
         for listing in self.config["listings"]:
             with self.subTest(url=listing["url"]):
-                self.assertNotRegex(urlsplit(listing["url"]).path, r"/(?:19|20)\d{2}(?:/|\d{4}/)")
+                if urlsplit(listing["url"]).hostname != "site.maybe88.com":
+                    self.assertNotRegex(urlsplit(listing["url"]).path, r"/(?:19|20)\d{2}(?:/|\d{4}/)")
                 self.assertNotIn("gaoxiao.tiaozhanbei.net/d18", listing["url"])
                 self.assertNotIn("chuangt.sjtu.edu.cn", listing["url"])
         self.assertIn("https://www.tiaozhanbei.net/tzb/notice", [x["url"] for x in self.config["listings"]])
+
+    def test_leye_putuo_public_policy_list_and_undated_detail(self):
+        listing = next(row for row in self.config["listings"] if "site.maybe88.com" in row["url"])
+        root = listing["url"].split("?")[0]
+        html = ('<a href="?id=22">创业赛事补贴（区级）</a><a href="?id=5">创业前创业担保贷款（市级）</a>'
+                '<a href="?id=22">创业赛事补贴（区级）</a><a href="/other?id=3">其他</a>')
+        self.assertEqual(self.articles({listing["url"]: html}, listing), [(root + "?id=22", ""), (root + "?id=5", "")])
+        for code, level, area in [(22, "区级", "普陀区"), (5, "市级", "上海市")]:
+            title = f"创业补贴（{level}）"
+            raw = (f'<meta charset="utf-8"><div class="panel-heading"><div class="panel-title">{title}</div></div>'
+                   '<div class="panel-body"><p>1、申请对象</p><p>自2023年1月1日起注册的创业组织。</p>'
+                   '<p>2、补贴标准</p><p>给予一次性补贴8000元。</p></div>').encode()
+            entry, = self.collector.entries(root + f"?id={code}", raw, "")
+            self.assertEqual(entry.values["所属区域"], area)
+            self.assertFalse(entry.values["政策发布时间"])
+            self.assertIn("乐业普陀", entry.values["来源"])
+            self.assertIn("8000", entry.values["政策摘要"])
+            self.assertEqual(entry.attachments[0].content, raw)
+
+    def test_relative_guide_deadlines_do_not_assume_a_calendar_date(self):
+        for clause in ("在创业组织注册登记之日起18个月内提出申请", "自贷款到期之日起6个月内申请",
+                       "自办理个体工商户登记当月起3年（36个月）内提出申请"):
+            row = record_view("policies", {"values": {"政策摘要": f"（2）{clause}。"}})["values"]
+            self.assertEqual(row["申报状态"], "待确认")
+            self.assertIn(clause, row["待确认原因"])
+        row = record_view("policies", {"values": {"政策摘要": "补贴期限最长不超过注册登记之日起的36个月。"}})
+        self.assertNotIn("36个月", row["values"]["待确认原因"])
+
+    def test_cqc_poster_host_is_available_only_for_archiving(self):
+        config = self.ctx.db.config
+        host = "cmpmatch-files.oss-cn-beijing.aliyuncs.com"
+        self.assertIn(host, config["attachments"]["source_hosts"]["shanghai_policies"])
+        self.assertNotIn("aliyuncs.com", config["attachments"]["source_hosts"]["shanghai_policies"])
+        self.assertNotIn(host, config["http"]["source_hosts"]["shanghai_policies"])
+
+    def test_policy_collection_scope(self):
+        url = "https://kjy.ecnu.edu.cn/notice.htm"
+        def entries(title, published, body="申报企业应当符合申请条件。"):
+            raw = f'<meta charset="utf-8"><h1>{title}</h1><article><p>{body}</p></article>'.encode()
+            return list(self.collector.entries(url, raw, published))
+        for name, stamp in (("普陀区创业扶持政策", "2025-12-31"), ("2025年上海市创业补贴申报通知", ""),
+                            ("上海市徐汇区创业扶持政策", "2026-02-01"), ("浙江省创业补贴申报通知", "2026-02-01"),
+                            ("全国创业大赛深圳分赛区报名通知", "2026-02-01"), ("静安 | 创业大赛报名通知", "")):
+            with self.subTest(name=name):
+                self.assertFalse(entries(name, stamp))
+        self.assertFalse(entries("创业补贴申报通知", "2026-01-01", "申请企业须在浦东新区注册。"))
+        self.assertFalse(entries("创业补贴申报通知", "2026-01-01", "在杭州市注册的企业可以申请。"))
+        self.assertTrue(entries("市级创业补贴申报通知", "2026-01-01",
+                                "申请企业须在上海市注册，培训地点为徐汇区。"))
+        self.assertFalse(entries("创业补贴申报通知", "2026-01-01",
+                                 "培训地点在普陀区，企业须在徐汇区注册。"))
+        for areas in ("上海市、江苏省、浙江省、安徽省", "江苏省、上海市或浙江省", "江苏省、浙江省和上海市"):
+            with self.subTest(areas=areas):
+                self.assertTrue(entries("长三角联合创新项目申报通知", "2026-01-01", f"申报企业须注册在{areas}。"))
+        self.assertFalse(entries("联合创新项目申报通知", "2026-01-01", "企业须注册在江苏省、浙江省。"))
+        self.assertFalse(entries("上海市创业补贴申报通知", "2026-01-01",
+                                 "申报企业须在上海市徐汇区注册。"))
+        for name in ("全国创新创业大赛报名通知", "普陀区创业扶持政策", "上海市创新创业补贴申报通知"):
+            self.assertTrue(entries(name, "2026-01-01", "可提交2025年财务报告，活动地址为徐汇区。"))
+        for value in ({"area": "上海市闵行区"}, {"area": "江苏"}, {"department": "南京市科学技术局"}, {"publishTime": "2025-12-31"}):
+            item = {"name": "科技创新项目申报通知", "code": "abc", "content": "支持科技创新", **value}
+            with patch.object(self.collector, "_resolve_ssme_page", side_effect=AssertionError("不请求范围外的原文")):
+                self.assertFalse(list(self.collector.cloud_entries(item, "application")))
+
+    def test_attachment_download_button_uses_title_and_keeps_filename(self):
+        raw = ('<meta charset="utf-8"><h1>上海市创新项目申报通知</h1><article>'
+               '<p>请下载申报表。</p><a href="file.pdf" title="申报指南.pdf">附件下载</a>'
+               '<a href="info.docx">点击下载附件</a><a href="info.docx">项目申请表</a></article>').encode()
+        _, _, _, files = self.collector.parts("https://kjy.ecnu.edu.cn/notice.htm", raw, "2026-12-01")
+        self.assertEqual([f.filename for f in files[1:]], ["申报指南.pdf", "项目申请表.docx"])
 
     def dipa_detail(self):
         return ('<meta charset="utf-8"><title>赛事官网 - 通知公告</title>'
@@ -112,6 +232,7 @@ class PolicySources(TestCase):
         self.assertIn("请核对原发布页", item.values["政策摘要"])
 
     def test_dipa_uses_title_matched_government_original_and_keeps_the_repost(self):
+        self.config.pop("collection_scope")  # Historical Wuhan fixture tests original/reprint matching.
         url = "https://www.dipa.cn/tzgg/notice.htm"
         official = "https://kjj.wuhan.gov.cn/wmfw/tzgg/202406/t20240619_2418215.html"
         title = "关于征集2024年全国颠覆性技术创新大赛参赛项目的通知"
@@ -219,6 +340,20 @@ class PolicySources(TestCase):
         with patch.object(browser, "_ensure_open"), patch.object(browser, "check_request") as check:
             self.assertEqual(browser.fetch_html(url), page.content.return_value)
         check.assert_not_called()
+
+    def test_wechat_direct_connection_error_falls_back_without_masking_both_errors(self):
+        from app.collectors.base import FetchError
+
+        url = "https://mp.weixin.qq.com/s/venture-course"
+        self.collector.options["wechat_links"] = url
+        with patch.object(self.collector, "fetch", side_effect=FetchError("网络请求失败（ConnectTimeout）")), \
+             patch.object(self.collector, "_js_browser") as browser:
+            render = browser.return_value.fetch_html
+            render.return_value = "<div>rendered</div>"
+            self.assertEqual(self.collector.article_html(url), b"<div>rendered</div>")
+            render.side_effect = RuntimeError("浏览器未能加载公开页面")
+            with self.assertRaisesRegex(RuntimeError, "ConnectTimeout.*浏览器未能加载公开页面"):
+                self.collector.article_html(url)
 
     def test_wechat_browser_accepts_tracking_changes_and_rejects_other_articles(self):
         browser = JSBrowser({"max_response_bytes": 4096}, wait_ms=0)
@@ -375,6 +510,68 @@ class PolicySources(TestCase):
         self.assertIn("赛道与组别", detail.values["政策摘要"])
         self.assertEqual(detail.values["申报截止时间"], "")
 
+    def test_startup_collects_named_competition_templates_once(self):
+        url = startup_sh.SITE + "/cyds/competition/sensing-innovation?year=2026"
+        root = "https://content.westartglobal.com/2026/"
+        details = {"commitmentTemplateFile": {"path": root + "a.doc", "name": "大赛承诺书.doc"},
+                   "bpTemplateFiles": [{"path": root + "b.pptx", "name": "大赛PPT模板.pptx"},
+                                       {"path": root + "c.doc", "name": "商业计划书建议大纲.doc"},
+                                       {"path": "https://example.org/wrong.doc", "name": "其他文档.doc"}],
+                   "applicationTemplateFile": root + "a.doc"}
+        self.collector.startup_events[url] = ("国际智能传感新质创新大赛", "2026", details)
+        raw = '<meta charset="utf-8"><div><div id="intro">参赛团队应如实填报大赛报名材料。</div></div>'.encode()
+        entry, = self.collector.entries(url, raw, "")
+        self.assertEqual([a.filename for a in entry.attachments[1:]],
+                         ["大赛承诺书.doc", "大赛PPT模板.pptx", "商业计划书建议大纲.doc"])
+        self.assertNotIn("商业计划书建议大纲", entry.values["政策摘要"])
+
+    def test_startup_topic_dialogs_are_distinct_replayable_attachments(self):
+        url = startup_sh.SITE + "/cyds/competition/brain-like-intelligence?year=2026"
+        template = "https://content.westartglobal.com/template.docx"
+        self.collector.startup_events[url] = ("创在上海类脑智能专业赛", "2026", {"applicationTemplateFile": template})
+        page = Mock(url=url)
+        page.goto.return_value = SimpleNamespace(ok=True)
+        page.content.return_value = ('<html><body><div><div id="intro">参赛对象为有意在上海创业的团队，'
+                                     '请按赛题要求报名参赛并提交完整的项目资料。</div>'
+                                     '<div id="attachments">赛题附件</div></div></body></html>')
+        cards, dialog = Mock(), Mock()
+        page.locator.side_effect = lambda selector: cards if selector == "#attachments button" else dialog
+        cards.all_inner_texts.return_value = [f"附件 {n}\n课题{n}\n查看详情" for n in range(1, 7)]
+        details = [f'<h2>附件 {n}：课题{n}</h2><p onclick="bad()">独立正文{n}</p><button>我已了解</button>'
+                   for n in range(1, 7)]
+        details[1] += ('<img src="/IMG_DEFAULT.webp" data-topic-src="//content.westartglobal.com/a.png"><script>bad()</script>'
+                       '<a href="https://example.org/data">数据集</a><a href="javascript:bad()">危险链接</a>')
+        browser = JSBrowser(self.collector.http, wait_ms=0)
+        browser._context = Mock(new_page=Mock(return_value=page))
+        fetch = Mock(return_value=httpx.Response(200, content=b"\x89PNG\r\n\x1a\nimage"))
+        with patch.object(self.collector, "_js_browser", return_value=browser), patch.object(self.collector, "snapshot"), \
+             httpx.Client(transport=httpx.MockTransport(fetch)) as self.collector.client:
+            dialog.inner_html.side_effect = details
+            raw = self.collector.article_html(url)
+            entry, = self.collector.entries(url, raw, "")
+            self.assertEqual(len(entry.attachments), 8)
+            self.assertEqual(entry.attachments[1].url, template)
+            self.assertEqual(len({item.url for item in entry.attachments}), 8)
+            self.assertNotIn("独立正文", entry.values["政策摘要"])
+            for n, item in enumerate(entry.attachments[2:], 1):
+                self.assertEqual(item.role, "policy_attachment")
+                self.assertEqual(item.filename, f"附件{n} 课题{n}.html")
+                self.assertIn(item.filename, entry.values["政策附件"])
+                self.assertIn(f"独立正文{n}", item.content.decode())
+                self.assertNotIn("bad()", item.content.decode())
+                self.assertNotIn("我已了解", item.content.decode())
+            self.assertIn(b"data:image/png;base64,", entry.attachments[3].content)
+            self.assertIn(b"https://example.org/data", entry.attachments[3].content)
+            replay, = self.collector.entries(url, raw, "")
+            self.assertEqual(replay.attachments, entry.attachments)
+            fetch.assert_called_once()
+            self.assertEqual(str(fetch.call_args.args[0].url), "https://content.westartglobal.com/a.png")
+            dialog.inner_html.side_effect = [details[0], details[0], TimeoutError(), *details[3:]]
+            partial, = self.collector.entries(url, self.collector.article_html(url), "")
+            self.assertEqual([item.filename for item in partial.attachments[2:]],
+                             [f"附件{n} 课题{n}.html" for n in (1, 4, 5, 6)])
+            self.assertEqual(self.ctx.log.call_count, 2)
+
     def test_leye_putuo_validates_public_link_author_and_policy_content(self):
         url = "https://mp.weixin.qq.com/s/example"
         self.collector.config = self.config | {"listings": [], "cqc_news": None, "startup_sh": False,
@@ -458,6 +655,26 @@ class PolicySources(TestCase):
                 entries = list(self.collector.entries(url, raw, "2026-12-01"))
                 self.assertFalse(any(row.values["政策类型"] == "创业创新活动" for row in entries))
 
+    def test_training_recap_and_next_session_are_distinct(self):
+        url = "https://kjy.ecnu.edu.cn/1f/b4/c46020a794548/page.htm"
+        raw = ('<meta charset="utf-8"><h1>科技园举办年末财税风险防控专题培训</h1><article>'
+               '<p>为帮助创业企业了解财税政策，科技园主办的年末财税风险防控与实操精讲成功举办。</p>')
+        self.assertEqual(list(self.collector.entries(url, (raw + "</article>").encode(), "2026-11-19")), [])
+        notice = raw + "<p>下一期开始报名，欢迎创业者参与。</p></article>"
+        entry, = self.collector.entries(url, notice.encode(), "2026-11-19")
+        self.assertEqual(entry.values["政策类型"], "创业创新活动")
+
+    def test_course_project_solicitation_uses_submission_deadline(self):
+        self.config["collection_scope"]["from_year"] = 2025
+        url = "https://rsj.sh.gov.cn/trsrc_17739/20250820/t0035_1434982.html"
+        raw = ('<meta charset="utf-8"><h1>关于征集2025年专业技术人员能力提升项目公需科目课程和专业科目课程的通知</h1>'
+               '<article><p>专业科目课程包括科技创新等领域，课程开发项目资助不超过10万元。</p>'
+               '<p>可推荐2025年1月1日以来已开发的课程，并于9月15日前报送选题征集表（见附件1）。</p></article>')
+        entry, = self.collector.entries(url, raw.encode(), "2025-08-18")
+        self.assertNotEqual(entry.values["政策类型"], "创业创新活动")
+        self.assertEqual(entry.values["申报截止时间"], "2025-09-15")
+        self.assertIn("报送选题征集表", entry.policy_evidence["申报截止时间"]["原句"])
+
     def test_wechat_learning_uses_explicit_registration_and_preserves_the_original(self):
         url = "https://mp.weixin.qq.com/s/venture-class"
         title = "创业扶持政策宣讲会暨实战课程报名"
@@ -479,6 +696,20 @@ class PolicySources(TestCase):
                     self.assertIn(expected, entry.values["政策摘要"])
                 self.assertEqual(entry.attachments[0].content, raw)
                 self.assertEqual(entry.attachments[1].filename, "课程大纲.pdf")
+
+    def test_wechat_training_keeps_both_sessions_and_numbered_audience(self):
+        url = "https://mp.weixin.qq.com/s/venture-class"
+        raw = ('<meta charset="utf-8"><h1 id="activity-name">普陀创业培训创始人训练营正在招募中</h1>'
+               '<a id="js_name">乐业普陀</a><div id="js_content"><p>02 培训对象</p>'
+               '<p>1. 科技型企业创始人；</p><p>2. 科创类项目联合创始人。</p><p>03 课程安排</p>'
+               '<p>培训时间：</p><p>10月23日-25日 9:00-16:30</p><p>10月29日-11月1日 9:00-16:30</p>'
+               '<p>培训地址：普陀区（录取后另行通知）</p></div>').encode()
+        entry, = self.collector.entries(url, raw, "2026-10-13")
+        self.assertIn("科技型企业创始人", entry.values["支持对象"])
+        self.assertIn("联合创始人", entry.values["支持对象"])
+        self.assertNotIn("课程安排", entry.values["支持对象"])
+        self.assertIn("10月29日-11月1日", entry.values["政策摘要"])
+        self.assertFalse(entry.values["申报截止时间"])
 
     def test_government_articles_from_2030_and_later_are_discovered(self):
         html = ('<ul><li><a href="/20300301/policy.html">2030年科技项目申报通知</a><span>2030-03-01</span></li>'
@@ -545,7 +776,7 @@ class PolicySources(TestCase):
         listing = self.listing(stale_after_days=730)
         with patch("app.collectors.notices.local_date", return_value="2026-12-04"):
             result = self.articles({listing["url"]: '<li><a href="/article/100/">挑战杯报名通知</a>2013-04-22</li>'}, listing)
-        self.assertEqual(len(result), 1)
+        self.assertEqual(result, [])
         self.assertTrue(self.ctx.partial)
         self.assertTrue(any("停更" in call.args[1] for call in self.ctx.log.call_args_list))
 

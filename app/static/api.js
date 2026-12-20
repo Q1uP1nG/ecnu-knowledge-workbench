@@ -23,7 +23,9 @@ export async function downloadFile(endpoint, params) {
   const query = new URLSearchParams(params);
   const native = endpoint === "export/bundle" || endpoint.startsWith("export/jsonl/");
   if (native) query.set("prepare", "true");
-  const response = await fetch("/api/" + endpoint + (query.size ? "?" + query : ""), native ? { method: "POST" } : {});
+  const init = native ? { method: "POST" } : {};
+  if (endpoint === "export/bundle") init.signal = AbortSignal.timeout(180_000);
+  const response = await fetch("/api/" + endpoint + (query.size ? "?" + query : ""), init);
   if (!response.ok) await jsonResponse(response, "下载失败");
   if (native) {
     const { url, filename, truncated } = await jsonResponse(response, "生成下载文件失败");

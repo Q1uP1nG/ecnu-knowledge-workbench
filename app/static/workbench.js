@@ -1,12 +1,12 @@
 import { api } from "./api.js";
 import { readRoute, writeRoute } from "./route.js?v=relation-review";
 import dashboard from "./modules/dashboard.js?v=workbench-modules";
-import units from "./modules/units.js?v=policy-review";
-import sources from "./modules/sources.js?v=policy-review";
-import library from "./modules/library.js?v=policy-review";
-import drawer from "./modules/drawer.js?v=policy-review";
-import drawerRelations from "./modules/drawer-relations.js?v=policy-review";
-import exchange from "./modules/exchange.js?v=policy-review";
+import units from "./modules/units.js?v=policy-review-zip";
+import sources from "./modules/sources.js?v=policy-review-zip";
+import library from "./modules/library.js?v=policy-review-zip";
+import drawer from "./modules/drawer.js?v=policy-review-zip";
+import drawerRelations from "./modules/drawer-relations.js?v=policy-review-zip";
+import exchange from "./modules/exchange.js?v=policy-review-zip";
 
 const pages = {
   dashboard: { label: "总览", title: "采集总览", description: "查看知识库规模、院系覆盖与最近采集进度。", icon: "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z" },

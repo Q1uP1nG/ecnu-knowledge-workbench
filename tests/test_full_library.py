@@ -1104,6 +1104,32 @@ class FullLibrary(unittest.TestCase):
         self.assertEqual(row["fetch_status"], "failed")
         self.assertEqual((self.db.attachment_root / row["relative_path"]).read_bytes(), data)
 
+    def test_unpinned_policy_attachment_retries_and_repairs_corrupt_cache(self):
+        context = SimpleNamespace(active=Mock(), log=Mock(), source_id=POLICY, options={"download_attachments": True})
+        url = "https://kjy.ecnu.edu.cn/notice.htm"
+        original = Original("policy_attachment", url + "/guide.pdf", "指南.pdf")
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, POLICY, Entry("policies", url, {"政策名称": "申报通知"}, url), return_id=True)
+        data = b"%PDF-1.4\n%%EOF\n"
+        stored = store_content(self.db, [data], "application/pdf")
+        path = self.db.attachment_root / stored["relative_path"]
+        with patch("app.attachments.fetch_original", return_value=(stored, "指南.pdf")) as fetch:
+            register_original(self.db, "policies", ident, original, context)
+            register_original(self.db, "policies", ident, original, context)
+            fetch.assert_called_once()
+            with self.db.write() as conn:
+                conn.execute(attachments.update().where(attachments.c.record_id == ident).values(sha256=""))
+            register_original(self.db, "policies", ident, original, context)
+            self.assertEqual(fetch.call_count, 2)
+        path.write_bytes(data.replace(b"1.4", b"1.5"))
+        with patch("app.attachments.fetch_original", side_effect=ValueError("HTTP 404")) as fetch:
+            register_original(self.db, "policies", ident, original, context)
+            fetch.assert_called_once()
+        with self.db.engine.connect() as conn:
+            self.assertEqual(conn.scalar(select(attachments.c.fetch_status)), "failed")
+        store_content(self.db, [data], "application/pdf")
+        self.assertEqual(path.read_bytes(), data)
+
     def test_download_repairs_damaged_content_addressed_copy(self):
         data = b"%PDF-1.4\n%%EOF\n"
         sha256 = hashlib.sha256(data).hexdigest()
