@@ -27,6 +27,7 @@ from .faculty_keyword_model import KeywordModel, KeywordProviderError, TIMEOUT, 
 from .research_refresh import refresh_links, refresh_status, request_refresh
 from .schema import SPECS
 from .store import Conflict, upsert_entry
+from .patent_text import patent_text, suspect_fields
 
 STATUS_KEYS = ("inserted", "updated", "skipped", "failed")
 OPTIONS = {
@@ -202,9 +203,18 @@ class RunContext:
         if self.stop.is_set():
             raise Cancelled("工作台正在关闭")
         inactive = entry.kind == "patents" and entry.values.get("法律状态") == "无效"
-        if inactive and (self.dry_run or self.options.get("replay_cache")):
+        if (entry.kind == "patents" and entry.values.get("法律状态") != "授权"
+                and (not inactive or self.dry_run or self.options.get("replay_cache"))):
             self.count("skipped")
             return "skipped"
+        if entry.kind == "patents" and not inactive:
+            bad = suspect_fields({k: patent_text(v) for k, v in entry.values.items()})
+            if bad:
+                self.log("warning", f"专利 {entry.values.get('专利号')} 疑似缺字、乱码或图片占位，"
+                         f"跳过新记录或保留已有字段（{'、'.join(sorted(bad))}），请复核", entry.url)
+                if self.dry_run:
+                    self.count("skipped")
+                    return "skipped"
         if self.enricher is not None and not inactive:
             additions = self.enricher.enrich(entry.kind, dict(entry.values), entry.url)
             entry = replace(entry, values=entry.values | {name: value for name, value in additions.items()

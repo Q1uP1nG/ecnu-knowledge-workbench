@@ -5,12 +5,27 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+from scripts.patent_incopat import compare
 
 from scripts.patent_health import (INVALID, OK, TRANSFER, acquire, assess, classify,
                                    parse, read_records, report)
 
 
 class PatentHealthTests(unittest.TestCase):
+    def test_incopat_us_numbers_and_exact_school_owner(self):
+        pub = "US12342095B2"
+        records = [("P1", {"公开/公告号": pub, "申请号": "US15/346,743"})]
+
+        def check(owner, app="US15346743"):
+            row = next(compare(records, [("file", (pub, app, "", owner, "有效", "授权", "", ""))]))
+            return row[3], row[8]
+
+        school = "East China Normal University"
+        self.assertEqual(check(school), ("双号一致", "单独持有"))
+        self.assertEqual(check("Other Co., Ltd.; " + school), ("双号一致", "共同持有"))
+        self.assertEqual(check("Chongqing Institute Of " + school)[1], "未列华东师大")
+        self.assertEqual(check(school, "US15346744")[0], "申请号待核")
+
     number = "CN116675222B"
     app = "CN202310699603.4"
 

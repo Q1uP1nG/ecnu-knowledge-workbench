@@ -414,6 +414,17 @@ class LensAndImport(unittest.TestCase):
             self.assertIn(expected, result["error"])
             self.assertNotIn(TOKEN, json.dumps(result))
 
+    def test_active_application_is_not_a_grant(self):
+        pending = PATENT_RECORD | {"publication_type": "PATENT_APPLICATION", "kind": "A",
+            "legal_status": {"patent_status": "ACTIVE"},
+            "biblio": PATENT_RECORD["biblio"] | {"publication_reference": {"doc_number": "112345678", "kind": "A"}}}
+        entry = LensPatentCollector.patent_entry(pending)
+        self.assertIsNone(entry.values["法律状态"])
+        with self.db.write() as conn:
+            self.assertEqual(upsert_entry(conn, SOURCE_ID, entry, live_collection=True), "skipped")
+            self.assertEqual(upsert_entry(conn, SOURCE_ID, LensPatentCollector.patent_entry(PATENT_RECORD),
+                                          live_collection=True), "inserted")
+
     def test_lens_links_publication_number_to_application_without_merging_unrelated_number(self):
         context = SimpleNamespace(db=self.db, config=self.db.config["sources"][TRANSFER], options={})
         collector = TransferCollector(context)

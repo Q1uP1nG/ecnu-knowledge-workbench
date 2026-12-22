@@ -9,6 +9,14 @@ from pathlib import Path
 import httpx
 from bs4 import BeautifulSoup
 from app.patent_identity import complete_cn_application_number
+from app.patent_text import patent_text
+
+
+def bibliography_text(tag):
+    for node in tag.select("sub,sup"):
+        node.replace_with(patent_text(f"<{node.name}>{node.get_text(strip=True)}</{node.name}>"))
+    tag.smooth()
+    return tag.get_text(" ", strip=True)
 
 
 def parse_publication(html, number):
@@ -19,6 +27,8 @@ def parse_publication(html, number):
 
     def first(key):
         tag = page.select_one(f'[itemprop="{key}"]')
+        if tag and key == "title":
+            return bibliography_text(tag)
         return tag.get_text(" ", strip=True) if tag else ""
 
     if first("publicationNumber") != number:

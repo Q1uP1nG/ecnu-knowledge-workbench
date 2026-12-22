@@ -13,8 +13,9 @@ from sqlalchemy.dialects.sqlite import insert
 from app.db import Database, records, sources, request_refresh
 from app.patent_documents import publication_document, patent_date
 from app.patent_identity import patent_key, cn_grant_number
+from app.patent_inventors import clean_inventors
 from app.store import Entry, upsert_entry
-from scripts.patent_lookup import application_id, parse_publication
+from scripts.patent_lookup import application_id, bibliography_text, parse_publication
 from scripts.patent_lookup_report import SCHOOL
 
 SOURCE = "ecnu_verified_patents"
@@ -66,9 +67,9 @@ def verified_entry(row, html, cover, excerpts):
     codes = dict.fromkeys(t.text.strip() for t in page.select("[itemprop=Code]") if "/" in t.text)
     values = {"专利名称": doc["title"], "专利号": patent, "申请号": application,
               "专利类型": {"U": "实用新型", "S": "外观设计"}.get(number[-1], "发明专利"),
-              "发明人": "、".join(doc["inventors"]), "申请日": applied, "公开/公告号": number,
+              "发明人": clean_inventors("、".join(doc["inventors"])), "申请日": applied, "公开/公告号": number,
               "公开/公告日": published, "授权年份": int(published[:4]), "法律状态": "授权",
-              "技术摘要": abstract.get_text(" ", strip=True).removeprefix("Abstract").strip() if abstract else "",
+              "技术摘要": bibliography_text(abstract).removeprefix("Abstract").strip() if abstract else "",
               "技术领域关键词": "、".join(list(codes)[:8])}
     url = f"https://patents.google.com/patent/{number}/" + ("zh" if country == "CN" else "en")
     return Entry("patents", patent_key("", patent), values, url, evidence_date=published,

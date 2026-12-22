@@ -4,6 +4,7 @@ from itertools import combinations
 
 from sqlalchemy import bindparam, select, update
 
+from .cnki_evidence import IDENTITY_ONLY
 from .collectors.faculty import person_name
 from .collectors.transfer import leading_affiliation, person_names
 from .db import now, paper_faculty, patent_faculty, records
@@ -63,7 +64,7 @@ def paper_evidence(conn):
     authors = defaultdict(dict)
     for paper_id, teacher, evidence in conn.execute(
             select(paper_faculty.c.paper_id, paper_faculty.c.faculty_id, paper_faculty.c.evidence)
-            .where(paper_faculty.c.evidence.not_in((UNIQUE_SCHOOL_NAME, MANUAL_EVIDENCE)))):
+            .where(paper_faculty.c.evidence.not_in((UNIQUE_SCHOOL_NAME, MANUAL_EVIDENCE, *IDENTITY_ONLY)))):
         writings[teacher].append(paper_text[paper_id])
         authors[paper_id][teacher] = evidence
     coworkers = Counter()

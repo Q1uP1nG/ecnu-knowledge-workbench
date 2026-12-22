@@ -38,6 +38,12 @@ def extract(path):
         book.close()
 
 
+def application_key(pub, value):
+    if pub.startswith("US") and re.fullmatch(r"US(?:\d{8}|\d{2}/\d{3},\d{3})", value):
+        return value.replace("/", "").replace(",", "")
+    return value
+
+
 def compare(records, entries):
     index = defaultdict(list)
     for code, values in records:
@@ -54,18 +60,23 @@ def compare(records, entries):
         pub, app, applicant, owner, validity, status, history, expired = item
         matches = index.get(pub, [])
         code, values = matches[0] if len(matches) == 1 else ("", {})
-        owners = {s.strip() for s in re.split("[;,、]", owner) if s.strip()}
+        if pub.startswith("US"):
+            owners = {s.strip().casefold() for s in owner.split(";") if s.strip()}
+            school_names = {SCHOOL, "east china normal university"}
+        else:
+            owners = {s.strip() for s in re.split("[;,、]", owner) if s.strip()}
+            school_names = {SCHOOL}
         if variants[pub] > 1:
             check = "导出记录冲突"
         elif not code:
             check = "公告号未唯一匹配"
-        elif not app or app != clean(values.get("申请号")):
+        elif not app or application_key(pub, app) != application_key(pub, clean(values.get("申请号"))):
             check = "申请号待核"
         else:
             check = "双号一致"
         if not owners or owner in ("-", "--", "未知"):
             holding = "待核"
-        elif SCHOOL not in owners:
+        elif not owners.intersection(school_names):
             holding = "未列华东师大"
         else:
             holding = "单独持有" if len(owners) == 1 else "共同持有"

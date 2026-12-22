@@ -28,6 +28,8 @@ from .policy_identity import CLOUD_POLICY_PREFIX, WECHAT_ACCOUNT_SUFFIX, wechat_
 from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
                      POLICY_EVIDENCE, POLICY_REVIEW, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
 from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
+from .patent_text import FIELDS as PATENT_TEXT_FIELDS, patent_text, protect_text, suspect_fields
+from .patent_inventors import clean_inventors
 
 
 class Conflict(ValueError):
@@ -403,7 +405,15 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
                 delete_row(conn, "patents", existing)
                 request_refresh(conn, retry=True)
         return ("skipped", None) if return_id else "skipped"
+    if live_collection and entry.kind == "patents" and values.get("法律状态") != "授权":
+        return ("skipped", None) if return_id else "skipped"
     preserve_policy_original = False
+    if entry.kind == "patents":
+        if "发明人" in values:
+            values["发明人"] = clean_inventors(values["发明人"])
+        for field in PATENT_TEXT_FIELDS:
+            if field in values:
+                values[field] = patent_text(values[field])
     if entry.kind == "papers":
         values.update(paper_text_changes(values))
         if source_id == CNKI_SOURCE and not values.get("第一作者") and (first := first_cnki_author(values.get("作者"))):
@@ -449,6 +459,8 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
             found = find_patent_number(conn, lookup)
         else:
             found = find_patent(conn, lookup, values[spec.title], found)
+        if not found and suspect_fields(values):
+            return ("skipped", None) if return_id else "skipped"
         if found:
             if entry.patent_application_number_derived and application_checksum_conflicts(conn, found, primary):
                 # A computed digit cannot override an explicit source digit or become its alias.
@@ -611,6 +623,7 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
                 return ("updated", found["id"]) if return_id else "updated"
             return ("skipped", found["id"]) if return_id else "skipped"
         values = {key: value for key, value in values.items() if value is not None or not previous.get(key)}
+        protect_text(previous, values)
         if source_id == "ecnu_kjc_transfer":
             # A notice may supplement an identified record, never replace its bibliography.
             values = {k: v for k, v in values.items() if v and not previous.get(k)}

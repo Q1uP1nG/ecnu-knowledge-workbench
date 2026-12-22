@@ -180,6 +180,8 @@ export default {
       if (value?.startsWith("legacy:")) return "历史待核 · 原依据为" + this.relationEvidence(value.slice(7));
       return { orcid: "ORCID", email: "署名邮箱", profile_doi: "教师主页成果 DOI",
         author_id: "已核对作者 ID", name_unit: "全名与署名院系", patent_unit: "专利同院系唯一姓名",
+        cnki_profile: "教师档案题名与刊名", cnki_alias: "知网独著与院系别名或下属单位",
+        cnki_appointment: "知网独著与官网任职",
         unique_school_name: "校内姓名唯一", cnki_unit: "知网同院系姓名",
         school_name: "全校科研教师唯一姓名", support_name: "支撑单位唯一姓名",
         profile_patent_number: "教师主页专利号一致", profile_patent_title: "教师主页专利名称一致",

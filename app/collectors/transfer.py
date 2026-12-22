@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from ..db import org, records
 from ..patent_documents import APPLICATION_PUBLICATION, GRANT_ANNOUNCEMENT, patent_date, publication_document, publication_summary
 from ..patent_identity import cn_grant_number, patent_key
+from ..patent_inventors import clean_inventors
 from ..store import Entry, education_affiliation, norm
 from .base import clean, text_of
 from .faculty import person_name
@@ -273,9 +274,23 @@ class TransferCollector(NoticeCollector):
             intro = next((line for line in lines if len(line) >= 25 and "联系人" not in line), "")
         notes = "；".join(filter(None, (f"转化方式：{method}" if method else "",
                                         f"拟转化价格：{common['price']}" if common.get("price") else "")))
-        if "现金奖励" not in title:
+        contract = ""
+        if "现金奖励" in title and topics:
+            # Preserve the underlying named transfer, not an individual reward or its amount.
+            for node in article.select("p"):
+                text = node.get_text(strip=True)
+                if match := re.fullmatch(r"技术合同项目名称[：:]\s*(.+)", text):
+                    contract = match[1].strip()
+                if match := re.fullmatch(r"转化方式[：:]\s*(.+)", text):
+                    method = match[1].strip()
+            if contract:
+                intro = "公示成果：" + "；".join(
+                    item["name"] + (f"（{item['number']}）" if item.get("number") else "")
+                    for item in items if item.get("name"))
+                notes = "来源：" + name
+        if "现金奖励" not in title or contract:
             yield Entry("projects", url, {
-                "项目名称": f"{name} · {first}" if first else name, "项目类型": "成果转化",
+                "项目名称": contract or (f"{name} · {first}" if first else name), "项目类型": "成果转化",
                 "委托单位/合作方": partner, "项目简介": clean_transfer_amounts(intro), "交付成果": delivery or method,
                 "项目时间": published[:4], "负责人": responsible or people,
                 "是否可对外展示": "是", "备注": clean_transfer_amounts(notes),
@@ -298,20 +313,21 @@ class TransferCollector(NoticeCollector):
                 kind = {"1": "发明专利", "2": "实用新型", "3": "外观设计"}[re.sub(r"^(?:CN|ZL)", "", number)[4]]
             status = item.get("status", "")
             if re.search(r"无效|失效|期限届满|专利权终止|未缴年费终止|^终止$", status):
-                status = "无效"
+                continue
             elif not FILED.search(status) and (
-                number.startswith("ZL") or any(doc["stage"] == GRANT_ANNOUNCEMENT for doc in publications)
+                number.startswith("ZL") or any(doc["stage"] == GRANT_ANNOUNCEMENT
+                                              and not doc["kind_code"].startswith("A") for doc in publications)
                 or re.fullmatch(r"(?:已获|已)?授权|专利权有效", status)
             ):
                 status = "授权"
             else:
-                status = ""
+                continue
             # The lookup identifier can also be an application or publication number.
             grant_number = number if number.startswith("ZL") else ""
             if not grant_number and status == "授权":
                 grant_number = cn_grant_number(identifiers["申请号"], identifiers["申请日"]) or ""
             year = re.search(r"20\d{2}", item.get("year", ""))
-            inventors = "、".join(person_names(item.get("people")))
+            inventors = clean_inventors("、".join(person_names(item.get("people"))))
             unit, basis = affiliation_evidence(self.ctx.db, item.get("unit") or common.get("unit") or body,
                                                inventors or responsible)
             aliases = [document["normalized_key"] for document in publications]
