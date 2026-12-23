@@ -832,6 +832,22 @@ class PolicySources(TestCase):
     def test_open_challenge_projects_are_not_automatically_competitions(self):
         self.assertEqual(policy_type("科技企业揭榜挂帅项目申报通知"), "扶持政策")
 
+    def test_cloud_page_override_stops_on_total_and_repeated_page(self):
+        cfg = self.config["ssme_cloud"] | {"max_pages": 1, "areas": ["上海市"], "categories": ["申报通知"], "page_size": 1}
+        self.collector.options["policy_page_limit"] = 4
+
+        def page(code, total):
+            return json.dumps({"data": {"respData": {"dataList": [{"code": code}], "total": total}}}).encode()
+
+        with patch.object(self.collector, "fetch", side_effect=[page("x", 2), page("y", 2)]) as fetch:
+            self.collector.collect_ssme_cloud(cfg)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertFalse(self.ctx.partial)
+        with patch.object(self.collector, "fetch", return_value=page("x", 8)) as fetch:
+            self.collector.collect_ssme_cloud(cfg)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertTrue(self.ctx.partial)
+
     def test_cloud_discovery_does_not_send_year_or_date_filters(self):
         cfg = self.config["ssme_cloud"] | {"max_pages": 1, "areas": ["上海市"], "categories": ["申报通知"]}
         raw = json.dumps({"data": {"respData": {"dataList": []}}}).encode()

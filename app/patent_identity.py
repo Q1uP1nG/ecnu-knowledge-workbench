@@ -50,6 +50,17 @@ def complete_cn_application_number(number, application_date=""):
     return f"CN{stem}.{'0123456789X'[remainder]}"
 
 
+def cn_grant_number(application, application_date=""):
+    """Format a verified modern application only after the caller establishes grant evidence."""
+    parts = application_parts(application)
+    if not parts or not parts[2]:
+        return None
+    expected = complete_cn_application_number(parts[1], application_date or "")
+    if expected and expected.endswith("." + parts[2]):
+        return "ZL" + expected[2:]
+    return None
+
+
 def patent_search_numbers(query):
     compact = patent_number_text(query)
     if SEARCH_NUMBER.fullmatch(compact):

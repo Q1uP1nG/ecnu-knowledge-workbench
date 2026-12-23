@@ -149,7 +149,8 @@ class NoticeCollector(BaseCollector):
     def articles(self):
         selectors = self.config["selectors"]
         full_limit = int(self.config.get("full_page_limit", 15))
-        page_limit = self.config.get("page_limit", 5) if self.options.get(self.cap_option) else full_limit
+        page_limit = self.options.get("policy_page_limit") or (
+            self.config.get("page_limit", 5) if self.options.get(self.cap_option) else full_limit)
         seen_articles = set()
         js_urls = getattr(self, "_js_urls", None)
         if js_urls is None:

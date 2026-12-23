@@ -24,6 +24,7 @@ from .export import (EXCEL_SHEETS, FACULTY_UNIT_COLUMN, SCHOOL_KINDS, TRUNCATION
                      export_cell, policy_excel_files, policy_excel_values, policy_file_evidence, save_excel)
 from .patent_identity import patent_key, patent_lookup_keys
 from .schema import POLICY_CALCULATED, DATES, PATENT_NUMBER_FIELDS, RESEARCH, SPECS, clean_values
+from .patent_inventors import clean_inventors
 from .store import Conflict, doi_key, find_patent_number, unit_links, write_record
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -474,6 +475,8 @@ def merge_rows(rows, previous, errors, replacements):
         for field, value in row.values.items():
             if value is None or field == "章节数":
                 continue
+            if row.kind == "patents" and field == "发明人":
+                value = clean_inventors(value)
             if isinstance(value, str) and value.endswith(TRUNCATION_NOTE):
                 if export_cell(previous.get(field), False, set(), None) != value:
                     errors.append(row.issue("截断文本与库中原文不对应，请补入完整文本或清空该单元格", field))

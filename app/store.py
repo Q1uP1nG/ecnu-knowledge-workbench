@@ -1,3 +1,4 @@
+import json
 import re
 import unicodedata
 from collections import defaultdict
@@ -25,8 +26,10 @@ from .patent_storage import (PATENT_METADATA_FIELDS, application_checksum_confli
                              save_patent_documents, save_patent_keys, source_patent_metadata)
 from .policy_identity import CLOUD_POLICY_PREFIX, WECHAT_ACCOUNT_SUFFIX, wechat_article_url
 from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
-                     POLICY_EVIDENCE, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
+                     POLICY_EVIDENCE, POLICY_REVIEW, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
 from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
+from .patent_text import FIELDS as PATENT_TEXT_FIELDS, patent_text, protect_text, suspect_fields
+from .patent_inventors import clean_inventors
 
 
 class Conflict(ValueError):
@@ -67,7 +70,7 @@ RECORD_SORTS = ("updated_desc", "year_desc", "year_asc")
 RESEARCH_INPUTS = {
     "faculty": {"姓名", "联系邮箱", "代表性成果", "研究方向关键词", "研究方向详述"},
     "papers": {"论文标题", "DOI/链接", "技术领域关键词", "作者", "第一作者", "通讯作者/联系人"},
-    "patents": {"专利名称", "发明人", "技术摘要", "技术领域关键词"},
+    "patents": {"专利名称", "专利号", "发明人", "技术摘要", "技术领域关键词"},
 }
 
 
@@ -160,7 +163,12 @@ def policy_attachment_missing(record_id):
 
 
 def policy_archive_status(query):
-    return query.add_columns(policy_attachment_missing(records["policies"].c.id).label("missing_policy_attachment"))
+    table = records["policies"]
+    title = func.json_extract(table.c["values"], "$.政策名称")
+    peers = (select(title.label("title"), func.json_group_array(table.c.id).label("peer_ids"))
+             .group_by(title).having(func.count() > 1).subquery())
+    return query.outerjoin(peers, title == peers.c.title).add_columns(
+        policy_attachment_missing(table.c.id).label("missing_policy_attachment"), peers.c.peer_ids)
 
 
 def record_view(kind, row, *, as_of=None, db=None, conn=None):
@@ -232,9 +240,18 @@ def record_view(kind, row, *, as_of=None, db=None, conn=None):
             status = "已截止"
         else:
             status = "申报中" if start else "未截止"
+    notes = []
+    peers = sorted(i for i in json.loads(result.pop("peer_ids", None) or "[]") if i != result.get("id"))
+    if peers:
+        notes.append("同名记录 " + "、".join(f"#{i}" for i in peers) + "，请核对批次、条件和原件")
+    published = values.get("政策发布时间")
+    if (isinstance(published, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", published)
+            and isinstance(deadline, str) and deadline != "长期" and deadline and deadline < published):
+        notes.append("截止日早于发布日期，请核对转载时间和原文")
     quotes = [f"{field}｜{item['来源']}｜{item['原句']}" for field, item in evidence.items()
               if values.get(field) == item["值"] and field not in locked]
-    return result | {"values": values | {APPLICATION_STATUS: status, PENDING_REASON: reason, POLICY_EVIDENCE: "\n".join(quotes)}}
+    return result | {"values": values | {APPLICATION_STATUS: status, PENDING_REASON: reason,
+                                         POLICY_REVIEW: "；".join(notes), POLICY_EVIDENCE: "\n".join(quotes)}}
 
 
 def next_code(conn, kind):
@@ -276,7 +293,9 @@ def find_patent(conn, keys, title, found=None):
     table = records["patents"]
     title_key = patent_key(title, "")
     number = table.c["values"]["专利号"].as_string()
-    candidates = select(table).where(table.c.unique_key == title_key, or_(number.is_(None), number == ""))
+    # A published application can have no grant number yet still have a distinct identity.
+    candidates = select(table).where(table.c.unique_key == title_key, or_(number.is_(None), number == ""),
+                                     blank_field(table, "申请号"), blank_field(table, "公开/公告号"))
     if not any(key.startswith("patent:") for key in keys):
         candidates = select(table).where(table.c["values"]["专利名称"].as_string() == title)
     hits = conn.execute(candidates.limit(2)).mappings().all()
@@ -325,10 +344,76 @@ def find_paper(conn, table, entry_key, lookup, found):
     return found
 
 
-def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None):
+def policy_attachment_match(conn, entry, values):
+    """Only identify a new mirror with the same terms and multiple shared official files."""
+    host = urlsplit(entry.url).hostname or ""
+    if not host.endswith((".gov.cn", ".edu.cn")):
+        return None
+    urls = {item.url for item in entry.attachments if item.role == "policy_attachment"}
+    if any(not (urlsplit(url).hostname or "").endswith(".gov.cn") for url in urls):
+        return None
+    if (len(urls) < 2 or not values.get("申报截止时间") or not values.get("发布部门")
+            or len(values.get("政策摘要") or "") < 120 or not values.get("支持对象")):
+        return None
+    table = records["policies"]
+    matching = (select(attachments.c.record_id).where(attachments.c.kind == "policies",
+                attachments.c.role == "policy_attachment", attachments.c.source_url.in_(urls),
+                attachments.c.fetch_status == "downloaded").group_by(attachments.c.record_id)
+                .having(func.count(func.distinct(attachments.c.source_url)) == len(urls)))
+
+    def terms(data):
+        fields = ("政策名称", "政策类型", "政策摘要", "支持对象", "资助金额/力度", "申报开始时间", "申报截止时间", "所属区域")
+        punctuation = str.maketrans("（）；，：", "();,:")
+        return tuple((data.get(field) or "").translate(punctuation) for field in fields)
+
+    matches = []
+    for row in conn.execute(select(table).where(table.c.id.in_(matching),
+                            table.c.source_id == "shanghai_policies")).mappings():
+        prior = row["values"]
+        old_host = urlsplit(row["source_url"]).hostname or ""
+        if not (host.endswith(".gov.cn") and old_host.endswith(".edu.cn")
+                or host.endswith(".edu.cn") and old_host.endswith(".gov.cn")):
+            continue
+        if terms(prior) != terms(values) or row["locked_fields"] or row["is_manual_locked"]:
+            continue
+        if (prior.get("来源") or "").startswith("企业服务云转载") or row["review_status"] != "pending":
+            continue
+        if (prior.get("发布部门") or "").removeprefix("上海市") != values["发布部门"].removeprefix("上海市"):
+            continue
+        try:
+            delta = date.fromisoformat(prior["政策发布时间"]) - date.fromisoformat(values["政策发布时间"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        prior_urls = set(conn.scalars(select(attachments.c.source_url).where(
+            attachments.c.kind == "policies", attachments.c.record_id == row["id"],
+            attachments.c.role == "policy_attachment")))
+        if abs(delta.days) <= 1 and prior_urls == urls:
+            matches.append(row["id"])
+    return matches[0] if len(matches) == 1 else None
+
+
+def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None, live_collection=False):
     spec, table = SPECS[entry.kind], records[entry.kind]
     values = clean_values(entry.kind, entry.values)
+    if entry.kind == "patents" and values.get("法律状态") == "无效":
+        # Only a live, exact Lens identity can retire an existing patent. Never match by title.
+        if source_id == "ecnu_lens_patents" and live_collection:
+            ids = tuple(key for key in entry.aliases if key.startswith("lens:"))
+            existing = find_patent_number(conn, ids) if ids else None
+            if (existing and existing["source_id"] == source_id and not existing["is_manual_locked"]
+                    and not existing["locked_fields"] and existing["source_url"] == entry.url):
+                delete_row(conn, "patents", existing)
+                request_refresh(conn, retry=True)
+        return ("skipped", None) if return_id else "skipped"
+    if live_collection and entry.kind == "patents" and values.get("法律状态") != "授权":
+        return ("skipped", None) if return_id else "skipped"
     preserve_policy_original = False
+    if entry.kind == "patents":
+        if "发明人" in values:
+            values["发明人"] = clean_inventors(values["发明人"])
+        for field in PATENT_TEXT_FIELDS:
+            if field in values:
+                values[field] = patent_text(values[field])
     if entry.kind == "papers":
         values.update(paper_text_changes(values))
         if source_id == CNKI_SOURCE and not values.get("第一作者") and (first := first_cnki_author(values.get("作者"))):
@@ -369,8 +454,18 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
     fingerprint = digest([values, entry.url, entry.org_id, sorted(entry.org_ids or ()), entry.evidence_date])
     found = stable_patent or conn.execute(select(table).where(table.c.unique_key == entry.key)).mappings().one_or_none()
     if entry.kind == "patents":
-        found = find_patent(conn, lookup, values[spec.title], found)
+        if source_id == "ecnu_kjc_transfer" and any(key.startswith("patent:") for key in lookup):
+            # Never use a notice title to join otherwise unrelated applications.
+            found = find_patent_number(conn, lookup)
+        else:
+            found = find_patent(conn, lookup, values[spec.title], found)
+        if not found and suspect_fields(values):
+            return ("skipped", None) if return_id else "skipped"
         if found:
+            if entry.patent_application_number_derived and application_checksum_conflicts(conn, found, primary):
+                # A computed digit cannot override an explicit source digit or become its alias.
+                values.pop("专利号", None)
+                lookup = tuple(key for key in lookup if key != primary)
             if application_checksum_conflicts(conn, found, application or primary):
                 if stable_patent is None:
                     raise Conflict("来源申请号与已保存申请号的校验位冲突")
@@ -398,6 +493,9 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
                 if len(matches) == 1 and re.sub(r"\s+", "", matches[0]["values"].get("政策名称") or "") == re.sub(
                         r"\s+", "", values["政策名称"]):
                     ids.add(matches[0]["id"])
+        if not ids and not entry.policy_reprint and source_id == "shanghai_policies":
+            if mirror_id := policy_attachment_match(conn, entry, values):
+                ids.add(mirror_id)
         if not found and entry.policy_reprint and entry.url.startswith(CLOUD_POLICY_PREFIX):
             disputed_key = f"policy-reprint-conflict:{entry.url}"
             alternate_key = {entry.url: disputed_key, disputed_key: entry.url}.get(entry.key)
@@ -420,10 +518,12 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
         if len(matches) > 1:
             raise Conflict("同名企业有多条记录，请核对统一社会信用代码")
         found = next(iter(matches), None)
+    if source_id == "ecnu_crossref" and (entry.kind != "papers" or not found or found["is_manual_locked"]):
+        return ("skipped", None) if return_id else "skipped"
     source_authors = {field: values[field] for field in AUTHOR_FIELDS if field in values} if entry.kind == "papers" else {}
     if entry.kind == "papers" and found:
         previous = found["values"]
-        if source_id == "ecnu_lens_scholar":
+        if source_id in {"ecnu_lens_scholar", "ecnu_crossref"}:
             abstract = values.get("技术摘要")
             if (abstract and not previous.get("技术摘要") and "技术摘要" not in found["locked_fields"]
                     and doi_key(previous.get("DOI/链接")) == doi_key(values.get("DOI/链接"))
@@ -469,8 +569,10 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
         previous = found["values"] if found else {}
         previous_is_reprint = bool(found and (urlsplit(found["source_url"]).hostname == "shpolicy.ssme.sh.gov.cn"
                                    or (previous.get("来源") or "").startswith(("企业服务云转载", "赛事平台转载"))))
+        campus_copy = (found and (urlsplit(found["source_url"]).hostname or "").endswith(".gov.cn")
+                       and (urlsplit(entry.url).hostname or "").endswith(".edu.cn"))
         preserve_policy_original = bool(
-            found and (entry.policy_reprint or urlsplit(entry.url).hostname == "shpolicy.ssme.sh.gov.cn")
+            found and (campus_copy or entry.policy_reprint or urlsplit(entry.url).hostname == "shpolicy.ssme.sh.gov.cn")
             and found["source_url"] and not previous_is_reprint
         )
         if preserve_policy_original:
@@ -521,10 +623,22 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
                 return ("updated", found["id"]) if return_id else "updated"
             return ("skipped", found["id"]) if return_id else "skipped"
         values = {key: value for key, value in values.items() if value is not None or not previous.get(key)}
-        if source_id == "ecnu_lens_patents" and not same_source:
+        protect_text(previous, values)
+        if source_id == "ecnu_kjc_transfer":
+            # A notice may supplement an identified record, never replace its bibliography.
+            values = {k: v for k, v in values.items() if v and not previous.get(k)}
+            source_url, source_id = found["source_url"], found["source_id"]
+            if found["org_unit_id"] is not None:
+                org_id, patent_basis = found["org_unit_id"], found["org_unit_basis"]
+            evidence_date = found["evidence_date"]
+        elif source_id == "ecnu_lens_patents" and not same_source:
             # Keep the school notice as primary evidence while allowing Lens to fill gaps.
+            old = previous.get("专利号") or ""
+            upgrade = (re.fullmatch(r"[0-9]{12}", old) and not found["is_manual_locked"]
+                       and (values.get("专利号") or "").startswith("ZL" + old + "."))
             values = {key: value for key, value in values.items()
-                      if not previous.get(key) or key in {"授权年份", "法律状态", "技术领域关键词"}}
+                      if not previous.get(key) or key in {"授权年份", "法律状态", "技术领域关键词"}
+                      or (key == "专利号" and upgrade)}
             for key in ("授权年份", "法律状态", "技术领域关键词"):
                 if values.get(key) is None:
                     values.pop(key, None)
@@ -536,6 +650,8 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None)
             if conn.scalar(select(patent_keys.c.key).where(patent_keys.c.record_id == found["id"],
                                                           patent_keys.c.key.like("lens:%")).limit(1)):
                 values.pop("法律状态")
+        if found["is_manual_locked"] or "专利号" in found["locked_fields"]:
+            values.pop("专利号", None)
         if previous.get("专利号") and values.get("专利号"):
             old_key = patent_key("", previous["专利号"])
             new_key = patent_key("", values["专利号"])
@@ -668,7 +784,8 @@ def save_record(db, kind, record_id, body):
     with db.write() as conn:
         row = write_record(conn, kind, record_id, body)
         if kind == "policies":
-            row["missing_policy_attachment"] = conn.scalar(select(policy_attachment_missing(row["id"])))
+            table = records[kind]
+            row = dict(conn.execute(policy_archive_status(select(table).where(table.c.id == row["id"]))).mappings().one())
         return row
 
 
@@ -1067,10 +1184,16 @@ def record_filters(table, query, review, *, unit_scope="all", profile_state="all
         if core_problem_state not in states:
             raise ValueError("无法识别核心问题状态")
         filters.append(states[core_problem_state])
-    if link_review != "all":
-        if link_review != "ambiguous":
-            raise ValueError("无法识别关联核对条件")
+    if link_review == "ambiguous":
         filters.append(ambiguous_research_links(table))
+    elif table is records["patents"] and link_review in {"legacy", "unlinked"}:
+        linked = select(patent_faculty.c.patent_id)
+        if link_review == "legacy":
+            filters.append(table.c.id.in_(linked.where(patent_faculty.c.evidence.startswith("legacy:"))))
+        else:
+            filters.append(~table.c.id.in_(linked))
+    elif link_review != "all":
+        raise ValueError("无法识别关联核对条件")
     if year_from is not None or year_to is not None:
         year = record_year(table)
         if any(value is not None and not 1600 <= value <= 2200 for value in (year_from, year_to)):
@@ -1244,32 +1367,37 @@ def delete_record(db, kind, record_id, expected, *, block_recrawl=True):
             raise NotFound("记录不存在")
         if expected and expected != row["updated_at"]:
             raise Conflict("记录已有更新，请重新打开后删除")
-        keys = [row["unique_key"]]
-        if block_recrawl and kind == "policies":
-            keys.extend(conn.scalars(select(policy_keys.c.key).where(policy_keys.c.record_id == record_id)))
-        if block_recrawl and kind == "patents":
-            keys.extend(conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == record_id)))
-            keys.extend(patent_lookup_keys((row["number_key"],)))
-        if block_recrawl and kind == "companies":
-            name_key = company_name_key(row["values"].get("企业名称"))
-            other_names = conn.scalars(select(table.c["values"]["企业名称"].as_string()).where(table.c.id != record_id))
-            if all(company_name_key(name) != name_key for name in other_names):
-                keys.append(name_key)
-        if kind == "papers":
-            if block_recrawl:
-                keys.extend(conn.scalars(select(paper_keys.c.key).where(paper_keys.c.record_id == record_id)))
-            conn.execute(delete(paper_keys).where(paper_keys.c.record_id == record_id))
-            conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id))
-        if block_recrawl:
-            conn.execute(insert(tombstones).on_conflict_do_nothing(),
-                         [{"kind": kind, "key": key, "record_key": row["unique_key"]} for key in set(keys)])
-        if kind in ("papers", "patents"):
-            conn.execute(delete(research_link_overrides).where(
-                research_link_overrides.c.target_kind == kind, research_link_overrides.c.record_id == record_id))
-        conn.execute(delete(attachments).where(attachments.c.kind == kind, attachments.c.record_id == record_id))
-        conn.execute(delete(table).where(table.c.id == record_id))
+        delete_row(conn, kind, row, block_recrawl=block_recrawl)
         if kind in RESEARCH_INPUTS:
             request_refresh(conn, retry=True)
+
+
+def delete_row(conn, kind, row, *, block_recrawl=True):
+    table, record_id = records[kind], row["id"]
+    keys = [row["unique_key"]]
+    if block_recrawl and kind == "policies":
+        keys.extend(conn.scalars(select(policy_keys.c.key).where(policy_keys.c.record_id == record_id)))
+    if block_recrawl and kind == "patents":
+        keys.extend(conn.scalars(select(patent_keys.c.key).where(patent_keys.c.record_id == record_id)))
+        keys.extend(patent_lookup_keys((row["number_key"],)))
+    if block_recrawl and kind == "companies":
+        name_key = company_name_key(row["values"].get("企业名称"))
+        other_names = conn.scalars(select(table.c["values"]["企业名称"].as_string()).where(table.c.id != record_id))
+        if all(company_name_key(name) != name_key for name in other_names):
+            keys.append(name_key)
+    if kind == "papers":
+        if block_recrawl:
+            keys.extend(conn.scalars(select(paper_keys.c.key).where(paper_keys.c.record_id == record_id)))
+        conn.execute(delete(paper_keys).where(paper_keys.c.record_id == record_id))
+        conn.execute(delete(paper_org).where(paper_org.c.paper_id == record_id))
+    if block_recrawl:
+        conn.execute(insert(tombstones).on_conflict_do_nothing(),
+                     [{"kind": kind, "key": key, "record_key": row["unique_key"]} for key in set(keys)])
+    if kind in ("papers", "patents"):
+        conn.execute(delete(research_link_overrides).where(
+            research_link_overrides.c.target_kind == kind, research_link_overrides.c.record_id == record_id))
+    conn.execute(delete(attachments).where(attachments.c.kind == kind, attachments.c.record_id == record_id))
+    conn.execute(delete(table).where(table.c.id == record_id))
 
 
 def list_tombstones(db, kind=None):

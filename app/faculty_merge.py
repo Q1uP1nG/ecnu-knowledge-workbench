@@ -8,7 +8,8 @@ from .faculty_identity import combine_memberships
 from .paper_faculty import RANK as PAPER_EVIDENCE_RANK, write_manual_link
 from .store import Conflict
 
-PATENT_EVIDENCE_RANK = {"manual": 5, "patent_unit": 4, "coauthor": 3, "co_inventors": 3, "topic_match": 2, "ipc_match": 1}
+PATENT_EVIDENCE_RANK = {"manual": 7, "profile_patent_number": 6, "profile_patent_title": 5, "ipc_peer": 1,
+                         "patent_unit": 4, "coauthor": 3, "co_inventors": 3, "topic_match": 2, "ipc_match": 1}
 
 
 def merge_research_links(conn, table, work_key, rank, keep, remove, dry_run):

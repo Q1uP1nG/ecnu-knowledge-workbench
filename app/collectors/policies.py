@@ -2031,8 +2031,8 @@ class PolicyCollector(NoticeCollector):
 
     def startup_articles(self):
         seen = set()
-        page_limit = (self.config.get("page_limit", 5) if self.options.get(self.cap_option)
-                      else self.config.get("full_page_limit", 10))
+        page_limit = self.options.get("policy_page_limit") or (
+            self.config.get("page_limit", 5) if self.options.get(self.cap_option) else self.config.get("full_page_limit", 10))
         try:
             for page in range(1, page_limit + 1):
                 request = {"page": page, "limit": 20, "categoryCode": "NoticeAnnouncement", "includeChildren": False,
@@ -2158,7 +2158,7 @@ class PolicyCollector(NoticeCollector):
     def collect_ssme_cloud(self, cfg, *, attempted=0):
         api_url = cfg["url"]
         page_size = int(cfg.get("page_size", 20))
-        max_pages = int(cfg.get("max_pages", 5))
+        max_pages = self.options.get("policy_page_limit") or int(cfg.get("max_pages", 5))
         from_year = self.config.get("collection_scope", {}).get("from_year")
         refresh_pages = int(self.config.get("page_limit", 5))
         known = None
@@ -2171,6 +2171,7 @@ class PolicyCollector(NoticeCollector):
         for area in areas:
             for cat in categories:
                 listing_type = "guidance" if cat == "政策法规" else "application"
+                seen_pages = set()
                 for page_num in range(1, max_pages + 1):
                     if cap and emitted >= cap:
                         self.ctx.partial = True
@@ -2198,6 +2199,12 @@ class PolicyCollector(NoticeCollector):
                     data_list = info["dataList"]
                     if not data_list:
                         break
+                    page_key = digest(data_list)
+                    if page_key in seen_pages:
+                        self.ctx.partial = True
+                        self.ctx.log("warning", f"企业服务云{area}·{cat}分页返回重复内容，已停止该栏目", api_url)
+                        break
+                    seen_pages.add(page_key)
                     # The feed is newest first. A mixed or undated page cannot prove the year boundary.
                     if from_year and all(isinstance(item, dict) and
                                          (year := policy_year(str(item.get("publishTime") or ""), "")) and year < from_year

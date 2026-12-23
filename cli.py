@@ -88,13 +88,14 @@ def parser():
     run.add_argument("--source", choices=tuple(COLLECTORS), required=True)
     run.add_argument("--mode", choices=("incremental", "full"), default="incremental")
     run.add_argument("--dry-run", action="store_true", help="联网试解析，使用临时数据库模拟启动时的表结构，不写业务记录")
+    run.add_argument("--policy-page-limit", type=int, help="扶持政策每个栏目本次最多扫描页数（1–100）")
     run.add_argument("--unlimited", action="store_true", help="移除采集抽样限制")
     run.add_argument("--unit-id", type=int, action="append", dest="unit_ids")
     for field in ("max_units", "max_teachers_per_unit", "max_papers", "publication_year", "max_news_pages", "max_news_items",
                   "max_notices", "max_policies", "max_patents", "skip_recent_days"):
         run.add_argument("--" + field.replace("_", "-"), type=int)
     run.add_argument("--from-updated-date")
-    run.add_argument("--from-date", help="Lens 专利公开日期起点（YYYY-MM-DD）")
+    run.add_argument("--from-date", help="专利公开日期起点（YYYY-MM-DD）")
     run.add_argument("--sync-strategy", choices=("publication", "updated"))
     run.add_argument("--sort-order", choices=("asc", "desc"))
     run.add_argument("--replay-cache", action="store_true", default=None, help="使用已有原始快照重解析")
@@ -103,7 +104,7 @@ def parser():
     run.add_argument("--supplement-only", action="store_true", default=None, help="师资仅补采已验证的院系独立官网")
     run.add_argument("--download-attachments", action=argparse.BooleanOptionalAction, default=None)
     batch = commands.add_parser("run-all", help="依次执行多个采集源的增量任务")
-    batch.add_argument("--scope", choices=("school", "all"), default="school")
+    batch.add_argument("--scope", choices=("school", "research", "all"), default="school")
     for field in ("skip_recent_days", "max_units", "max_teachers_per_unit", "max_papers", "publication_year"):
         batch.add_argument("--" + field.replace("_", "-"), type=int)
     batch.add_argument("--download-attachments", action=argparse.BooleanOptionalAction, default=None)
@@ -117,11 +118,19 @@ def parser():
 
 def run_all(manager, scope, overrides):
     selected = SCHOOL_SOURCES if scope == "school" else tuple(dict.fromkeys((*SCHOOL_SOURCES, *COLLECTORS)))
+    optional = {"ecnu_ops_patents", "ecnu_lens_scholar", "ecnu_lens_patents", "ecnu_library_patents"}
+    if scope == "research":
+        selected = ("ecnu_openalex_papers", "ecnu_crossref", "ecnu_kjc_transfer",
+                    "ecnu_library_patents", "ecnu_ops_patents", "ecnu_patent_pool")
     jobs = [(source, options_for(source, {key: value for key, value in overrides.items() if key in OPTIONS[source]}))
             for source in selected]
     results = []
     for source, options in jobs:
         try:
+            if source in optional and not manager.db.source(source)["enabled"]:
+                results.append(dict.fromkeys(STATUS_KEYS, 0) | {"source_id": source, "status": "skipped",
+                               "reason": "可选源未启用，仍可单独运行或回放"})
+                continue
             result = manager.execute(source, "incremental", overrides=options)
         except Conflict as exc:
             result = {"status": "conflict", "error": str(exc), "failed": 1}
@@ -132,9 +141,11 @@ def run_all(manager, scope, overrides):
             break
     totals = {key: sum(item[key] for item in results) for key in STATUS_KEYS}
     statuses = {item["status"] for item in results}
+    required_failed = any(item["source_id"] not in optional and
+                          (item["failed"] or item["status"] in {"failed", "conflict"}) for item in results)
     status = ("cancelled" if "cancelled" in statuses else
-              "failed" if totals["failed"] or statuses & {"failed", "conflict"} else
-              "partial" if "partial" in statuses else "succeeded")
+              "failed" if required_failed else
+              "partial" if totals["failed"] or statuses & {"partial", "failed", "conflict"} else "succeeded")
     if status == "cancelled":
         related = {key: {"status": "skipped", "reason": "批次已中止"}
                    for key in ("paper_faculty", "patent_faculty")}
@@ -254,6 +265,7 @@ def main():
     try:
         if args.command in {"import", "run", "enrich"} and args.dry_run:
             with db.preview_copy(require_existing=args.command == "enrich" or (args.command == "run" and bool(args.replay_cache))) as preview:
+                preview.input_root = db.path.parent
                 result = execute(preview)
         else:
             result = execute(db)
@@ -261,6 +273,8 @@ def main():
         db.engine.dispose()
     print(json.dumps(result, ensure_ascii=False, indent=2))
     status = result.get("status")
+    if args.command == "run-all" and status == "partial":
+        return 0  # Required failures are already classified as failed by run_all.
     return 130 if status == "cancelled" else 1 if result.get("failed") or status == "failed" else 0
 
 

@@ -9,11 +9,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, update
 
 from app.db import Database, digest, now, paper_faculty, paper_org, patent_faculty, records, snapshots, sources
+from app.cnki_evidence import APPOINTMENT, UNIT, identity_matcher, unit_evidence
 from app.enrich import teacher_works
 from app.faculty_identity import confirm_identity
 from app.main import create_app
 from app.faculty_merge import merge_faculty
-from app.paper_authors import UNIQUE_SCHOOL_NAME, author_name_updates
+from app.paper_authors import UNIQUE_SCHOOL_NAME, author_name_updates, name_key
 from app.paper_cnki import CNKI, CNKI_KEY, cnki_links
 from app.paper_faculty import OPENALEX, link_faculty_papers, related_records
 from app.patent_faculty import paper_evidence
@@ -23,6 +24,51 @@ from app.store import Entry, Unit, list_records, norm, platform_scholars, sync_u
 
 
 class PaperFacultyLinks(unittest.TestCase):
+    def test_cnki_alias_and_person_scoped_evidence(self):
+        self.assertEqual(unit_evidence("甲乙", "", "中国语言文学系", ["中文系"]), UNIT)
+        self.assertEqual(unit_evidence("甲乙", "", "物理学院", ["物理与电子科学学院"]), UNIT)
+        url = "https://faculty.ecnu.edu.cn/_s19/qwp/main.psp"
+        self.assertEqual(unit_evidence("齐卫平", url, "政治与国际关系学院", ["马克思主义学院"]), APPOINTMENT)
+        self.assertIsNone(unit_evidence("齐卫平", url + "2", "政治与国际关系学院", ["马克思主义学院"]))
+        self.assertIsNone(unit_evidence("其他", url, "政治与国际关系学院", ["马克思主义学院"]))
+        title = "区域经济发展与教育投入研究"
+        match = identity_matcher(dict.fromkeys([1, 2], ("", title + "测试学报", "")), {})
+        self.assertEqual(match("甲乙", {1, 2}, {1}, title, "测试学报", [], {}), (None, None))
+        self.assertEqual(match("甲乙", {1}, {1}, title, "另一学报", [], {}), (None, None))
+
+    def test_cnki_identity_evidence_and_multiline_export(self):
+        db, unit = self.school_fixture()
+        title = "基于光学理论的教学课程分析与实践"
+        with db.write() as conn:
+            conn.execute(sources.insert().values(id=CNKI, label="知网", cron=""))
+            def teacher(key, name, dept, works=""):
+                return upsert_entry(conn, None, Entry("faculty", key,
+                    {"姓名": name, "代表性成果": works}, "", org_id=unit[dept]), return_id=True)[1]
+            person = teacher("one", "王一", "测试物理学院", title + "[J]. 测试学报，2025")
+            teacher("two", "王一", "测试生物学院")
+            other = teacher("three", "赵三", "测试物理学院")
+            blocks = []
+            def paper(t, names, affiliation):
+                blocks.append(f"SrcDatabase-库:期刊\nTitle-题名:{t}\nAuthor-作者:{names}\nOrgan-单位:{affiliation}\n")
+                return upsert_entry(conn, CNKI, Entry("papers", CNKI_KEY + digest(name_key(t)),
+                    {"论文标题": t, "作者": names, "发表期刊/会议": "测试学报"}, ""), return_id=True)[1]
+            profile = paper(title, "刘四\n;王一", "华东师范大学;其他大学")
+            sole = paper("独著论文", "赵三", "华东师范大学测试物理学院光学系")
+            paper("同名论文", "王一", "华东师范大学测试物理学院光学系")
+            paper("混合单位", "赵三", "其他大学;华东师范大学测试物理学院光学系")
+            paper("多作者", "赵三;刘四", "华东师范大学测试物理学院光学系")
+            data = "".join(blocks)
+            conn.execute(snapshots.insert().values(source_id=CNKI, url="urn:test", request_key="test",
+                content_hash=digest(data), content_type="text/plain", http_status=200, fetched_at=now(),
+                last_seen_at=now(), content_gzip=gzip.compress(data.encode())))
+        self.assertEqual(link_faculty_papers(db)["added"], 2)
+        self.assertEqual(link_faculty_papers(db)["added"], 0)
+        with db.engine.connect() as conn:
+            self.assertEqual({(r.paper_id, r.faculty_id): r.evidence for r in conn.execute(select(paper_faculty))},
+                             {(profile, person): "cnki_profile", (sole, other): "cnki_alias"})
+            self.assertFalse(conn.execute(select(paper_org)).first())
+            self.assertFalse(cnki_links(conn, {}, {}, None, set(), {(profile, person), (sole, other)}))
+
     def school_fixture(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -129,7 +129,7 @@ export default {
       this.pickerQuery = "";
       const values = record ? clone(record.values) : {};
       if (kind === "policies") {
-        for (const field of ["申报状态", "待确认原因", "关键字段提取依据"]) delete values[field];
+        for (const field of ["申报状态", "待确认原因", "关键字段提取依据", "政策核对提示"]) delete values[field];
       }
       for (const section of this.schema[kind].sections) values[section.name] ||= [];
       this.draft = { values, review_status: record?.review_status || "pending", org_unit_id: record?.org_unit_id ?? newUnit ?? null,

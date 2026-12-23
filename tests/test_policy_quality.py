@@ -9,8 +9,9 @@ from sqlalchemy import select
 from app.collectors.policies import (cutoff, extract_fund_tags, extract_support_tags, policy_type,
                                     policy_validity, publisher, source_doc_name)
 from app.collectors.policies import PolicyCollector
-from app.db import Database, policy_keys, records
-from app.store import Conflict, Entry, delete_record, upsert_entry
+from app.attachments import Original
+from app.db import Database, attachments, policy_keys, records
+from app.store import Conflict, Entry, delete_record, list_records, upsert_entry
 
 
 class PolicyQuality(unittest.TestCase):
@@ -119,6 +120,32 @@ class PolicyDeduplication(unittest.TestCase):
     def count(self):
         with self.db.engine.connect() as conn:
             return len(conn.execute(select(records["policies"])).all())
+
+    def test_matching_official_files_require_consistent_terms(self):
+        urls = ["https://www.shpt.gov.cn/a.doc", "https://www.shpt.gov.cn/b.doc"]
+        values = {"政策名称": "创新项目申报", "政策摘要": "项目条件。" * 30, "发布部门": "上海市普陀区商务委员会",
+                  "支持对象": "（一）上海企业", "政策发布时间": "2025-03-03", "申报截止时间": "2025-03-17"}
+        first = "https://kjy.ecnu.edu.cn/a.htm"
+        _, original = self.save(Entry("policies", first, values, first))
+        with self.db.write() as conn:
+            for url in urls:
+                conn.execute(attachments.insert().values(kind="policies", record_id=original, identity=url,
+                             source_url=url, filename="申请表.doc", role="policy_attachment", fetch_status="downloaded"))
+        mirror = "https://www.shpt.gov.cn/b.htm"
+        files = tuple(Original("policy_attachment", url) for url in urls)
+        same = values | {"发布部门": "普陀区商务委员会", "支持对象": "(一)上海企业", "政策发布时间": "2025-03-04"}
+        # cloud_entries marks even the initial official-page import as a document update.
+        _, matched = self.save(Entry("policies", mirror, same, mirror, attachments=files,
+                                     policy_document_update=True, aliases=(mirror, "policy-cloud:fixture")))
+        self.assertEqual(matched, original)
+        self.save(Entry("policies", first, values, first, attachments=files))
+        self.assertEqual(list_records(self.db, "policies")["items"][0]["source_url"], mirror)
+        other = "https://kjy.ecnu.edu.cn/c.htm"
+        _, separate = self.save(Entry("policies", other, values | {"支持对象": "仅限高校"}, other, attachments=files))
+        self.assertNotEqual(separate, original)
+        listing = list_records(self.db, "policies", limit=1)
+        self.assertEqual(listing["total"], 2)
+        self.assertIn(f"#{original}", listing["items"][0]["values"]["政策核对提示"])
 
     def test_identical_cross_site_document_updates_one_record(self):
         first = self.entry("https://kjy.ecnu.edu.cn/first/page.htm")

@@ -7,9 +7,12 @@ from zoneinfo import ZoneInfo
 from ..db import digest
 from ..lens_credential import windows_saved_token
 from ..patent_documents import GRANT_ANNOUNCEMENT, PUBLICATION, patent_date, publication_document, publication_summary
-from ..patent_identity import application_parts, complete_cn_application_number, patent_key, patent_number_key
+from ..patent_identity import (application_parts, cn_grant_number, complete_cn_application_number,
+                               patent_key, patent_lookup_keys, patent_number_key)
 from ..store import Entry
 from .base import lens_cache_valid, BaseCollector, FetchError, clean
+from ..patent_text import patent_text
+from ..patent_inventors import clean_inventors
 from .transfer import person_names
 
 SOURCE_ID = "ecnu_lens_patents"
@@ -132,7 +135,7 @@ class LensPatentCollector(BaseCollector):
             completed_application = complete_cn_application_number(raw_application, application_date)
         raw_publication = published.get("doc_number") or patent.get("doc_number")
         publication = document_number(raw_publication, jurisdiction)
-        title = localized_text(biblio.get("invention_title"))
+        title = patent_text(localized_text(biblio.get("invention_title")))
         number = raw_application if raw_application.upper().startswith("ZL") else app or publication
         if not title or not number:
             raise ValueError("Lens 专利缺少标题或编号")
@@ -157,7 +160,7 @@ class LensPatentCollector(BaseCollector):
         for author in sorted(authors, key=lambda item: item.get("sequence") or 0):
             extracted = author.get("extracted_name") or {}
             people.append(extracted.get("value") or author.get("name"))
-        inventors = "、".join(person_names(*people))
+        inventors = clean_inventors("、".join(person_names(*people)))
         keywords = dict.fromkeys(
             clean(item.get("symbol")) for key in ("classifications_cpc", "classifications_ipcr", "classifications_ipc")
             for item in (biblio.get(key) or {}).get("classifications", []) if item.get("symbol")
@@ -168,10 +171,24 @@ class LensPatentCollector(BaseCollector):
         evidence = patent.get("date_published") or published.get("date") or ""
         granted = legal.get("grant_date") or (evidence if document_type in GRANTED else "")
         year = re.match(r"\d{4}", granted)
-        status = str(legal.get("patent_status") or "").upper()
+        status = str(legal.get("patent_status") or "").strip().upper()
         lens_id = str(patent.get("lens_id") or "").upper()
         url = f"https://www.lens.org/lens/patent/{lens_id}" if LENS_ID.fullmatch(lens_id) else ""
         aliases = tuple(patent_key("", value) for value in (app, app_ref, publication) if value)
+        grant_evidence = (document_type in (*GRANTED, "GRANTED") or patent_date(legal.get("grant_date"))
+                          or status in ("GRANTED", "PATENTED")
+                          or document and document["stage"] == GRANT_ANNOUNCEMENT)
+        # ACTIVE alone can describe a pending application. Keep explicit expiry handling.
+        state = STATUSES.get(status)
+        if state != "无效":
+            state = "授权" if grant_evidence and status in ("", "ACTIVE", "GRANTED", "PATENTED") else None
+        granted_cn = (state == "授权" and application_country == "CN" and jurisdiction in ("", "CN")
+                      and (not document or document["jurisdiction"] in ("", "CN")))
+        if granted_cn and application and (not raw_reference or reference and reference[1] == application[1]):
+            formatted = cn_grant_number(completed_application or raw_application, application_date)
+            if formatted and (not reference or not reference[2] or formatted.endswith("." + reference[2])):
+                number = formatted
+                aliases += patent_lookup_keys((patent_key("", number),))
         if document:
             aliases += (document["normalized_key"],)
         if url:
@@ -182,8 +199,8 @@ class LensPatentCollector(BaseCollector):
             "专利名称": title, "专利号": number, "专利类型": category,
             "申请号": completed_application or raw_application, "申请日": application_date, **publication_summary(documents),
             "技术领域关键词": "、".join(list(keywords)[:8]),
-            "技术摘要": localized_text(patent.get("abstract")), "授权年份": int(year[0]) if year else None,
-            "发明人": inventors, "法律状态": STATUSES.get(status) if status else ("授权" if document_type in GRANTED else None),
+            "技术摘要": patent_text(localized_text(patent.get("abstract"))), "授权年份": int(year[0]) if year else None,
+            "发明人": inventors, "法律状态": state,
         }, url, aliases=tuple(dict.fromkeys(aliases)), evidence_date=evidence, patent_documents=documents,
             patent_application_jurisdiction=application_country,
             patent_application_number_derived=completed_application is not None)

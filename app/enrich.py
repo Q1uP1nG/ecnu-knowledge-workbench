@@ -188,6 +188,8 @@ def teacher_works(conn, ids):
                  .order_by(links.c.faculty_id, table.c.id))
         if paper:
             query = query.where(links.c.evidence != UNIQUE_SCHOOL_NAME)
+        else:
+            query = query.where(~links.c.evidence.startswith("legacy:"))
         for fid, rid, values, evidence, evidence_date in conn.execute(query):
             title = values.get("论文标题" if paper else "专利名称")
             if not title:

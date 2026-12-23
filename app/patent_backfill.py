@@ -123,6 +123,8 @@ def apply_backfill(db):
                 if entry is None:
                     snapshot_errors.append(snapshot_info | {"reason": reason})
                     continue
+                if entry.values.get("法律状态") == "无效":
+                    continue
                 record_id, ambiguous, reason = match_snapshot(entry, source_id, rows, key_owners,
                                                               revoked_owners, titles_at_url)
                 if record_id is None:

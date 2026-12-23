@@ -3,6 +3,11 @@ import { cronLabel, readCron, weekdays, writeCron } from "../cron.js";
 import { clone, compare } from "./shared.js?v=workbench-modules";
 
 const sourceLabels = {
+  ecnu_crossref: "华东师大论文 · Crossref 摘要补全",
+  ecnu_ops_patents: "华东师大专利 · EPO OPS（待查队列）",
+  ecnu_patent_pool: "华东师大专利 · 合并线索与公告清单",
+  ecnu_library_patents: "华东师大图书馆 · 专利简报（待查队列）",
+  ecnu_verified_patents: "华东师大专利 · 公开文献核验",
   ecnu_faculty: "华东师大师资与院系",
   ecnu_openalex_papers: "华东师大论文 · OpenAlex",
   ecnu_science_park: "华东师大国家大学科技园",
@@ -62,6 +67,9 @@ export default {
       return Boolean(source.last_batch_at && source.latest_run?.finished_at === source.last_batch_at);
     },
     sourceSync(source) {
+      if (source.latest_run?.status === "failed") return "最近采集失败，请查看日志";
+      if (source.latest_run?.status === "partial") return "最近一次仅部分完成，请查看日志";
+      if (source.id === "ecnu_crossref" && source.cursor_json?.doi) return "已保存 DOI 进度，下一批继续";
       if (source.id === "ecnu_openalex_papers" && this.paperWindow(source)) {
         return this.cleanBatch(source) ? "本批已完成，整轮尚未结束" : "整轮尚未结束";
       }
@@ -217,11 +225,14 @@ export default {
         await this.startRun("shanghai_policies", "incremental", false, [], false, this.wechatLinks);
       }
     },
-    async startRun(id, mode = "incremental", unlimited = false, unitIDs = [], replay = false, wechatLinks = null) {
+    async startRun(id, mode = "incremental", unlimited = false, unitIDs = [], replay = false, wechatLinks = null, policyPages = null) {
       if (this.isRunning(id)) return;
       this.startingSources.push(id);
       try {
         const options = wechatLinks === null ? { mode, unlimited, unit_ids: unitIDs, replay_cache: replay } : { wechat_links: wechatLinks };
+        if (id === "shanghai_policies" && mode === "full" && policyPages != null && policyPages !== "") {
+          options.policy_page_limit = policyPages;
+        }
         const result = await api("sources/" + id + "/run", "POST", options);
         if (wechatLinks !== null) {
           this.wechatLinks = "";

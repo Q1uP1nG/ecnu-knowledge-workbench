@@ -146,11 +146,15 @@ class SourceForm(BaseModel):
 
 
 class RunForm(BaseModel):
+    policy_page_limit: int | None = Field(default=None, strict=True, ge=1, le=100)
     mode: str = "incremental"
     unlimited: bool = False
     unit_ids: list[int] = Field(default_factory=list)
     replay_cache: bool = False
     wechat_links: str | None = Field(default=None, max_length=WECHAT_PASTE_LIMIT)
+
+
+LinkReview = Literal["all", "ambiguous", "legacy", "unlinked"]
 
 
 class BulkTarget(BaseModel):
@@ -172,7 +176,7 @@ class BulkReviewForm(BaseModel):
     unit_id: int | None = None
     year_from: int | None = None
     year_to: int | None = None
-    link_review: Literal["all", "ambiguous"] = "all"
+    link_review: LinkReview = "all"
 
 
 class EnrichForm(BaseModel):
@@ -458,6 +462,9 @@ def create_app(db_path=None):
             raise NotFound("采集源不存在")
         if form.mode not in {"incremental", "full"}:
             raise ValueError("采集模式无效")
+        if form.policy_page_limit is not None and (source_id != "shanghai_policies" or form.mode != "full"
+                                                   or form.wechat_links is not None or form.replay_cache):
+            raise ValueError("仅扶持政策全量采集可设置栏目页数")
         if form.wechat_links is not None:
             if source_id != "shanghai_policies" or form.replay_cache or form.unit_ids or form.unlimited or form.mode != "incremental":
                 raise ValueError("微信链接须通过扶持政策的批量导入单独提交")
@@ -471,6 +478,8 @@ def create_app(db_path=None):
             reachable = set().union(*(descendants(nodes, unit_id, respect_enabled=True) for unit_id in form.unit_ids))
             if source_id != "ecnu_faculty" or not any(row["id"] in reachable and row["faculty_url"] for row in nodes):
                 raise ValueError("所选院系没有启用的教师目录")
+        if form.policy_page_limit is not None:
+            options["policy_page_limit"] = form.policy_page_limit
         if form.replay_cache:
             options["replay_cache"] = True
         return {"id": app.state.scheduler.enqueue(source_id, form.mode, overrides=options, unlimited=form.unlimited)}
@@ -524,7 +533,7 @@ def create_app(db_path=None):
                     unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all",
                     after_id: int | None = Query(None, gt=0), year_from: int | None = None,
                     year_to: int | None = None, sort: str = "updated_desc", related_kind: str | None = None,
-                    related_id: int | None = None, link_review: Literal["all", "ambiguous"] = "all"):
+                    related_id: int | None = None, link_review: LinkReview = "all"):
         ensure_kind(kind)
         if (related_kind is None) != (related_id is None):
             raise ValueError("同时提供关联来源类别和记录 ID")
@@ -714,7 +723,7 @@ def create_app(db_path=None):
     def export_xlsx(review: str | None = None, strict: bool = False, scope: str = "all", kind: str | None = None,
                     q: str = "", unit_scope: str = "all", profile_state: str = "all", core_problem_state: str = "all",
                     unit_id: int | None = None, year_from: int | None = None, year_to: int | None = None,
-                    link_review: Literal["all", "ambiguous"] = "all"):
+                    link_review: LinkReview = "all"):
         school = school_scope(scope)
         if kind is not None and kind not in EXCEL_NAMES:
             raise ValueError("无法识别 Excel 导出类别")

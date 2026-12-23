@@ -27,9 +27,14 @@ from .faculty_keyword_model import KeywordModel, KeywordProviderError, TIMEOUT, 
 from .research_refresh import refresh_links, refresh_status, request_refresh
 from .schema import SPECS
 from .store import Conflict, upsert_entry
+from .patent_text import patent_text, suspect_fields
 
 STATUS_KEYS = ("inserted", "updated", "skipped", "failed")
 OPTIONS = {
+    "ecnu_library_patents": {},
+    "ecnu_crossref": {"max_papers": (0, 200000)},
+    "ecnu_ops_patents": {"from_date": ()},
+    "ecnu_patent_pool": {},
     "ecnu_faculty": {"max_units": (0, 1000), "max_teachers_per_unit": (0, 10000),
                      "skip_recent_days": (0, 3650)},
     "ecnu_openalex_papers": {"max_papers": (0, 200000), "publication_year": (1600, 2200),
@@ -55,6 +60,10 @@ def options_for(source_id, raw, *, scoped=False):
             result[key] = list(dict.fromkeys(value))
         elif key == "replay_cache" and scoped:
             result[key] = bool(value)
+        elif key == "policy_page_limit" and scoped and source_id == "shanghai_policies":
+            if type(value) is not int or not 1 <= value <= 100:
+                raise ValueError("政策采集每个栏目页数须为 1–100 的整数")
+            result[key] = value
         elif key == "download_cached_attachments" and scoped and source_id == "shanghai_policies":
             if type(value) is not bool:
                 raise ValueError("快照附件补下载需要选择开启或关闭")
@@ -88,6 +97,8 @@ def options_for(source_id, raw, *, scoped=False):
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{key} 需要填写 {low}–{high} 的整数")
             result[key] = value
+    if "policy_page_limit" in result and (result.get("replay_cache") or "wechat_links" in result):
+        raise ValueError("快照重解析和微信采集不支持设置页数")
     if result.get("download_cached_attachments") and not result.get("replay_cache"):
         raise ValueError("补下载快照附件须同时开启快照重解析")
     if "wechat_links" in result and result.get("replay_cache"):
@@ -191,7 +202,20 @@ class RunContext:
     def emit(self, entry):
         if self.stop.is_set():
             raise Cancelled("工作台正在关闭")
-        if self.enricher is not None:
+        inactive = entry.kind == "patents" and entry.values.get("法律状态") == "无效"
+        if (entry.kind == "patents" and entry.values.get("法律状态") != "授权"
+                and (not inactive or self.dry_run or self.options.get("replay_cache"))):
+            self.count("skipped")
+            return "skipped"
+        if entry.kind == "patents" and not inactive:
+            bad = suspect_fields({k: patent_text(v) for k, v in entry.values.items()})
+            if bad:
+                self.log("warning", f"专利 {entry.values.get('专利号')} 疑似缺字、乱码或图片占位，"
+                         f"跳过新记录或保留已有字段（{'、'.join(sorted(bad))}），请复核", entry.url)
+                if self.dry_run:
+                    self.count("skipped")
+                    return "skipped"
+        if self.enricher is not None and not inactive:
             additions = self.enricher.enrich(entry.kind, dict(entry.values), entry.url)
             entry = replace(entry, values=entry.values | {name: value for name, value in additions.items()
                                                         if entry.values.get(name) is None and
@@ -204,7 +228,8 @@ class RunContext:
         prior_faculty = {} if entry.faculty_research_source and not self.options.get("replay_cache") else None
         with self.db.write() as conn:
             self.active(conn)
-            result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True, prior_faculty=prior_faculty)
+            result, record_id = upsert_entry(conn, self.source_id, entry, return_id=True, prior_faculty=prior_faculty,
+                                             live_collection=not self.options.get("replay_cache"))
             if record_id and (entry.attachments or prior_faculty is not None):
                 table = records[entry.kind]
                 created_at = conn.scalar(select(table.c.created_at).where(table.c.id == record_id))

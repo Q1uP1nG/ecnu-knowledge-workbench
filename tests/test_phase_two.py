@@ -50,6 +50,18 @@ class PhaseTwo(unittest.TestCase):
     def api(self, method, path, **kwargs):
         return self.client.request(method, "/api/" + path, **kwargs)
 
+    def test_policy_page_limit_is_scoped_to_one_full_run(self):
+        endpoint = "sources/shanghai_policies/run"
+        with patch.object(self.app.state.scheduler, "enqueue", return_value=17) as enqueue:
+            for body in ({"mode": "full", "policy_page_limit": 101}, {"policy_page_limit": 5},
+                         {"mode": "full", "policy_page_limit": 5, "replay_cache": True}):
+                self.assertEqual(self.api("POST", endpoint, json=body).status_code, 422)
+            enqueue.assert_not_called()
+            response = self.api("POST", endpoint, json={"mode": "full", "policy_page_limit": 20})
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(enqueue.call_args.kwargs["overrides"], {"policy_page_limit": 20})
+        self.assertNotIn("policy_page_limit", self.db.source("shanghai_policies")["options"])
+
     def test_wechat_batch_uses_verified_public_html_even_when_browser_times_out(self):
         urls = [f"https://mp.weixin.qq.com/s/article-{i}" for i in range(5)]
 
@@ -607,7 +619,8 @@ class PhaseTwo(unittest.TestCase):
             self.assertEqual(sheet.max_row, 2)
             self.assertEqual(sheet["K2"].hyperlink.target, url)
             files = json.loads(archive.read("manifest.json"))["原件"]
-            self.assertEqual({x["编号"] for x in files}, {sheet["Y2"].value})
+            code_column = [cell.value for cell in sheet[1]].index("记录编号") + 1
+            self.assertEqual({x["编号"] for x in files}, {sheet.cell(2, code_column).value})
             self.assertEqual({x["来源"] for x in files}, {cloud, url})
 
     def test_policy_bundle_links_each_same_title_record_to_its_own_files(self):

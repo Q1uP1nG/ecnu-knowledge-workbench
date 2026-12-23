@@ -785,6 +785,57 @@ class FullLibrary(unittest.TestCase):
             pending = list(csv.DictReader(StringIO(school_coverage_csv(conn, "pending").decode("utf-8-sig"))))[1]
             self.assertEqual((pending["本节点专利条数"], pending["本节点学院项目条数"]), ("1", "0"))
 
+    def test_transfer_classifies_each_work_before_writing_patents(self):
+        collector = self.collector(TransferCollector, TRANSFER)
+        rows = [
+            ("教学软件V1.0", "", ""), ("教学全息影像系统", "", ""),
+            ("程序", "软件著作权", "202411294693.X"), ("教学系统", "发明专利", "202010263257.1"),
+            ("教学系统", "发明专利", "202010263257.1"), ("教学系统", "发明专利", "202411294693.X"),
+        ]
+        body = "".join(f"<tr><td>{name}</td><td>{kind}</td><td>{num}</td></tr>"
+                       for name, kind, num in rows)
+        html = ('<meta charset="utf-8"><h1 class="arti-title">专利转让公示</h1>'
+                '<div class="wp_articlecontent"><table><tr><th>成果名称</th><th>成果类型</th>'
+                '<th>申请号</th></tr>' + body + '</table></div>')
+        project, = collector.entries("https://kjc.ecnu.edu.cn/x/page.htm", html.encode(), "")
+        self.assertIn("教学全息影像系统", project.values["项目简介"])
+        self.assertIn("教学系统", project.values["项目简介"])
+        grant = html.replace("202010263257.1", "ZL202010263257.1").replace("申请号", "专利号")
+        _, item = collector.entries("https://kjc.ecnu.edu.cn/x/page.htm", grant.encode(), "")
+        self.assertEqual(item.values["法律状态"], "授权")
+        with self.db.write() as conn:
+            self.assertEqual(upsert_entry(conn, TRANSFER, item), "inserted")
+            self.assertEqual(upsert_entry(conn, TRANSFER, item), "skipped")
+
+    def test_transfer_inline_application_is_not_a_grant(self):
+        collector = self.collector(TransferCollector, TRANSFER)
+        html = """<meta charset="utf-8"><h1 class="arti-title">成果转化现金奖励信息公示</h1>
+        <div class="wp_articlecontent"><p>1、精密检测系统（<span>202010263257.1</span>），发明专利。</p>
+        <p>转化方式：专利普通实施许可</p></div>"""
+        self.assertFalse(list(collector.entries("https://kjc.ecnu.edu.cn/a/page.htm", html.encode(), "")))
+        named = html.replace("</div>", "<p>技术合同项目名称：检测系统许可</p></div>")
+        item, = collector.entries("https://kjc.ecnu.edu.cn/a/page.htm", named.encode(), "")
+        self.assertEqual(item.kind, "projects")
+        self.assertEqual(item.values["项目名称"], "检测系统许可")
+        self.assertIn("202010263257.1", item.values["项目简介"])
+        for name, expected in [("设备（美国 19/527,061）", "US19/527,061"),
+                               ("装置（欧洲 24876390.6）", "EP24876390.6")]:
+            self.assertEqual(collector.patent_identifiers({"name": name})[1]["申请号"], expected)
+
+    def test_transfer_does_not_replace_granted_record_with_notice(self):
+        with self.db.write() as conn:
+            key = "patent:202010263257.1"
+            original = Entry("patents", key, {"专利名称": "原题", "专利号": "ZL202010263257.1",
+                             "法律状态": "授权"}, "https://example.org/grant")
+            upsert_entry(conn, None, original)
+            notice = Entry("patents", key, {"专利名称": "简称", "申请号": "202010263257.1"},
+                           "https://example.org/notice")
+            upsert_entry(conn, TRANSFER, notice)
+            row = conn.execute(select(records["patents"])).mappings().one()
+            self.assertEqual(row["source_url"], original.url)
+            self.assertEqual(row["values"]["专利名称"], "原题")
+            self.assertEqual(row["values"]["申请号"], "202010263257.1")
+
     def test_transfer_table_and_public_number_deduplicate(self):
         sync_units(self.db, [Unit("school", "测试大学", "学校"),
                              Unit("school-dept", "测试学院", "学院", "school")])
@@ -798,10 +849,11 @@ class FullLibrary(unittest.TestCase):
         self.assertEqual(patent.values["专利类型"], "发明专利")
         self.assertEqual([a.filename for a in patent.attachments][1:], ["公示附件.pdf"])
         modified = TRANSFER_PAGE.replace("ZL202410000001.2", "202410000001.2").replace("2026-06-12", "2026-06-10")
-        second = list(c.entries(root + "/second/page.htm", modified.encode(), ""))[1]
+        other_project, = c.entries(root + "/second/page.htm", modified.encode(), "")
+        self.assertEqual(other_project.kind, "projects")
         with self.db.write() as conn:
             self.assertEqual(upsert_entry(conn, TRANSFER, patent), "inserted")
-            self.assertEqual(upsert_entry(conn, TRANSFER, second), "skipped")
+            self.assertEqual(upsert_entry(conn, TRANSFER, patent), "skipped")
             self.assertEqual(upsert_entry(conn, TRANSFER, project), "inserted")
             self.assertEqual(upsert_entry(conn, TRANSFER, project), "skipped")
             self.assertEqual(conn.scalar(select(records["patents"].c.record_code)), "P001")

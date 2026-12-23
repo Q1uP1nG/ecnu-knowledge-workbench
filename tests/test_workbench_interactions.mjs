@@ -656,6 +656,19 @@ test("namesake review survives the route and stays in filtered and explicit batc
   assert.equal(readRoute("#library?kind=papers&link_review=invalid").linkReview, "all");
 });
 
+test("patent review scopes survive routing and display the original evidence", () => {
+  for (const [scope, label] of [["legacy", "含历史待核关联"], ["unlinked", "未关联教师"]]) {
+    const state = makeWorkbench("patents");
+    Object.assign(state, readRoute("#library?kind=patents&link_review=" + scope));
+    state.appliedFilter = state.libraryFilters();
+    assert.equal(readRoute(state.libraryAddress()).linkReview, scope);
+    assert(state.filterSummary.includes(label));
+    assert.equal(state.captureBulkIntent("approved").scope.link_review, scope);
+    assert.equal(readRoute("#library?kind=papers&link_review=" + scope).linkReview, "all");
+    assert.equal(state.relationEvidence("legacy:patent_unit"), "历史待核 · 原依据为专利同院系唯一姓名");
+  }
+});
+
 test("direct pagination clamps bounds, updates history, and discards invalid input", async () => {
   const state = makeWorkbench();
   state.records = { items: [], total: 43 };
@@ -683,6 +696,20 @@ test("school progress links open the matching library filters", async () => {
     "#library?kind=papers&core_problem_state=filled", "#library?kind=papers&core_problem_state=pending",
     "#library?kind=papers&core_problem_state=no_abstract",
   ]);
+});
+
+test("policy full run passes a temporary page limit only when set", async () => {
+  const state = makeWorkbench("policies");
+  const requests = [];
+  state.openRun = async () => {};
+  globalThis.fetch = async (url, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ id: 17 });
+  };
+  await state.startRun("shanghai_policies", "full", false, [], false, null, 20);
+  await state.startRun("shanghai_policies", "full");
+  assert.equal(requests[0].policy_page_limit, 20);
+  assert.equal("policy_page_limit" in requests[1], false);
 });
 
 test("wechat link import submits a batch once and retains the paste if the request fails", async () => {

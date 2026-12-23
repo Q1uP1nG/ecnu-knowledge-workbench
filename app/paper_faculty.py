@@ -18,6 +18,7 @@ from .db import (attachments, now, org, paper_authorship_evidence, paper_authors
                  tombstones)
 from .errors import NotFound
 from .faculty_identity import canonical_faculty, faculty_groups
+from .cnki_evidence import APPOINTMENT, IDENTITY_ONLY, PROFILE, UNIT
 from .paper_authors import AUTHOR_FIELDS, MANUAL_EVIDENCE, UNIQUE_SCHOOL_NAME, author_name_updates
 from .paper_cnki import CNKI, CNKI_KEY, cnki_links, cnki_originals
 from .paper_text import paper_text_changes
@@ -28,7 +29,8 @@ OPENALEX = "ecnu_openalex_papers"
 ECNU = re.compile(r"east\s+china\s+normal\s+university|华东师范大学|\becnu\b", re.I)
 EMAIL = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", re.I)
 ORCID = re.compile(r"\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b", re.I)
-RANK = {MANUAL_EVIDENCE: 6, "orcid": 5, "email": 5, "profile_doi": 4, "author_id": 3,
+RANK = {PROFILE: 3, UNIT: 2, APPOINTMENT: 2,
+        MANUAL_EVIDENCE: 6, "orcid": 5, "email": 5, "profile_doi": 4, "author_id": 3,
         "profile_title": 3, "name_unit": 2, "cnki_unit": 2, "cnki_coauthors": 1, UNIQUE_SCHOOL_NAME: 0}
 LINK_TABLES = {"papers": (paper_faculty, "paper_id"), "patents": (patent_faculty, "patent_id")}
 
@@ -325,7 +327,7 @@ def build_links(conn, db, education, education_papers, unit_names, excluded=(), 
                               source_id=author.source_id, author_ref=author.ref, evidence=evidence)
     verified = {(link["paper_id"], link["faculty_id"]): link for link in links.values()
                 if link["evidence"] != UNIQUE_SCHOOL_NAME}
-    cnki = cnki_links(conn, verified, groups, education, education_papers)
+    cnki = cnki_links(conn, verified, groups, education, education_papers, excluded)
     cnki_people = {(paper_id, canonical_faculty(groups, faculty_id)) for paper_id, faculty_id in cnki}
     fallback = {(link["paper_id"], link["faculty_id"]): link for key, link in links.items()
                 if link["evidence"] == UNIQUE_SCHOOL_NAME and key not in cnki_people}
@@ -645,7 +647,8 @@ def link_faculty_papers(db, *, dry_run=False):
         report, writes = plan_faculty_links(conn, paper_faculty, "paper_id", desired, dry_run)
         verified = {key: row for key, row in automatic.items() if row["evidence"] != UNIQUE_SCHOOL_NAME}
         report["affiliations"], affiliation_writes = plan_paper_affiliations(
-            conn, verified, education[0] if education else None, education_papers)
+            conn, {k: v for k, v in verified.items() if v["evidence"] not in IDENTITY_ONLY},
+            education[0] if education else None, education_papers)
         report["author_names"], author_writes = plan_paper_author_names(conn, verified, saved_authors, source_authors)
         cnki = [(paper, faculty) for (paper, faculty), row in verified.items() if row["source_id"] == CNKI]
         report["cnki"] = {"links": len(cnki), "papers": len({paper for paper, _ in cnki}),
