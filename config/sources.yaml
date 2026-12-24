@@ -4,7 +4,7 @@ attachments:
   private_dns_hosts: [ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, sheitc.sh.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, ssme.sh.gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, yeeol.com, dhu.edu.cn]
   source_hosts:
     ecnu_kjc_transfer: [ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, sh-italent.com, shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, mmbiz.qpic.cn, site.maybe88.com, cmpmatch-files.oss-cn-beijing.aliyuncs.com]
+    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, dipa.cn, cnmaker.org.cn, tiaozhanbei.net, sjtu.edu.cn, sh-italent.com, shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, mmbiz.qpic.cn, site.maybe88.com, zwzx.odb.sh.cn, cmpmatch-files.oss-cn-beijing.aliyuncs.com]
   park_hosts: [kjy.ecnu.edu.cn, ecnu.edu.cn]
   paper_hosts: [arxiv.org, nih.gov, europepmc.org, hal.science, biorxiv.org, medrxiv.org, nature.com, springer.com, springernature.com, wiley.com, mdpi.com, frontiersin.org, plos.org, openreview.net, acm.org, ieee.org, science.org, sciencedirect.com, elsevier.com, taylorandfrancis.com, tandfonline.com, oup.com, cambridge.org, iop.org, ecnu.edu.cn, osf.io, zenodo.org, doi.org]
 http:
@@ -26,7 +26,7 @@ http:
     ecnu_lens_scholar: [api.lens.org]
     ecnu_science_park: [kjy.ecnu.edu.cn, ecnu.edu.cn]
     ecnu_kjc_transfer: [kjc.ecnu.edu.cn, ecnu.edu.cn]
-    shanghai_policies: [shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, site.maybe88.com]
+    shanghai_policies: [shqyfw.h5yunban.cn, shpolicy.ssme.sh.gov.cn, ssme.sh.gov.cn, yeeol.com, cqc.yeeol.com, jw.dhu.edu.cn, dhu.edu.cn, kjy.ecnu.edu.cn, kjc.ecnu.edu.cn, ecnu.edu.cn, stcsm.sh.gov.cn, shpt.gov.cn, rsj.sh.gov.cn, shanghai.gov.cn, sh.gov.cn, gov.cn, www.dipa.cn, dipa.cn, www.cnmaker.org.cn, cnmaker.org.cn, gaoxiao.tiaozhanbei.net, tiaozhanbei.net, chuangt.sjtu.edu.cn, www.sh-italent.com, fwh.shnu.edu.cn, www.startup-sh.cn, content.westartglobal.com, mp.weixin.qq.com, site.maybe88.com]
 sources:
   ecnu_crossref:
     label: 华东师大论文 · Crossref 摘要补全
@@ -567,7 +567,59 @@ sources:
       https://wzq.ecnu.edu.cn/_upload/article/files/b1/94/2bb0c2164026853ec335228aae00/2cf8ec25-4765-48d9-94b0-2efe767fada7.pdf:
         url: https://kjy.ecnu.edu.cn/_upload/article/files/b1/94/2bb0c2164026853ec335228aae00/2cf8ec25-4765-48d9-94b0-2efe767fada7.pdf
         sha256: c2b918fcd18afb413f9bdb0a440c264836d22e69265eb841c5aa42bc375ce174
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706Fxapmg.pdf?attname=%E5%85%AC%E5%85%B1%E6%9C%8D%E5%8A%A1%E5%B9%B3%E5%8F%B0%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E7%BB%86%E5%88%99.pdf:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/1.公共服务平台项目申报细则.pdf
+        sha256: dce3df4c5d52281c93f0384ecad29d133599bcf1881b51a0a055f445f72c01e9
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706cspIMT.doc?attname=%E5%85%AC%E5%85%B1%E6%9C%8D%E5%8A%A1%E5%B9%B3%E5%8F%B0%E9%A1%B9%E7%9B%AE%E7%94%B3%E8%AF%B7%E8%A1%A8.doc:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/1.公共服务平台项目申请表.doc
+        sha256: 53dd7871cac939ebb4082a414d3fa5cecb3855aab39e152ea2b749c598244371
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706dkIWIG.pdf?attname=%E4%BA%A7%E4%B8%9A%E7%A9%BA%E9%97%B4%E8%BD%BD%E4%BD%93%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E7%BB%86%E5%88%99.pdf:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/2.产业空间载体项目申报细则.pdf
+        sha256: 1e6aacea5228a23b07250063a77fb62eae47cce05c99856aabf1d9904061e83e
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706AKGgwf.doc?attname=%E4%BA%A7%E4%B8%9A%E7%A9%BA%E9%97%B4%E8%BD%BD%E4%BD%93%E9%A1%B9%E7%9B%AE%E7%94%B3%E8%AF%B7%E8%A1%A8.doc:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/2.产业空间载体项目申请表.doc
+        sha256: 761899526833a791ae04247cae5ef877923bae5785f187998b220c00fa8f02ee
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706hDsKlw.pdf?attname=%E9%AB%98%E8%A7%84%E6%A0%BC%E5%93%81%E7%89%8C%E6%B4%BB%E5%8A%A8%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E7%BB%86%E5%88%99.pdf:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/3.高规格品牌活动项目申报细则.pdf
+        sha256: 70e16b3c6c43deea20302d3ad7d9b1ec4fe36d7b1467f7ea51b2eaa029ad68f6
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706PoTzmp.doc?attname=%E9%AB%98%E8%A7%84%E6%A0%BC%E5%93%81%E7%89%8C%E6%B4%BB%E5%8A%A8%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E8%A1%A8.doc:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/3.高规格品牌活动项目申报表.doc
+        sha256: db8bc87fe61b855ae78cd30b7c5f620b9928a6762597ca6993d425bafd066e6f
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706DvBSIT.pdf?attname=%E4%BC%98%E8%B4%A8%E5%86%85%E5%AE%B9%E5%88%9B%E4%BD%9C%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E7%BB%86%E5%88%99.pdf:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/4.优质内容创作项目申报细则.pdf
+        sha256: a1328da7dae81491e53664163a8a08b33f384f64770af49dea0a20a28eb8a274
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706EOzAMP.doc?attname=%E4%BC%98%E8%B4%A8%E5%86%85%E5%AE%B9%E5%88%9B%E4%BD%9C%E9%A1%B9%E7%9B%AE%E7%94%B3%E8%AF%B7%E8%A1%A8.doc:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/4.优质内容创作项目申请表.doc
+        sha256: f32fb5a5b7a2131f73ef55f16f161e9ba13842653a468424b6dfb0c8576da9fd
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706rqxFvu.pdf?attname=%E4%BC%98%E8%B4%A8%E5%86%85%E5%AE%B9%E5%87%BA%E6%B5%B7%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E7%BB%86%E5%88%99.pdf:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/5.优质内容出海项目申报细则.pdf
+        sha256: 2c8e409b62e7ab0cb02e9095106c5b69524d9672d7241a44c16839376fdcee40
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919012706JoVluP.doc?attname=%E4%BC%98%E8%B4%A8%E5%86%85%E5%AE%B9%E5%87%BA%E6%B5%B7%E9%A1%B9%E7%9B%AE%E7%94%B3%E8%AF%B7%E8%A1%A8.doc:
+        url: http://zwzx.odb.sh.cn/eastdayedu/qq/5.优质内容出海项目申请表.doc
+        sha256: d40e694953b40c7984ebbfe4d9c31d28c5676372681a9bf6e82d4fcd55eaeea3
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260714040854YxFvpq.doc?attname=%E6%9D%90%E6%96%99%E6%8F%90%E4%BA%A4%E8%AF%B4%E6%98%8E.doc:
+        url: https://nyncw.sh.gov.cn/cmsres/87/87535baebb5b41bfb1190a6187061682/23a6b7f9fcccc2e0829252e61c141f6b.doc
+        sha256: c66bf2dc95bd6ef95c0d969136ddba5404d48736c983bb5c302778701c3cd328
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260714040854MBviIn.doc?attname=%E5%8F%82%E8%B5%9B%E6%89%BF%E8%AF%BA%E4%B9%A6.doc:
+        url: https://nyncw.sh.gov.cn/cmsres/c3/c3666aedd5b64558978bddc54f95a310/b51850693191537c6bbe55709f38b610.doc
+        sha256: 65829fde0a8b30bd166ed4c1183b1c66ac74acff3043425c6f74fb2249078969
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260714040854XxeVwW.doc?attname=%E7%94%B3%E6%8A%A5%E6%9D%90%E6%96%99%E7%9B%AE%E5%BD%95.doc:
+        url: https://nyncw.sh.gov.cn/cmsres/3d/3d29116add0d4a6fbf22a187d0d6c755/d690b997ddc2c9fbef1f2042c06f8718.doc
+        sha256: 7a1e013ffe3391b29ee94764e1e5f2f39fcc2c48b419aef0206baa5df6c89ecc
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260530005711dzAnUp.doc?attname=%E9%99%84%E4%BB%B61%E4%B9%A1%E6%9D%91%E4%BA%A7%E4%B8%9A%E6%8C%AF%E5%85%B4%E5%B8%A6%E5%A4%B4%E4%BA%BA%E5%9F%B9%E8%82%B2%E2%80%9C%E5%A4%B4%E9%9B%81%E2%80%9D%E9%A1%B9%E7%9B%AE%E4%BA%BA%E5%91%98%E7%94%B3%E8%AF%B7%E8%A1%A8.doc:
+        url: https://nyncw.sh.gov.cn/cmsres/67/67021947dcd3483093ec3f70ad9061fe/ad666d7720359d2e18a7231ba96b8973.doc
+        sha256: 5cbde4779613134fb014bf5d2dc7ac7bd2557a93afcba3f56aa6b0215468012e
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260530005711qjMIdM.doc?attname=%E9%99%84%E4%BB%B62%E6%9C%AC%E5%B8%82%E5%90%84%E6%B6%89%E5%86%9C%E5%8C%BA%E2%80%9C%E5%A4%B4%E9%9B%81%E2%80%9D%E5%9F%B9%E8%82%B2%E5%AF%B9%E8%B1%A1%E7%94%B3%E6%8A%A5%E5%8F%97%E7%90%86%E8%81%94%E7%B3%BB%E8%A1%A8.doc:
+        url: https://nyncw.sh.gov.cn/cmsres/d6/d62be4e0c0e24c14812fbe8c351b509f/f72cf4c8bb40197076206ece05da9325.doc
+        sha256: 2a301bd22a2836010d5464d22a974815ff5d0f0288df842235b8de3f538945a1
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260521003933acwzwG.pdf?attname=%E4%B8%8A%E6%B5%B7%E5%B8%82%E7%A7%91%E5%AD%A6%E6%8A%80%E6%9C%AF%E5%A7%94%E5%91%98%E4%BC%9A%E5%85%B3%E4%BA%8E%E5%8F%91%E5%B8%832026%E5%B9%B4%E5%BA%A6%E2%80%9C%E5%88%9B%E6%96%B0%E7%94%9F%E6%80%81%E5%BB%BA%E8%AE%BE%E8%AE%A1%E5%88%92%E2%80%9D%E6%B8%AF%E6%BE%B3%E5%8F%B0%E7%A7%91%E6%8A%80%E5%90%88%E4%BD%9C%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E6%8C%87%E5%8D%97%E7%9A%84%E9%80%9A%E7%9F%A5.pdf:
+        url: https://stcsm.sh.gov.cn/cmsres/a8/a8dd69b700264e458a9509a276964c4b/ad3e8a765bb14a0393089c0f0f3536cc.pdf
+        sha256: e09ab62b6dfd059fc146a0852c4234f8f30c0afa3b81fc9e9cd5787258bce049
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260511005207QsuHdL.pdf?attname=%E4%B8%8A%E6%B5%B7%E5%B8%82%E7%A7%91%E5%AD%A6%E6%8A%80%E6%9C%AF%E5%A7%94%E5%91%98%E4%BC%9A%E5%85%B3%E4%BA%8E%E5%8F%91%E5%B8%832026%E5%B9%B4%E5%BA%A6%E5%88%9B%E6%96%B0%E7%94%9F%E6%80%81%E8%AE%A1%E5%88%92%E2%80%9C%E5%9B%BD%E9%99%85%E7%A7%91%E6%8A%80%E5%90%88%E4%BD%9C%E2%80%9D%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E6%8C%87%E5%8D%97%E7%9A%84%E9%80%9A%E7%9F%A5.pdf:
+        url: https://stcsm.sh.gov.cn/cmsres/e5/e51ce39f7a61411eb8ca941d27a2ab38/3a0f0c759c846107866e60f13ab96ec0.pdf
+        sha256: 2adcb698a4122729bfe018a8e194812d1757c79995dfacb42f7bad7caa527442
     ssme_cloud:
+      calendar_url: https://shqyfw.h5yunban.cn/qyfwyl-v2/cgi-bin/common-api/activity-policy-info/list
       enabled: true
       url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc
       # Same notices on the issuing authority's website when the feed links to WeChat or a moved page.
@@ -584,6 +636,9 @@ sources:
       detail_url: https://cqc-admin.yeeol.com/api/News/newsDetail
       author_group: "861,862"
     startup_sh: true
+    # 上海市企业服务云月历中已核实的公开赛事主页
+    direct_urls:
+      - {url: "https://sopc.xy-nova.com/", render_js: true}
     leye_putuo_articles: []
     listings:
       # 乐业普陀常设办事指南，2016 是站点目录名。

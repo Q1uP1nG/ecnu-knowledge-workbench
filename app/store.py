@@ -212,7 +212,13 @@ def record_view(kind, row, *, as_of=None, db=None, conn=None):
             collection_status = str(values.get("状态") or "").split(" · ")
             status = "已截止" if OFFICIAL_REGISTRATION_CLOSED in collection_status else "待确认"
             if status == "待确认":
-                if "OCR申报日期冲突" in collection_status:
+                if "预测" in collection_status:
+                    reason = "月历预测时间仅供参考，待发布正式通知"
+                elif "全年申报" in collection_status:
+                    reason = "全年分批受理，待确认具体批次日期"
+                elif "益企活动" in collection_status:
+                    reason = "月历未注明报名截止日，活动日期不作为报名截止日"
+                elif "OCR申报日期冲突" in collection_status:
                     reason = "OCR 识别出多个不同的申报截止日，需核对原文"
                 elif missing or re.search(r"见原发布页附件|（(?:二维码|小程序)）", values.get("政策附件") or ""):
                     reason = "附件或附件入口待核对，尚未确认截止日"

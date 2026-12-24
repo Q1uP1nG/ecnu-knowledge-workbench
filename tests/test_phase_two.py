@@ -660,7 +660,8 @@ class PhaseTwo(unittest.TestCase):
                 matches = [item for item in manifest["原件"] if item["编号"] == number.value]
                 file, = [item for item in matches if item["包内"]]
                 self.assertIn(f"/{number.value}/", file["包内"])
-                self.assertEqual(file["文件名"], filename)
+                self.assertEqual(file["文件名"], Path(file["包内"]).name)
+                self.assertIn(file["文件名"], row[11].value)
                 self.assertLess(len(file["包内"].encode("utf-8")), 260)
                 self.assertTrue(file["包内"].endswith(".pdf"))
                 self.assertIn(f"%版{version}".encode(), archive.read(file["包内"]))
@@ -704,6 +705,7 @@ class PhaseTwo(unittest.TestCase):
             self.assertEqual(first["包内"], second["包内"])
             self.assertEqual(Path(first["包内"]).name, "申报指南.pdf")
             self.assertEqual(Path(distinct["包内"]).name, "申报指南 (2).pdf")
+            self.assertEqual(distinct["文件名"], "申报指南 (2).pdf")
             self.assertEqual(bundle.read(distinct["包内"]), other)
             self.assertEqual(Path(other_record["包内"]).name, "申报指南.pdf")
             self.assertNotEqual(first["包内"], distinct["包内"])
@@ -812,6 +814,14 @@ class PhaseTwo(unittest.TestCase):
         self.assertEqual(result["政策附件"], "1. 1.pdf\n2. 2026.03.指南.pdf\n3. 申请表.docx\n4. 2026年申报表.doc")
         self.assertEqual(result["来源"], "通知.html")
 
+    def test_policy_delivery_names_strip_encoded_line_breaks_and_trailing_spaces(self):
+        url = "https://www.shanghai.gov.cn/notice.html"
+        files = [dict(id=i, role=role, source_url=url if i == 1 else url + "/form",
+                      filename=name, fetch_status="downloaded", mime_type=None, sha256=None)
+                 for i, role, name in [(1, "page_html", "通知 .html"), (2, "policy_attachment", "申请%0D%0A表 .doc")]]
+        values = policy_excel_values({}, url, files, ({}, {}))
+        self.assertEqual((values["来源"], values["政策附件"]), ("通知.html", "申请表.doc"))
+
     def test_policy_round_trip_skips_only_exact_matches_with_duplicate_titles(self):
         with self.db.write() as conn:
             for i in (1, 2):
@@ -887,9 +897,9 @@ class PhaseTwo(unittest.TestCase):
             sheet = workbook["扶持政策知识库"]
             self.assertEqual(sheet["K2"].value, "项目申报通知.pdf")
             self.assertEqual(sheet["K2"].hyperlink.target, notice)
-            self.assertEqual(sheet["L2"].value, "1. 申请表.docx（未取得）\n2. 申报说明.docx（未取得）\n3. 项目申报通知.pdf")
+            self.assertEqual(sheet["L2"].value, "1. 申请表.docx（未取得）\n2. 申报说明.docx（未取得）\n3. 项目申报通知 (2).pdf")
             self.assertEqual(sheet["L3"].value,
-                             "1. 承诺书（团队）.pdf\n2. 承诺书（企业）.pdf\n3. 名称待核实（PDF）\n4. 名称待核实（PDF）")
+                             "1. 承诺书（团队）.pdf\n2. 承诺书（企业）.pdf\n3. 名称待核实（PDF）.pdf\n4. 名称待核实（PDF） (2).pdf")
             self.assertGreater(sheet.row_dimensions[3].height, 65)
             self.assertEqual((sheet["K4"].value, sheet["L4"].value), ("东华校内参赛通知.pdf", "无"))
             workbook.close()
@@ -929,11 +939,33 @@ class PhaseTwo(unittest.TestCase):
             primary, _ = policy_file_evidence(conn)
             self.assertEqual(primary[url], {"https://www.shanghai.gov.cn/cmsres/1.pdf": title + ".pdf"})
 
+    def test_agency_notice_pdf_is_original_but_form_is_not(self):
+        import gzip
+
+        title = "关于组织申报科技项目的通知"
+        with self.db.write() as conn:
+            for host, container, name in [
+                ("rsj.sh.gov.cn", '<div id="main"><div class="col-md-3">', f"沪人社专〔2026〕14号（{title}）"),
+                ("sipa.sh.gov.cn", '<div id="ivs_content">', title),
+            ]:
+                page = f"https://{host}/notice.html"
+                upsert_entry(conn, "shanghai_policies", Entry("policies", page, {"政策名称": title}, page))
+                raw = (f'<meta charset="utf-8"><title>{title}_上海市</title>{container}'
+                       f'<a href="/cmsres/body.pdf" title="{name}.pdf">点击下载</a>'
+                       '<a href="/cmsres/form.pdf" title="申报表.pdf">点击下载</a></div>').encode()
+                conn.execute(snapshots.insert().values(source_id="shanghai_policies", url=page, request_url=page,
+                    request_key=page, content_hash=hashlib.sha256(raw).hexdigest(), content_type="text/html",
+                    http_status=200, fetched_at="2026-12-24", last_seen_at="2026-12-24", content_gzip=gzip.compress(raw)))
+                primary, _ = policy_file_evidence(conn)
+                self.assertEqual(primary[page], {f"https://{host}/cmsres/body.pdf": name + ".pdf"})
+
     def test_policy_pdf_download_panels_and_identical_mirrors_are_originals(self):
         import gzip
 
         title = "关于开展创新产品项目申报的通知"
         panels = {
+            "sdb.sh.gov.cn": '<div class="pdf-cont"><a href="/cmsres/1.pdf" title="关于开展创新产品项目申报的通知.pdf">'
+                             '<button><span>文件下载</span></button></a></div>',
             "www.sheitc.sh.gov.cn": '<div class="secondary-wrap"><div class="pdf-cover"><div class="wjxz">'
                                      '<a href="/cmsres/1.pdf">文件下载</a></div></div></div>',
             "sww.sh.gov.cn": """<div class="pdf-cover"><div class="download"
@@ -958,7 +990,7 @@ class PhaseTwo(unittest.TestCase):
                         source_url=f"https://{host}/cmsres/{path}.pdf", fetch_status="downloaded", **meta))
         with ZipFile(BytesIO(self.api("GET", "export/bundle?scope=policies").content)) as archive:
             book = load_workbook(BytesIO(archive.read("华东师大扶持政策.xlsx")))
-            self.assertEqual([row[10:12] for row in list(book.active.values)[1:]], [(title + ".pdf", "申请表.pdf")] * 3)
+            self.assertEqual([row[10:12] for row in list(book.active.values)[1:]], [(title + ".pdf", "申请表.pdf")] * len(panels))
             for item in json.loads(archive.read("manifest.json"))["原件"]:
                 expected = "policy_attachment" if item["来源"].endswith("form.pdf") else "policy_original"
                 self.assertEqual(item["种类"], expected)
@@ -976,7 +1008,8 @@ class PhaseTwo(unittest.TestCase):
             yield url, ""
 
         with patch.object(PolicyCollector, "articles", articles), patch.object(JSBrowser, "fetch_html", return_value=html), \
-             patch.object(PolicyCollector, "collect_ssme_cloud"):
+             patch.object(PolicyCollector, "collect_ssme_cloud"), \
+             patch.object(PolicyCollector, "collect_public_calendar"):
             for action in ("inserted", "skipped"):
                 result = RunManager(self.db).execute("shanghai_policies")
                 self.assertEqual((result[action], result["failed"]), (1, 0), result)

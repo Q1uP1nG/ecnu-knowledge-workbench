@@ -350,6 +350,9 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
                 raise ValueError("下载入口返回网页，未取得附件")
             if mime in {"application/octet-stream", "binary/octet-stream", ""}:
                 mime = "application/pdf" if original.role == "source_pdf" else expected
+            if (mime == "multipart/form-data" and host == "zxkt.mofcom.gov.cn"
+                    and target.path == "/portal/news/downloadFile" and expected == "application/pdf"):
+                mime = expected  # This endpoint returns raw PDF bytes. store_content checks the signature.
             if mime not in TYPES.values() or original.role == "source_pdf" and mime != "application/pdf":
                 raise ValueError("来源未返回支持的文件类型")
             if original.role == "page_image" and mime not in IMAGE_TYPES:

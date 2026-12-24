@@ -144,7 +144,8 @@ def policy_file_evidence(conn):
         except (ValueError, TypeError, OSError, EOFError, zlib.error):
             continue
         document = BeautifulSoup(raw, "lxml")
-        if selector := POLICY_PDF_COVERS.get(urlsplit(page).hostname.removeprefix("www.")):
+        host = urlsplit(page).hostname.removeprefix("www.")
+        if selector := POLICY_PDF_COVERS.get(host):
             heading = document.select_one("#ivs_title, .text-tit .flex-tit, .text-tit > div[title]:first-child")
             title = " ".join(t.strip() for t in heading.find_all(string=True, recursive=False) if t.strip()) if heading else ""
             covers = archived_originals(page, title or "政策原文", document, raw, None, extra=document.select(selector))
@@ -152,6 +153,13 @@ def policy_file_evidence(conn):
                 if not urlsplit(cover.url).path.lower().endswith(".pdf"):
                     continue
                 name = cover.filename
+                # Both panels can also contain application forms. Require the notice title.
+                if host in {"rsj.sh.gov.cn", "sipa.sh.gov.cn"}:
+                    notice = document.title.get_text(strip=True).split("_")[0] if document.title else title
+                    stem = Path(name).stem
+                    if not notice or not (stem == notice or host == "rsj.sh.gov.cn" and
+                            stem.endswith((f"（{notice}）", f"({notice})"))):
+                        continue
                 if title and re.fullmatch(r"hfbf\d+_?[a-z]?\.pdf", name, re.I):
                     name = clean_filename(title + ".pdf")
                 primary[page][cover.url] = name
@@ -199,7 +207,7 @@ def policy_attachment_name(raw_name, page, url, evidence):
 
 def policy_excel_files(conn):
     by_record = defaultdict(list)
-    query = (select(attachments.c.record_id, attachments.c.role, attachments.c.source_url, attachments.c.filename,
+    query = (select(attachments.c.id, attachments.c.record_id, attachments.c.role, attachments.c.source_url, attachments.c.filename,
                     attachments.c.mime_type, attachments.c.fetch_status, attachments.c.sha256)
              .where(attachments.c.kind == "policies", attachments.c.role.in_(POLICY_EXCEL_FILE_ROLES))
              .order_by(attachments.c.id))
@@ -226,7 +234,29 @@ def policy_originals(source_url, files, evidence):
     return names
 
 
-def policy_excel_values(values, source_url, files, evidence, *, unavailable=()):
+def policy_delivery_paths(code, source_url, files, evidence, originals):
+    used, copies, paths = set(), {}, {}
+    for file in files:
+        if file.get("fetch_status") not in ("downloaded", "manual") or policy_image(file):
+            continue
+        url, name = file["source_url"], file["filename"]
+        if file["role"] == "policy_attachment" and url in originals:
+            name = originals[url]
+        elif file["role"] in ("policy_attachment", "manual_upload"):
+            name = policy_attachment_name(name, source_url, url, evidence)
+        key = None
+        if file["role"] == "policy_attachment" and file["sha256"]:
+            key = (file["sha256"], file["mime_type"], name, Path(file["filename"]).suffix.lower())
+        path = copies.get(key)
+        if not path:
+            path = policy_archive_path(code, file["id"], name, file["filename"], used)
+            if key:
+                copies[key] = path
+        paths[file["id"]] = path
+    return paths
+
+
+def policy_excel_values(values, source_url, files, evidence, *, unavailable=(), code="0000"):
     def missing(file):
         return (file.get("fetch_status") in ("failed", "link_only")
                 or (file["source_url"], file.get("sha256") or "") in unavailable)
@@ -234,36 +264,34 @@ def policy_excel_values(values, source_url, files, evidence, *, unavailable=()):
     source_files = [f for f in files if f["role"] in POLICY_SOURCE_FILE_ROLES and (f["filename"] or "").strip()]
     linked = {f["source_url"] for f in files if f["role"] == "policy_attachment" and not policy_image(f)}
     published_originals = policy_originals(source_url, files, evidence)
-    available = {f["source_url"] for f in files if not missing(f)}
-    original = next((name for url, name in published_originals.items() if url in available), "")
+    paths = policy_delivery_paths(code, source_url, files, evidence, published_originals)
+
+    def delivered(file, default):
+        path = paths.get(file.get("id"))
+        return Path(path).name if path else default
+
+    original = next((delivered(f, published_originals[f["source_url"]]) for f in files
+                     if f["source_url"] in published_originals and not missing(f)), "")
     if not original:
-        original = next((f["filename"].strip() for f in source_files if f["source_url"] == source_url), "")
+        original = next((delivered(f, f["filename"].strip()) for f in source_files if f["source_url"] == source_url), "")
     if not original:
         info = POLICY_FILE_INFO_SUFFIX.sub("", str(values.get("文件信息") or "")).strip()
         legacy = str(values.get("来源") or "").strip()
         original = next((name for name in (info, legacy)
                          if POLICY_SOURCE_FILENAME.search(name) and not re.search(r"[/\\]", name)), "")
     if not original and source_files:
-        original = source_files[0]["filename"].strip()
+        original = delivered(source_files[0], source_files[0]["filename"].strip())
 
     # The publisher's “原文下载” section is role evidence. A matching title alone is not.
     known_metadata_names = set(published_originals.values())
     attachment_names = {}
-    versions = defaultdict(dict)
 
-    def add_attachment(name, url="", *, missing=False, sha=""):
-        display = policy_attachment_name(name, source_url, url, evidence)
+    def add_attachment(name, url="", *, missing=False, packed=""):
+        display = packed or policy_attachment_name(name, source_url, url, evidence)
         token = ("unnamed", url or name) if display.startswith("名称待核实（") else ("name", display)
         if missing:
             attachment_names.setdefault(token, display + "（未取得）")
         else:
-            if sha and token[0] == "name":
-                copies = versions[display]
-                number = copies.setdefault(sha, len(copies) + 1)
-                if number > 1:
-                    suffix = Path(display).suffix
-                    display = f"{display.removesuffix(suffix)} ({number}){suffix}"
-                    token = ("version", display)
             attachment_names[token] = display
 
     for file in files:
@@ -275,7 +303,7 @@ def policy_excel_values(values, source_url, files, evidence, *, unavailable=()):
             continue
         if name in POLICY_FILE_LAYOUT_NAMES or POLICY_ATTACHMENT_HINT.search(name):
             continue
-        add_attachment(name, url, missing=missing(file), sha=file.get("sha256"))
+        add_attachment(name, url, missing=missing(file), packed=delivered(file, ""))
     legacy_list = str(values.get("政策附件") or "")
     for name in sorted(known_metadata_names, key=len, reverse=True):
         legacy_list = re.sub(r"(?:^|(?<=[、\n]))\s*" + re.escape(name) + r"\s*(?=[、\n]|$)", "", legacy_list)
@@ -552,7 +580,7 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
                     if kind == "policies":
                         code = row["record_code"] or f'{row["id"]:04d}'
                         entry = policy_excel_values(entry, row["source_url"], policy_files.get(row["id"], ()),
-                                                    file_evidence, unavailable=unavailable.get(code, ()))
+                                                    file_evidence, unavailable=unavailable.get(code, ()), code=code)
                     values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
                     url = row["source_url"] or ""
                     links = {}
@@ -781,7 +809,7 @@ def bundle_file(db, review, strict=False, *, school=False, include_originals=Tru
 def write_manifest(archive, manifest, review, truncated, *, scope):
     headers = {"库": "知识库", "编号": "记录编号", "标题": "记录标题", "种类": "原件类型",
                "状态": "取得状态", "包内": "包内相对路径", "来源": "原始URL", "原因": "失败原因",
-               "sha256": "SHA256", "类型": "MIME", "字节": "字节数"}
+               "sha256": "SHA256", "类型": "MIME", "字节": "字节数", "文件名": "文件名"}
     buffer = BytesIO()
     with TextIOWrapper(buffer, encoding="utf-8-sig", newline="") as csv_stream:
         writer = csv.writer(csv_stream)
@@ -814,7 +842,7 @@ def policy_archive_path(code, file_id, display_name, source_name, used):
     folder = code if re.fullmatch(r"[0-9]{1,20}", code) else f"file-{file_id}"
     prefix = f"attachments/policy/{folder}/"
     # Excel treats a literal # as a document fragment in a local hyperlink.
-    name = archive_component(display_name or source_name).replace("#", "＃")
+    name = archive_component(re.sub(r"(?i)(?:%0[ad])+", "", display_name or source_name)).replace("#", "＃")
     extension = Path(name).suffix
     stem = name.removesuffix(extension)
     if not extension:
@@ -853,7 +881,6 @@ def archive_path(group, code, title, file_id, source_name):
 
 def archive_originals(db, conn, archive, review, *, kinds, evidence):
     manifest = []
-    policy_paths = set()
     policy_config = getattr(db, "config", {}).get("sources", {}).get("shanghai_policies", {})
     mirrors = {f"policy_attachment:{url}": mirror["sha256"]
                for url, mirror in policy_config.get("attachment_mirrors", {}).items()}
@@ -882,7 +909,8 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
             reprints = [file for file in files if file["role"] in {"policy_reprint", "contest_reprint"}]
             copy_roles = {file["source_url"]: file["role"] for file in reprints}
             hints = {file["source_url"] for file in files if file["role"] == "attachment_hint"}
-            packed_attachments = {}
+            delivery = policy_delivery_paths(code, row["source_url"], files, evidence, official) if kind == "policies" else {}
+            packed = set()
             invalid_files = {}
             fallback_landing = None
             verified = policy_config.get("verified_attachments", {}).get(row["source_url"]) if kind == "policies" else None
@@ -941,15 +969,9 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
                     if reason := invalid_files.get(file["id"]):
                         item.update({"状态": "failed", "原因": reason})
                     elif path:
-                        key = None
-                        if kind == "policies" and file["role"] == "policy_attachment" and file["sha256"]:
-                            key = (file["sha256"], file["mime_type"], display_name, Path(file["filename"]).suffix.lower())
-                        arc = packed_attachments.get(key)
-                        if arc is None:
-                            if kind == "policies":
-                                arc = policy_archive_path(code, file["id"], display_name, file["filename"], policy_paths)
-                            else:
-                                arc = archive_path(group, code, title, file["id"], file["filename"])
+                        arc = delivery[file["id"]] if kind == "policies" else archive_path(
+                            group, code, title, file["id"], file["filename"])
+                        if arc not in packed:
                             try:
                                 method = ZIP_STORED if Path(arc).suffix.lower() in COMPRESSED_SUFFIXES else ZIP_DEFLATED
                                 archive.write(path, arc, compress_type=method)
@@ -957,8 +979,9 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
                                 item.update({"状态": "failed", "原因": "本地原件文件缺失"})
                                 manifest.append(item)
                                 continue
-                            if key is not None:
-                                packed_attachments[key] = arc
+                            packed.add(arc)
+                        if kind == "policies":
+                            item["文件名"] = Path(arc).name
                         item["包内"] = arc
                     else:
                         item.update({"状态": "failed", "原因": "本地原件文件缺失"})

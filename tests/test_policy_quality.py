@@ -15,6 +15,14 @@ from app.store import Conflict, Entry, delete_record, list_records, upsert_entry
 
 
 class PolicyQuality(unittest.TestCase):
+    def test_eligibility_dates_are_not_application_deadlines(self):
+        project = "申报项目须在2025年1月1日至12月31日期间实施。"
+        vehicle = "旧车应当于2025年1月8日前登记在申请人名下（以最近一次登记在申请人名下的日期为准）。"
+        submission = "中签消费者应当于2027年1月10日之前提交补贴申请。"
+        self.assertEqual(cutoff([project], "2026-04-07"), "")
+        self.assertEqual(cutoff([vehicle, submission], "2026-01-29"), "2027-01-10")
+        self.assertEqual(cutoff(["申报截止时间：2026年2月9日"], "2026-03-17"), "2026-02-09")
+
     def test_supervision_percentage_is_not_a_subsidy(self):
         text = "按照不低于5%的比例对企业进行申请材料核验，对不符合条件的企业予以撤销编号。"
         self.assertEqual(extract_fund_tags([text]), "")

@@ -14,7 +14,7 @@ from app.collectors.notices import NoticeCollector
 from app.collectors.policies import PolicyCollector, REPRINT_STATUS, WECHAT_IMPORT_TYPE, policy_lines, policy_validity
 from app.db import Database, attachments, policy_keys, records
 from app.policy_identity import policy_aliases
-from app.store import Entry, upsert_entry
+from app.store import Entry, record_view, upsert_entry
 
 
 class PolicyAudit(TestCase):
@@ -39,6 +39,133 @@ class PolicyAudit(TestCase):
     def cloud(self, raw=None, **overrides):
         with patch.object(self.collector, "fetch", return_value=self.raw if raw is None else raw):
             return list(self.collector.cloud_entries(self.item | overrides, "application"))
+
+    def test_public_calendar_filters_deduplicates_and_preserves_cross_year_dates(self):
+        card = dict(id="42", title="中小企业国际市场开拓资金（第二批）", type="政策", display=True,
+                    startTime="2026-12-01 00:00:00", endTime="2027-01-05 00:00:00", tagList=[])
+        def tagged(tag):
+            return card | {"id": "98", "tagList": [{"type": "举办地区", "tagList": [{"tagName": tag}]}]}
+        rows = [card | {"id": "99", "endTime": "bad"}, card, card, tagged("杨浦区"),
+                card | {"id": "1", "type": "其他"}, card | {"id":"2", "display":False},
+                card | {"id":"3", "startTime":"2025-01-01"}, card | {"id":"4", "startTime":"2027-01-01"}]
+        raw = json.dumps({"status":200, "result":{"list":rows, "pagedInfo":{"total":len(rows)}}}).encode()
+        self.ctx.count = Mock()
+        with patch.object(self.collector, "fetch", return_value=raw), patch("app.collectors.policies.local_date", return_value="2026-12-24"):
+            self.collector.collect_public_calendar()
+        self.ctx.emit.assert_called_once()
+        entry = self.ctx.emit.call_args.args[0]
+        self.assertEqual(entry.values["申报截止时间"], "2027-01-05")
+        self.assertEqual(entry.values["申报开始时间"], "2026-12-01")
+        self.assertIn(card["title"], entry.attachments[0].content.decode())
+        self.assertFalse(entry.values.get("政策发布时间"))
+
+    def test_calendar_sections_and_registration_windows(self):
+        def row(number, title, *tags, kind="政策", **fields):
+            return dict(id=str(number), type=kind, title=title, display=True,
+                        startTime="2026-12-01", endTime="2026-12-31",
+                        tagList=[dict(type="类型", tagList=[dict(tagName=t) for t in tags])]) | fields
+
+        def fetch(url, *, params=None, **kwargs):
+            if not params:
+                return b'{"result":{}}'
+            rows = [
+                row(1, "科技项目", "预测"), row(2, "技术合同认定登记", "全年申报"),
+                row(3, "企业认定（分批受理）", "全年申报"),
+                row(7, "服务业发展引导资金（3.15/8.15截止）", "全年申报"),
+                row(8, "航运资金(全年1、4、7、10月申请）", "全年申报"),
+            ] if params["type"] == "政策" else [
+                row(4, "创业讲座", kind="活动", startTime="2027-01-07", endTime="2027-01-07",
+                    enrollStartTime="2026-12-22", enrollEndTime="2026-12-26", address="创业园"),
+                row(5, "创新活动", kind="活动", enrollEndTime="0000-00-00 00:00:00"),
+                row(6, "创业培训", "预测", kind="活动", enrollEndTime="2026-12-10"),
+            ]
+            return json.dumps({"status": 200, "result": {"list": rows, "pagedInfo": {"total": len(rows)}}}).encode()
+
+        with patch.object(self.collector, "fetch", side_effect=fetch), patch(
+                "app.collectors.policies.local_date", return_value="2026-12-24"):
+            self.collector.collect_public_calendar()
+        self.ctx.failure.assert_not_called()
+        entries = [call.args[0] for call in self.ctx.emit.call_args_list]
+        self.assertEqual(len(entries), 8)
+        values = [record_view("policies", {"values": e.values}, as_of="2026-12-24")["values"] for e in entries]
+        self.assertEqual([v["申报状态"] for v in values],
+                         ["待确认", "申报中", "待确认", "待确认", "待确认", "申报中", "待确认", "待确认"])
+        self.assertIn("预测", values[0]["待确认原因"])
+        self.assertIn("全年申报", values[1]["政策摘要"])
+        self.assertEqual(values[5]["申报截止时间"], "2026-12-26")
+        self.assertIn("创业园", values[5]["政策摘要"])
+        self.assertIn("2027-01-07", entries[5].attachments[0].content.decode())
+        self.assertFalse(values[6].get("申报截止时间"))
+
+    def test_calendar_honors_per_section_page_limit_and_stops_repeated_pages(self):
+        row = dict(id="1", title="科技创新申报", type="政策", display=True,
+                   startTime="2026-12-01", endTime="2026-12-31")
+        response = json.dumps({"status": 200, "result": {"list": [row], "pagedInfo": {"total": 4, "pageSize": 1}}})
+        for limit, calls in [(1, 1), (4, 2)]:
+            self.ctx.partial = False
+            self.collector.options["policy_page_limit"] = limit
+            with patch.object(self.collector, "fetch", return_value=response) as fetch:
+                self.collector.collect_calendar_section("政策", "2026-12", [], set())
+            self.assertEqual(fetch.call_count, calls)
+            self.assertTrue(self.ctx.partial)
+
+    def test_calendar_activity_survives_policy_list_failure(self):
+        activity = dict(id="42", type="活动", title="企业培训", display=True,
+                        startTime="2026-12-10", endTime="2026-12-11")
+        response = json.dumps({"status": 200, "result": {"list": [activity], "pagedInfo": {"total": 1}}})
+        with patch.object(self.collector, "fetch", side_effect=[b"{}", response]), patch(
+                "app.collectors.policies.local_date", return_value="2026-12-24"):
+            self.collector.collect_public_calendar()
+        self.ctx.failure.assert_called_once()
+        self.ctx.emit.assert_called_once()
+        self.assertEqual(self.ctx.emit.call_args.args[0].values["政策名称"], "企业培训")
+
+    def test_calendar_resolves_matching_knowledge_notice_without_topic_keyword(self):
+        title = "上海市科学技术委员会关于发布2026年度“上海伙伴科研计划”项目申报指南的通知"
+        item = self.item | {"name": title, "publishTime": "2026-01-20"}
+        data = json.dumps({"data": {"respData": {"dataList": [item]}}}).encode()
+        raw = self.raw.replace(self.title.encode(), title.encode()).replace(b"2030", b"2026")
+        url = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/detail2/ZZ45443314"
+        with patch.object(self.collector, "fetch", side_effect=[data, raw]):
+            entry, = self.collector.calendar_entries("1", "“上海伙伴科研计划”项目", url, "2026-01-28", "2026-12-31", set())
+        self.assertEqual(entry.values["政策名称"], title)
+
+    def test_calendar_opc_landing_page(self):
+        url = "https://sopc.xy-nova.com/"
+        self.assertIn({"url": url, "render_js": True}, self.ctx.config["direct_urls"])
+        raw = """<meta charset="utf-8"><title>OPC超级个体创新创业大赛</title>
+          <section id="top">2026—2027 · SHANGHAI 报名截止: 2027年1月10日 24:00</section>
+          <section id="about">上海OPC创新创业大赛 谁可以报名？ 独立开发者 参赛条件 核心成员原则上不超过5人 查看完整参赛条件</section>
+          <section id="tracks">赛道设置 AI智能硬件及设计</section>
+          <section id="awards">奖项设置 一等奖 ¥ 50,000 每赛道1名</section>""".encode()
+        entry, = self.collector.entries(url, raw, "")
+        self.assertEqual(entry.values["申报截止时间"], "2027-01-10")
+        self.assertIn("AI智能硬件", entry.values["政策摘要"])
+        self.assertIn("50,000", entry.values["资助金额/力度"])
+        self.assertEqual(entry.attachments[0].content, raw)
+
+    def test_archive_rechecks_eligibility_dates_without_overwriting_review(self):
+        from app.collectors.policies import archived_policy_values
+
+        old = "旧车应当于2025年1月8日前登记在申请人名下（以最近一次登记在申请人名下的日期为准）。"
+        actual = "中签消费者应当于2027年1月10日之前提交补贴申请。"
+        raw = self.raw.replace(b"</article>", f"<p>{old}</p><p>{actual}</p></article>".encode())
+        values = {"政策名称": self.title, "政策发布时间": "2026-01-29", "申报截止时间": "2025-01-08",
+                  "政策有效性": "结束", "_policy_evidence": {
+                      "申报截止时间": {"值": "2025-01-08", "来源": "通知.html", "原句": old},
+                      "政策有效性": {"值": "结束", "来源": "通知.html", "原句": "按申报截止日推定：" + old}}}
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, self.ctx.source_id, Entry("policies", self.url, {"政策名称": self.title},
+                                                                  self.url), return_id=True)
+            stored = store_content(self.db, [raw], "text/html", html=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="page_html",
+                identity=self.url, source_url=self.url, filename="通知.html", fetch_status="downloaded", **stored))
+            row = dict(id=ident, values=values, source_url=self.url)
+            repaired = archived_policy_values(self.db, conn, row, "2026-12-24")
+            self.assertEqual(repaired["申报截止时间"], "2027-01-10")
+            self.assertIn(actual, repaired["_policy_evidence"]["申报截止时间"]["原句"])
+            reviewed = archived_policy_values(self.db, conn, row | {"locked_fields": ["申报截止时间"]}, "2026-12-24")
+            self.assertEqual(reviewed["申报截止时间"], "2025-01-08")
 
     def test_official_body_precedes_corrupted_cloud_copy(self):
         entry, = self.cloud()

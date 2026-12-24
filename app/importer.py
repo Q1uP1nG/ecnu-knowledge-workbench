@@ -340,7 +340,8 @@ class RecordIndex:
             self.policy_files = policy_excel_files(self.conn)
             self.file_evidence = policy_file_evidence(self.conn)
         return policy_excel_values(record["values"], record["source_url"],
-                                   self.policy_files[record["id"]], self.file_evidence)
+                                   self.policy_files[record["id"]], self.file_evidence,
+                                   code=record["record_code"] or f'{record["id"]:04d}')
 
     def find(self, row):
         code = row.values.get(SPECS[self.kind].code)

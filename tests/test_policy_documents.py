@@ -209,6 +209,20 @@ class PolicyDocuments(TestCase):
         with self.assertRaises(ValueError):
             store_content(self.db, [b"not a 7z"], "application/x-7z-compressed")
 
+    def test_calendar_ministry_pdf_with_form_data_header_requires_pdf_content(self):
+        url = "https://zxkt.mofcom.gov.cn/portal/news/downloadFile?id=1118529136&linkId=1118529135"
+        original = Original("policy_attachment", url, "开拓资金.pdf")
+        context = SimpleNamespace(source_id="shanghai_policies", asset_wait=lambda: None)
+        for content in (b"%PDF-1.4", b"invalid"):
+            response = httpx.Response(200, headers={"Content-Type": "multipart/form-data;charset=utf-8"}, content=content)
+            with patch("app.attachments.open_original_response", return_value=response):
+                if content.startswith(b"%PDF"):
+                    meta, _ = fetch_original(self.db, original, original.filename, context)
+                    self.assertEqual(meta["size_bytes"], len(content))
+                else:
+                    with self.assertRaises(ValueError):
+                        fetch_original(self.db, original, original.filename, context)
+
     def test_download_uses_actual_format_when_the_source_suffix_is_wrong(self):
         original = Original("policy_attachment", "https://rsj.sh.gov.cn/cmsres/notice.pdf", "政策原件.pdf")
         word = bytes.fromhex("D0CF11E0A1B11AE1") + b"word archive"

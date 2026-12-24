@@ -32,6 +32,7 @@ class PolicySources(TestCase):
         return {"url": "https://www.tiaozhanbei.net/tzb/notice", "type": "application", **extra}
 
     def test_donghua_unreachable_primary_falls_back_once_and_keeps_partial_status(self):
+        self.config["direct_urls"] = []
         primary = "https://jw.dhu.edu.cn/tzggwxszl/list.htm"
         backup = "https://news.dhu.edu.cn/6411/list.htm"
         second = "https://news.dhu.edu.cn/6411/list2.htm"
@@ -102,12 +103,14 @@ class PolicySources(TestCase):
         return list(self.collector.listing_links(listing["url"], BeautifulSoup(html, "lxml"), listing))
 
     def articles(self, pages, listing=None):
-        self.collector.config = self.config | {"listings": [listing or self.listing()], "cqc_news": None, "startup_sh": False}
+        self.collector.config = self.config | {"listings": [listing or self.listing()], "direct_urls": [], "cqc_news": None, "startup_sh": False}
         with patch.object(self.collector, "html", side_effect=lambda url: BeautifulSoup(pages[url], "lxml")):
             return list(self.collector.articles())
 
     def test_active_entries_are_columns_and_do_not_pin_a_year(self):
-        self.assertFalse(self.config.get("direct_urls"))
+        for item in self.config.get("direct_urls", []):
+            self.assertEqual(urlsplit(item["url"]).path, "/")
+            self.assertNotIn("year=", item["url"])
         for listing in self.config["listings"]:
             with self.subTest(url=listing["url"]):
                 if urlsplit(listing["url"]).hostname != "site.maybe88.com":
@@ -574,7 +577,7 @@ class PolicySources(TestCase):
 
     def test_leye_putuo_validates_public_link_author_and_policy_content(self):
         url = "https://mp.weixin.qq.com/s/example"
-        self.collector.config = self.config | {"listings": [], "cqc_news": None, "startup_sh": False,
+        self.collector.config = self.config | {"listings": [], "direct_urls": [], "cqc_news": None, "startup_sh": False,
                                              "leye_putuo_articles": [url + "?from=timeline", url, "https://example.com/login"]}
         self.assertEqual(list(self.collector.articles()), [(url, "")])
         self.ctx.failure.assert_called_once()
