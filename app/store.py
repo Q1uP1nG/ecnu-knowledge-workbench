@@ -24,7 +24,8 @@ from .patent_identity import (PUBLICATION_NUMBER, application_parts, patent_key,
 from .patent_storage import (PATENT_METADATA_FIELDS, application_checksum_conflicts, application_key,
                              document_revocation, revoked_patent_numbers,
                              save_patent_documents, save_patent_keys, source_patent_metadata)
-from .policy_identity import CLOUD_POLICY_PREFIX, WECHAT_ACCOUNT_SUFFIX, wechat_article_url
+from .policy_calendar import policy_source_url
+from .policy_identity import CLOUD_POLICY_PREFIX, WECHAT_ACCOUNT_SUFFIX, cloud_title_key, wechat_article_url
 from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
                      POLICY_EVIDENCE, POLICY_REVIEW, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
 from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
@@ -181,6 +182,8 @@ def record_view(kind, row, *, as_of=None, db=None, conn=None):
         values = archived_policy_values(db, conn, result, today)
     else:
         values = dict(result["values"])
+    if result.get("source_url"):
+        result["source_url"] = policy_source_url(row, db=db, conn=conn)
     source = values.get("来源")
     locked = result.get("locked_fields") or ()
     if (not values.get("发布部门") and "发布部门" not in locked
@@ -247,6 +250,10 @@ def record_view(kind, row, *, as_of=None, db=None, conn=None):
         else:
             status = "申报中" if start else "未截止"
     notes = []
+    if missing:
+        notes.append("有附件未取得，请核对原始下载入口")
+    if deadline and values.get("状态") == "政策申报 · 全年申报" and "申报截止时间" not in locked:
+        notes.append("截止日来自全年申报月历，具体批次及期限请核对当期通知")
     peers = sorted(i for i in json.loads(result.pop("peer_ids", None) or "[]") if i != result.get("id"))
     if peers:
         notes.append("同名记录 " + "、".join(f"#{i}" for i in peers) + "，请核对批次、条件和原件")
@@ -496,8 +503,8 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
                     table.c.source_url.startswith(CLOUD_POLICY_PREFIX),
                     or_(table.c.unique_key == f"policy-reprint-conflict:{page}", table.c.source_url == page),
                     table.c.evidence_date == entry.evidence_date)).mappings().all()
-                if len(matches) == 1 and re.sub(r"\s+", "", matches[0]["values"].get("政策名称") or "") == re.sub(
-                        r"\s+", "", values["政策名称"]):
+                if len(matches) == 1 and cloud_title_key(matches[0]["values"].get("政策名称") or "") == cloud_title_key(
+                        values["政策名称"]):
                     ids.add(matches[0]["id"])
         if not ids and not entry.policy_reprint and source_id == "shanghai_policies":
             if mirror_id := policy_attachment_match(conn, entry, values):

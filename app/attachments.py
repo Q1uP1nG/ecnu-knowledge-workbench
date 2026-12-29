@@ -28,6 +28,8 @@ TYPES = {
 IMAGE_TYPES = frozenset(value for value in TYPES.values() if value.startswith("image/"))
 DOCUMENT_SUFFIXES = frozenset(suffix for suffix, mime in TYPES.items() if mime not in IMAGE_TYPES)
 GONE_ERRORS = {status: f"附件链接已失效（HTTP {status}）" for status in (404, 410)}
+EMPTY_ATTACHMENT = "下载入口返回空文件，未取得附件"
+RETRY_DELAYS = {**dict.fromkeys(GONE_ERRORS.values(), timedelta(days=7)), EMPTY_ATTACHMENT: timedelta(days=1)}
 
 
 @contextmanager
@@ -68,6 +70,7 @@ class Original:
     content: bytes | None = None
     fetchable: bool = True
     expected_sha256: str | None = None
+    identity_url: str = ""
 
 
 def clean_filename(value):
@@ -187,7 +190,7 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
     url = original.url
     path = unquote(urlsplit(url).path)
     filename = clean_filename(original.filename or path or "原件")
-    identity = f"{original.role}:{url}"
+    identity = f"{original.role}:{original.identity_url or url}"
     table = records[kind]
     with db.write() as conn:
         context.active(conn)
@@ -209,9 +212,10 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
         if mirror := mirrors.get(url):
             download = replace(original, url=mirror["url"])
             expected_sha256 = expected_sha256 or mirror["sha256"]
-        if (not expected_sha256 and not context.options.get("download_cached_attachments")
-                and row["fetch_status"] == "failed" and row["error_message"] in GONE_ERRORS.values()
-                and (row["fetched_at"] or "") > (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()):
+        delay = RETRY_DELAYS.get(row["error_message"])
+        if (delay and not expected_sha256 and not context.options.get("download_cached_attachments")
+                and row["fetch_status"] == "failed"
+                and (row["fetched_at"] or "") > (datetime.now(timezone.utc) - delay).isoformat()):
             return
 
     def usable_copy(item):
@@ -238,7 +242,7 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
     except (ValueError, OSError, httpx.HTTPError) as exc:
         message = str(exc) if isinstance(exc, ValueError) else f"获取失败（{type(exc).__name__}）"
         updated = {"fetch_status": "failed", "error_message": message[:240]}
-        if original.role == "policy_attachment" and message in GONE_ERRORS.values():
+        if original.role == "policy_attachment" and message in RETRY_DELAYS:
             updated["fetched_at"] = now()
         context.log("warning", f"原件 {filename}：{message[:240]}", download.url)
     with db.write() as conn:
@@ -348,7 +352,8 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
             expected = TYPES.get(Path(filename).suffix.lower())
             if mime in {"text/html", "application/xhtml+xml"} and original.role == "policy_attachment":
                 raise ValueError("下载入口返回网页，未取得附件")
-            if mime in {"application/octet-stream", "binary/octet-stream", ""}:
+            if (mime in {"application/octet-stream", "binary/octet-stream", ""}
+                    or mime == "application/force-download" and original.role == "policy_attachment" and expected_sha256):
                 mime = "application/pdf" if original.role == "source_pdf" else expected
             if (mime == "multipart/form-data" and host == "zxkt.mofcom.gov.cn"
                     and target.path == "/portal/news/downloadFile" and expected == "application/pdf"):
@@ -359,7 +364,7 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
                 raise ValueError("来源未返回图片")
             size = response.headers.get("content-length", "")
             if size == "0" and original.role == "policy_attachment":
-                raise ValueError("下载入口返回空文件，未取得附件")
+                raise ValueError(EMPTY_ATTACHMENT)
             if size.isdigit() and int(size) > db.config["attachments"]["max_bytes"]:
                 raise ValueError("原件超过单文件大小上限")
             extension = next(ext for ext, value in TYPES.items() if value == mime)

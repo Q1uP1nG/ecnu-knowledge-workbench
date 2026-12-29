@@ -27,6 +27,7 @@ from openpyxl.worksheet.hyperlink import Hyperlink
 from sqlalchemy import func, or_, select
 
 from . import store
+from .policy_calendar import is_calendar_policy_link, policy_source_url
 from .policy_identity import CLOUD_POLICY_PREFIX, is_base_designation, is_learning_recap, wechat_article_url, wechat_non_policy
 from .attachments import attachment_read_lease, archive_matches, clean_filename, original_path
 from .db import attachments, org, paper_org, policy_keys, records, snapshots, sources
@@ -517,7 +518,11 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
     affected = set()
     original_index = policy_file_index(workbook, policy_manifest) if policy_manifest is not None else {}
     unavailable = defaultdict(set)
+    calendar_files = {}
     for item in policy_manifest or ():
+        if (item["库"] == POLICY and item["包内"] and item["文件名"].endswith("-企业服务月历.html")
+                and not is_calendar_policy_link(item["来源"] or "")):
+            calendar_files[item["编号"], item["文件名"]] = item["包内"]
         if item["库"] == POLICY and item["状态"] == "failed":
             unavailable[item["编号"]].add((item["来源"], item["sha256"]))
     for kind, sheet_name in EXCEL_SHEETS.items():
@@ -585,7 +590,7 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
                     url = row["source_url"] or ""
                     links = {}
                     if kind == "policies" and url.startswith(("https://", "http://")):
-                        links[fields.index("来源") + 1] = url
+                        links[fields.index("来源") + 1] = calendar_files.get((code, entry.get("来源")), url)
                     if paired:
                         values[-2:] = [code, "查看原件与附件"]
                         links[len(fields)] = Hyperlink(ref=f"{get_column_letter(len(fields))}{row_index}",
@@ -899,8 +904,9 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
         for row in export_records(conn, kind, review, for_archive=True):
             title = row["values"].get(spec.title) or ""
             code = row["record_code"] or f'{row["id"]:04d}'
+            source = policy_source_url(row, db=db, conn=conn) if kind == "policies" else row["source_url"]
             base = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",
-                    "包内": "", "来源": row["source_url"], "原因": "", "sha256": "", "类型": "", "字节": "", "文件名": ""}
+                    "包内": "", "来源": source, "原因": "", "sha256": "", "类型": "", "字节": "", "文件名": ""}
             files = by_record.get(row["id"], ())
             for copy_id in row.get("reprint_ids", ()):
                 files = [*files, *by_record.get(copy_id, ())]
@@ -959,7 +965,8 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
                         role, display_name = "policy_original", official[file["source_url"]]
                     elif display_name:
                         display_name = policy_attachment_name(display_name, row["source_url"], file["source_url"], evidence)
-                item.update({"种类": role, "状态": file["fetch_status"], "来源": file["source_url"],
+                file_url = source if role == "policy_reprint" and file["source_url"] == row["source_url"] else file["source_url"]
+                item.update({"种类": role, "状态": file["fetch_status"], "来源": file_url,
                              "原因": file["error_message"] or "", "sha256": file["sha256"] or "",
                              "类型": file["mime_type"] or "", "字节": file["size_bytes"] or "", "文件名": display_name})
                 if role == "attachment_hint" and not item["原因"]:

@@ -1059,6 +1059,23 @@ class FullLibrary(unittest.TestCase):
             store_content(self.db, [b"%PDF-1.4\n%%EOF\n"], "application/pdf", expected_sha256="0" * 64)
         self.assertFalse((self.db.attachment_root / "blobs").exists())
 
+    def test_policy_force_download_requires_matching_format_and_digest(self):
+        ctx = SimpleNamespace(source_id=POLICY, asset_wait=Mock())
+        original = Original("policy_attachment", "https://www.sast.sh.cn/form.docx", "申报表.docx")
+        content = b"PK\x03\x04fixture"
+        digest = hashlib.sha256(content).hexdigest()
+        def download(body, expected):
+            response = httpx.Response(200, headers={"Content-Type": "application/force-download"}, content=body)
+            with patch("app.attachments.open_original_response", return_value=response):
+                return fetch_original(self.db, original, original.filename, ctx, expected_sha256=expected)
+
+        meta, filename = download(content, digest)
+        self.assertEqual((filename, meta["sha256"]), (original.filename, digest))
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            download(content, "0" * 64)
+        with self.assertRaisesRegex(ValueError, "文件实际内容"):
+            download(b"<html>Error</html>", digest)
+
     def test_failed_page_refresh_preserves_last_available_archive(self):
         context = SimpleNamespace(active=Mock(), log=Mock(), source_id=POLICY, options={})
         url = "https://kjy.ecnu.edu.cn/notice.htm"
@@ -1086,6 +1103,25 @@ class FullLibrary(unittest.TestCase):
             fetch.assert_called_once()
             with self.db.write() as conn:
                 conn.execute(update(attachments).values(fetched_at="2000-01-01T00:00:00+00:00"))
+            register_original(self.db, "policies", record_id, original, context)
+            context.options["download_cached_attachments"] = True
+            register_original(self.db, "policies", record_id, original, context)
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_empty_policy_attachment_retries_next_day_or_on_request(self):
+        context = SimpleNamespace(active=Mock(), log=Mock(), source_id=POLICY, options={"download_attachments": True})
+        url = "https://single.ssme.sh.gov.cn/form.doc"
+        original = Original("policy_attachment", url, "申请表.doc")
+        with self.db.write() as conn:
+            _, record_id = upsert_entry(conn, POLICY, Entry("policies", url, {"政策名称": "项目申报"}, url), return_id=True)
+        with patch("app.attachments.fetch_original", side_effect=ValueError("下载入口返回空文件，未取得附件")) as fetch:
+            for _ in range(2):
+                register_original(self.db, "policies", record_id, original, context)
+            fetch.assert_called_once()
+            with self.db.write() as conn:
+                row = conn.execute(select(attachments).where(attachments.c.record_id == record_id)).mappings().one()
+                self.assertEqual(row["fetch_status"], "failed")
+                conn.execute(update(attachments).where(attachments.c.id == row["id"]).values(fetched_at="2000-01-01"))
             register_original(self.db, "policies", record_id, original, context)
             context.options["download_cached_attachments"] = True
             register_original(self.db, "policies", record_id, original, context)
