@@ -209,7 +209,8 @@ def policy_attachment_name(raw_name, page, url, evidence):
 def policy_excel_files(conn):
     by_record = defaultdict(list)
     query = (select(attachments.c.id, attachments.c.record_id, attachments.c.role, attachments.c.source_url, attachments.c.filename,
-                    attachments.c.mime_type, attachments.c.fetch_status, attachments.c.sha256)
+                    attachments.c.mime_type, attachments.c.fetch_status, attachments.c.sha256,
+                    attachments.c.identity, attachments.c.relative_path)
              .where(attachments.c.kind == "policies", attachments.c.role.in_(POLICY_EXCEL_FILE_ROLES))
              .order_by(attachments.c.id))
     for file in conn.execute(query).mappings():
@@ -217,12 +218,31 @@ def policy_excel_files(conn):
     return by_record
 
 
+def policy_mirrors(db):
+    return getattr(db, "config", {}).get("sources", {}).get("shanghai_policies", {}).get("attachment_mirrors", {})
+
+
+def policy_file_pins(files, verified, mirrors):
+    """Match reviewed documents by publisher URL, and mirrors by the original link before redirection."""
+    required = {f["url"]: f["sha256"] for f in verified["files"]} if verified else {}
+    pins = {}
+    for file in files:
+        if file["role"] != "policy_attachment":
+            continue
+        mirror = mirrors.get(file["identity"].removeprefix("policy_attachment:"), {})
+        if expected := required.get(file["source_url"]) or mirror.get("sha256"):
+            pins[file["id"]] = expected
+    return required, pins
+
+
 def policy_image(file):
     return (file.get("mime_type") or "").lower().startswith("image/")
 
 
-def policy_originals(source_url, files, evidence):
+def policy_originals(source_url, files, evidence, verified=None):
     published = evidence[0].get(source_url, {})
+    if verified:
+        published = published | {item["url"]: item["filename"] for item in verified["files"] if item.get("original")}
     if not published:
         return {}
     documents = [f for f in files if f["role"] == "policy_attachment" and not policy_image(f)]
@@ -257,14 +277,15 @@ def policy_delivery_paths(code, source_url, files, evidence, originals):
     return paths
 
 
-def policy_excel_values(values, source_url, files, evidence, *, unavailable=(), code="0000"):
+def policy_excel_values(values, source_url, files, evidence, *, unavailable=(), code="0000", covered=(), verified=None):
     def missing(file):
         return (file.get("fetch_status") in ("failed", "link_only")
                 or (file["source_url"], file.get("sha256") or "") in unavailable)
 
-    source_files = [f for f in files if f["role"] in POLICY_SOURCE_FILE_ROLES and (f["filename"] or "").strip()]
+    source_files = [f for f in files if f["role"] in POLICY_SOURCE_FILE_ROLES
+                    and (f["filename"] or "").strip() and not missing(f)]
     linked = {f["source_url"] for f in files if f["role"] == "policy_attachment" and not policy_image(f)}
-    published_originals = policy_originals(source_url, files, evidence)
+    published_originals = policy_originals(source_url, files, evidence, verified)
     paths = policy_delivery_paths(code, source_url, files, evidence, published_originals)
 
     def delivered(file, default):
@@ -300,7 +321,7 @@ def policy_excel_values(values, source_url, files, evidence, *, unavailable=(), 
         if not name or role not in {"policy_attachment", "manual_upload"}:
             continue
         known_metadata_names.add(name)
-        if policy_image(file) or (role == "policy_attachment" and url in published_originals):
+        if file.get("id") in covered or policy_image(file) or (role == "policy_attachment" and url in published_originals):
             continue
         if name in POLICY_FILE_LAYOUT_NAMES or POLICY_ATTACHMENT_HINT.search(name):
             continue
@@ -383,6 +404,9 @@ def export_records(conn, kind, review, *, filters=(), as_of=None, db=None, for_a
             continue
         if for_archive and row["id"] in pairs:
             row = dict(row, reprint_ids=pairs[row["id"]])
+        if verified := store.verified_policy_files(db, row):
+            row = dict(row, verified_policy_files=verified,
+                       covered_policy_files=store.covered_policy_files(db, conn, row, verified))
         yield row if for_archive else record_view(kind, row, as_of=as_of, db=db, conn=conn)
 
 
@@ -584,8 +608,18 @@ def _save_excel(workbook, conn, review, target, strict, kinds_filter, template, 
                                          if entry.get(field) is not None}
                     if kind == "policies":
                         code = row["record_code"] or f'{row["id"]:04d}'
-                        entry = policy_excel_values(entry, row["source_url"], policy_files.get(row["id"], ()),
-                                                    file_evidence, unavailable=unavailable.get(code, ()), code=code)
+                        files = policy_files.get(row["id"], ())
+                        verified = row.get("verified_policy_files")
+                        if not paired:
+                            # The ZIP already checked every file. For standalone Excel, recheck pinned files only.
+                            _, pins = policy_file_pins(files, verified, policy_mirrors(db))
+                            for file in files:
+                                if (expected := pins.get(file["id"])) and not archive_matches(
+                                        original_path(db, file["relative_path"]), file["sha256"], expected):
+                                    unavailable[code].add((file["source_url"], file["sha256"] or ""))
+                        entry = policy_excel_values(entry, row["source_url"], files,
+                                                    file_evidence, unavailable=unavailable.get(code, ()), code=code,
+                                                    covered=row.get("covered_policy_files", ()), verified=verified)
                     values = [export_cell(entry.get(field), strict, affected, (kind, row["id"])) for field in fields]
                     url = row["source_url"] or ""
                     links = {}
@@ -886,9 +920,11 @@ def archive_path(group, code, title, file_id, source_name):
 
 def archive_originals(db, conn, archive, review, *, kinds, evidence):
     manifest = []
-    policy_config = getattr(db, "config", {}).get("sources", {}).get("shanghai_policies", {})
-    mirrors = {f"policy_attachment:{url}": mirror["sha256"]
-               for url, mirror in policy_config.get("attachment_mirrors", {}).items()}
+    mirrors = policy_mirrors(db)
+    qr_files = defaultdict(set)
+    for mirror in mirrors.values():
+        if page := mirror.get("qr_page"):
+            qr_files[page].add(mirror["url"])
     for kind in kinds:
         spec = SPECS[kind]
         table = records[kind]
@@ -901,16 +937,19 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
                 continue
             by_record[file["record_id"]].append(file)
         group = f"{spec.sheet}_{spec.label}" if spec.sheet == RESEARCH else spec.sheet
-        for row in export_records(conn, kind, review, for_archive=True):
+        for row in export_records(conn, kind, review, for_archive=True, db=db):
             title = row["values"].get(spec.title) or ""
             code = row["record_code"] or f'{row["id"]:04d}'
             source = policy_source_url(row, db=db, conn=conn) if kind == "policies" else row["source_url"]
             base = {"库": group, "编号": code, "标题": title, "种类": "", "状态": "no_attachment",
                     "包内": "", "来源": source, "原因": "", "sha256": "", "类型": "", "字节": "", "文件名": ""}
             files = by_record.get(row["id"], ())
+            if covered := row.get("covered_policy_files"):
+                files = [file for file in files if file["id"] not in covered]
             for copy_id in row.get("reprint_ids", ()):
                 files = [*files, *by_record.get(copy_id, ())]
-            official = policy_originals(row["source_url"], files, evidence) if kind == "policies" else {}
+            verified = row.get("verified_policy_files")
+            official = policy_originals(row["source_url"], files, evidence, verified) if kind == "policies" else {}
             paths = {}
             reprints = [file for file in files if file["role"] in {"policy_reprint", "contest_reprint"}]
             copy_roles = {file["source_url"]: file["role"] for file in reprints}
@@ -919,8 +958,7 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
             packed = set()
             invalid_files = {}
             fallback_landing = None
-            verified = policy_config.get("verified_attachments", {}).get(row["source_url"]) if kind == "policies" else None
-            expected_by_url = {f["url"]: f["sha256"] for f in verified["files"]} if verified and verified["title"] == title else {}
+            expected_by_url, pins = policy_file_pins(files, verified, mirrors) if kind == "policies" else ({}, {})
             verified_files = set()
             for file in files:
                 if file["fetch_status"] not in {"downloaded", "manual"}:
@@ -929,9 +967,7 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
                 if not path:
                     continue
                 if kind == "policies":
-                    expected = None
-                    if file["role"] == "policy_attachment":
-                        expected = expected_by_url.get(file["source_url"]) or mirrors.get(file["identity"])
+                    expected = pins.get(file["id"])
                     if not archive_matches(path, file["sha256"], expected):
                         invalid_files[file["id"]] = ("本地附件与已核对的 SHA-256 不一致" if file["sha256"]
                                                      else "本地附件缺少 SHA-256，需重新归档")
@@ -997,6 +1033,9 @@ def archive_originals(db, conn, archive, review, *, kinds, evidence):
                 manifest.append(base | {"种类": "attachment_hint", "状态": "link_only", "文件名": "见附件发布页",
                                         "来源": fallback_landing, "原因": "已核对的附件尚未全部取得，请查看发布入口。"})
             elif kind == "policies" and re.search(r"（(?:小程序|二维码)）", row["values"].get("政策附件") or ""):
+                expected_qr = qr_files.get(row["source_url"])
+                if expected_qr and expected_qr <= verified_files and "（小程序）" not in row["values"]["政策附件"]:
+                    continue
                 manifest.append(base | {"种类": "attachment_hint", "状态": "link_only", "文件名": "见政策附件栏",
                                         "原因": "原文通过小程序或二维码提供附件，请查看原始入口。"})
             elif not files:

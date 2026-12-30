@@ -243,24 +243,33 @@ class BaseCollector(ABC):
     def html(self, url):
         return BeautifulSoup(self.fetch(url), "lxml")
 
-    def cached(self, content_type, *, with_request_url=False, cache_if=None):
-        query = select(snapshots.c.url, snapshots.c.request_url, snapshots.c.request_key, snapshots.c.content_gzip).where(
-            snapshots.c.source_id == self.ctx.source_id, snapshots.c.http_status == 200,
-            snapshots.c.content_type.startswith(content_type)).order_by(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc())
+    def cached(self, content_type, *, with_request_url=False, cache_if=None, exclude=()):
+        condition = snapshots.c.content_type.startswith(content_type)
+        if exclude:
+            condition &= snapshots.c.content_type.not_in(exclude)
+        for row, raw in self._cached_responses(condition, cache_if):
+            yield (row.url, row.request_url or row.url, raw) if with_request_url else (row.url, raw)
+
+    def _cached_responses(self, condition, cache_if=None):
+        query = select(snapshots.c.url, snapshots.c.request_url, snapshots.c.request_key,
+                       snapshots.c.content_type, snapshots.c.content_gzip).where(
+            snapshots.c.source_id == self.ctx.source_id, snapshots.c.http_status == 200, condition
+        ).order_by(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc())
         seen = set()
         with self.ctx.db.engine.connect() as conn:
-            for url, request_url, key, compressed in conn.execute(query):
-                if key not in seen:
-                    try:
-                        raw = gzip.decompress(compressed)
-                    except (OSError, EOFError, zlib.error):
-                        self.ctx.log("warning", "跳过无法解压的来源快照", url)
-                        continue
-                    if cache_if is not None and not cache_if(raw):
-                        self.ctx.log("warning", "跳过结构无效的来源快照", url)
-                        continue
-                    seen.add(key)
-                    yield (url, request_url or url, raw) if with_request_url else (url, raw)
+            for row in conn.execute(query):
+                if row.request_key in seen:
+                    continue
+                try:
+                    raw = gzip.decompress(row.content_gzip)
+                except (OSError, EOFError, zlib.error):
+                    self.ctx.log("warning", "跳过无法解压的来源快照", row.url)
+                    continue
+                if cache_if is not None and not cache_if(raw):
+                    self.ctx.log("warning", "跳过结构无效的来源快照", row.url)
+                    continue
+                seen.add(row.request_key)
+                yield row, raw
 
     @abstractmethod
     def collect(self):

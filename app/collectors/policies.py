@@ -3,12 +3,14 @@ import hashlib
 import json
 import re
 import unicodedata
+import zlib
 from pathlib import Path
 from calendar import monthrange
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from html import escape
+from itertools import chain
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
@@ -29,7 +31,7 @@ from ..policy_identity import (CLOUD_POLICY_PREFIX, COURSE_PROJECT, LEARNING_FOR
 from ..policy_ocr import OCRNoText, OCRResult, recognize_image, recognize_pdf_page
 from ..schema import LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED
 from ..store import Entry, local_date
-from . import startup_sh
+from . import industry_wechat, startup_sh
 from .base import FetchError, clean, link, text_of
 from .js_browser import StartupReturnError
 from .notices import NoticeCollector, archived_originals, first_nonempty, notice_date
@@ -55,6 +57,23 @@ def outside_policy_area(text, district):
         if re.match(r"省|市|自治区|特别行政区|[\s|｜】）)]|(?:分)?赛区|选拔赛|创新|创业|科委|人社", text[match.end():]):
             return True
     return False
+
+
+def industry_region(album, title, lines, department):
+    source = next((m[1] for line in reversed(lines) if (m := re.fullmatch(r"政策来源[：:]\s*(.+)", line))), "")
+    # A topical album may mix municipal, national and district issuers, including short names like 上海金山.
+    if (outside_policy_area(f"{source} {department} ", "普陀区")
+            or any(name != "普陀" for name in SH_DISTRICT.findall(source))
+            or industry_wechat.OTHER_ZONE.search(source + department)
+            or any(re.match(r"各省[、（(]|各省市、自治区", line) for line in lines[:3])
+            or re.match(r"工信部|科技部|国家发展改革委|工业和信息化部|国务院", source or department)
+            or re.match(r"工业和信息化部|国务院|国家发展改革委", industry_wechat.CATEGORY.sub("", title))):
+        return ""
+    if "普陀" in title or "普陀" in source or "普陀区" in department or album == "普陀区":
+        return "普陀区"
+    if album == "上海市" or "上海" in title or source.startswith("上海") or department.startswith("上海市"):
+        return "上海市"
+    return ""
 
 
 def policy_year(published, title):
@@ -459,7 +478,11 @@ def track_summary(summary, tracks):
     return (intro + "\n\n各专项或赛道报名期限（截止时间栏列最晚日期）：\n" + "\n".join(lines)).strip()
 
 
-ELIGIBILITY_DATE = re.compile(r"日(?:期间|内)实施|日(?:之)?前登记在(?:申请人|本人)名下")
+AGE_CALCULATION = r"年龄(?:的)?(?:计算|核算|认定)(?:时间|日期)?"
+ELIGIBILITY_DATE = re.compile(
+    rf"日(?:期间|内)实施|日(?:之)?前登记在(?:申请人|本人)名下|{AGE_CALCULATION}|"
+    r"(?:申报|申请)项目(?:的)?(?:完成|完工|竣工|实施|执行|建设)(?:时间|日期|期限)"
+)
 ONGOING_APPLICATION = re.compile(
     r"(?:申报|申请|报名|受理|申领|征集)(?:时间|期限|日期|窗口)?\s*(?:为|实行|采取|采用|[：:])?\s*"
     r"(?:长期|常年|全年常态化)(?:有效|开放|受理|开展|征集|申报|$)"
@@ -502,6 +525,8 @@ def cutoff(lines, published, title="", *, use_headline=True):
             match = re.search(r"(?:于|在)(.{0,35}?日)(?:前|之前)[，,]\s*.{0,35}?(?:提交|报送).{0,12}(?:申报|申请|报名).{0,8}(?:材料|表)", sentence)
             if match and (stamps := dates_in(match[1], published)):
                 dates.append(stamps[-1])
+        # Keep the age reference with its date when a comma precedes “截至”.
+        line = re.sub(rf"({AGE_CALCULATION})\s*[，,]\s*(?=截[至止])", r"\1", line)
         for clause in re.split(r"[。；;，,]", line):
             if ELIGIBILITY_DATE.search(clause):
                 continue
@@ -569,7 +594,7 @@ def application_start(lines, published, expiry):
                 r"(?:申报|申请|报名|填报|申领|受理)(?:[：:]|.{0,12}?(?:时间|日期|期限|起止|起始|开始|启动|开放))",
                 sentence
             )
-            if not marker or re.search(r"截止|截至|停止", marker[0]):
+            if not marker or re.search(r"截止|截至|停止", marker[0]) or ELIGIBILITY_DATE.search(marker[0]):
                 continue
             window = sentence[marker.end():]
             if not window.strip(" ：:") and index + 1 < len(lines):
@@ -1008,6 +1033,14 @@ def archived_policy_values(db, conn, row, as_of):
     if recheck_deadline:
         end = cutoff(lines, published, title)
         values["申报截止时间"] = end or None
+        if end != deadline and "政策摘要" not in locked:
+            suffix = f"\n\n申报截止日：{deadline}。"
+            summary = values.get("政策摘要") or ""
+            if summary.endswith(suffix):
+                values["政策摘要"] = summary.removesuffix(suffix) + (f"\n\n申报截止日：{end}。" if end and end != "长期" else "")
+        if "申报开始时间" not in locked and (not values.get("申报开始时间")
+                or values["申报开始时间"] in dates_in(sentence, published)):
+            values["申报开始时间"] = application_start(lines, published, end) or None
         evidence = dict(evidence)
         evidence.pop("申报截止时间", None)
         if "政策有效性" not in locked and evidence.get("政策有效性", {}).get("原句", "").startswith("按申报截止日推定："):
@@ -1449,6 +1482,7 @@ class PolicyCollector(NoticeCollector):
     def __init__(self, context):
         super().__init__(context)
         self.startup_events = {}
+        self.industry_posts = {}
         self.dipa_primary_pages = {}
         self._calendar_documents = {}
         self._missing_originals = None
@@ -1473,12 +1507,16 @@ class PolicyCollector(NoticeCollector):
             return False
         # An event venue in a separate clause does not restrict applicants' registration.
         for line in (part.strip() for text in lines for part in re.split(r"[，,。；;]", text)):
-            if (re.search(r"(?:须|应|限|仅|注册地|注册登记地|工商注册|纳税地|注册在|注册于|面向).{0,18}(?:区|市|省)(?:内|注册|登记|辖区|的企业|范围|$)"
+            if (re.search(r"(?:须|应(?!用)|限|仅|注册地|注册登记地|工商注册|纳税地|注册在|注册于|面向).{0,18}(?:区|市|省)(?:内|注册|登记|辖区|的企业|范围|$)"
                           r"|在.{2,12}[区市省](?:内|依法)?(?:注册|登记)", line)
                     or re.fullmatch(r".{2,22}(?:人民政府|科学技术委员会|科学技术局|人力资源和社会保障局)", line)):
                 # Joint calls may explicitly accept entities registered in Shanghai and other provinces.
                 eligible = REGION_LIST.sub(lambda m: "上海市" if "上海市" in m[0] else m[0], line)
                 if outside_policy_area(eligible, district):
+                    # A citywide call can route different districts to different submission offices.
+                    if (re.search(r"报(?:送)?(?:至)?.{2,10}区受理点", line)
+                            and any("市级受理点" in part for part in lines)):
+                        continue
                     return False
         return True
 
@@ -1529,9 +1567,10 @@ class PolicyCollector(NoticeCollector):
                 except FetchError:
                     self.ctx.log("warning", "原发布页未能读取，保留赛事转载和附件入口", primary)
             return raw
+        wechat = wechat_article_url(url, include_checksum=False)
         if url == OPC_URL:
             raw = self._js_browser().fetch_html(url).encode("utf-8")
-        elif wechat := wechat_article_url(url, include_checksum=False):
+        elif wechat:
             raw = self.wechat_html(url, wechat)
         elif url.startswith(startup_sh.SITE + "/cyds/"):
             browser = self._js_browser()
@@ -1545,7 +1584,9 @@ class PolicyCollector(NoticeCollector):
                 raw = browser.fetch_html(url, capture=capture).encode("utf-8")
         else:
             return super().article_html(url)
-        if "wechat_links" not in self.options:
+        if wechat in self.industry_posts:
+            self.snapshot(url, digest(["rendered", wechat]), raw, industry_wechat.SNAPSHOT_TYPE, 200)
+        elif "wechat_links" not in self.options:
             self.snapshot(url, digest(["rendered", url]), raw, "text/html", 200)
         return raw
 
@@ -1591,7 +1632,15 @@ class PolicyCollector(NoticeCollector):
             title, article, published, originals = super().parts(url, raw, listing_date, selectors=selectors | {
                 "title": "#activity-name", "article": "#js_content", "published": "#publish_time",
             })
-            if not published and (document := article.find_parent("html")):
+            document = article.find_parent("html")
+            if document and text_of(document.select_one("#js_name")) == industry_wechat.ACCOUNT:
+                industry_wechat.clean_body(article)
+                originals = archived_originals(url, title, article, raw, selectors["attachment"])
+                identity = (industry_wechat.short_link_identity(document) if urlsplit(url).path.startswith("/s/")
+                            else wechat_article_url(url, include_checksum=False))
+                if identity:
+                    originals = (replace(originals[0], identity_url=identity), *originals[1:])
+            if not published and document:
                 stamps = {match[1] for script in document.select("script:not([src])")
                           for match in WECHAT_CREATE_TIME.finditer(script.string or "")}
                 if len(stamps) == 1:
@@ -1773,6 +1822,7 @@ class PolicyCollector(NoticeCollector):
     def calendar_entries(self, number, title, target, start, end, tags, item=None):
         detail = CLOUD_DETAIL.fullmatch(target)
         files = []
+        failure = ""
         try:
             if detail and not target.startswith(CLOUD_MOBILE):
                 if row := self.calendar_document(detail[1]):
@@ -1798,7 +1848,7 @@ class PolicyCollector(NoticeCollector):
                     yield from entries
                     return
         except (FetchError, ValueError) as exc:
-            self.ctx.log("warning", f"月历《{title}》原站未取得，继续核对服务云：{exc}", target)
+            failure = str(exc)
         # Card dates describe the application window, never the publication date.
         parts = urlsplit(target)
         source = target if parts.scheme == "https" and parts.netloc == parts.hostname and host_allowed(
@@ -1806,7 +1856,13 @@ class PolicyCollector(NoticeCollector):
         period = f"月历申报时间：{start} 至 {end}"
         summary = f"{title}。{period}。申报条件及材料请核对原文。"
         item = item or dict(id=number, type="政策", link=target)
-        yield self.calendar_card(item, title, tags, source, start, end, summary, "月历卡片，原文待核对", files)
+        card = self.calendar_card(item, title, tags, source, start, end, summary, "月历卡片，原文待核对", files)
+        if failure:
+            if "<h2>关联文件正文</h2>".encode() in card.attachments[0].content:
+                self.ctx.log("info", f"月历《{title}》原站未取得（{failure}），已归档服务云关联正文", target)
+            else:
+                self.ctx.log("warning", f"月历《{title}》原站未取得（{failure}），未找到服务云关联正文", target)
+        yield card
 
     def calendar_archive(self, item, title, tags, summary, source, key, start, end):
         cfg = self.config["ssme_cloud"]
@@ -2100,7 +2156,7 @@ class PolicyCollector(NoticeCollector):
                         entry = replace(entry, values=entry.values | {"状态": f'{entry.values["状态"]} · 疑似重复待核对'})
                     self.ctx.emit(replace(entry, attachments=archived, policy_document_update=True))
             except ValueError as exc:
-                self.ctx.log("warning", str(exc), url)
+                message = f"《{title}》{exc}"
                 if results:
                     review = ocr_original(url, title, (), results, minimum, str(exc))
                     if wechat_article_url(url) and any(result.warning(minimum) for _, result in results):
@@ -2117,10 +2173,12 @@ class PolicyCollector(NoticeCollector):
                                 quotes["申报截止时间"]["来源"] = filename + " " + quotes["申报截止时间"]["来源"]
                             entry = replace(entry, policy_evidence=(draft.policy_evidence or {}) | quotes)
                             self.ctx.emit(replace(entry, attachments=(review,), policy_document_update=True))
+                            self.ctx.log("warning", f"{message}。已提取申报截止日 {deadline}，其余内容待核对", url)
                             continue
                         if quotes.get("日期冲突"):
                             draft = replace(draft, values=draft.values | {"状态": draft.values["状态"] + " · OCR申报日期冲突"})
                     self.ctx.emit(replace(draft, attachments=(review,), policy_document_update=True))
+                self.ctx.log("warning", message, url)
 
     @staticmethod
     def with_document_window(entry, lines, start, deadline):
@@ -2205,16 +2263,21 @@ class PolicyCollector(NoticeCollector):
                 return path, row.filename, row.sha256
         return None
 
+    def _missing_original_urls(self, since=None):
+        query = select(snapshots.c.request_url, snapshots.c.http_status).where(
+            snapshots.c.source_id == self.ctx.source_id, snapshots.c.http_status.in_((200, 404))
+        ).order_by(snapshots.c.last_seen_at, snapshots.c.id)
+        if since:
+            query = query.where(snapshots.c.last_seen_at >= since)
+        with self.ctx.db.engine.connect() as conn:
+            return {key for key, status in dict(conn.execute(query).all()).items() if status == 404}
+
     def recent_missing_original(self, url):
         if not url or getattr(self.ctx, "mode", None) != "incremental":
             return False
         if self._missing_originals is None:
             since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-            query = select(snapshots.c.request_url, snapshots.c.http_status).where(
-                snapshots.c.source_id == self.ctx.source_id, snapshots.c.last_seen_at >= since
-            ).order_by(snapshots.c.last_seen_at, snapshots.c.id)
-            with self.ctx.db.engine.connect() as conn:
-                self._missing_originals = {key for key, status in dict(conn.execute(query).all()).items() if status == 404}
+            self._missing_originals = self._missing_original_urls(since)
         if url in self._missing_originals:
             self._deferred_originals.add(url)
             return True
@@ -2226,17 +2289,58 @@ class PolicyCollector(NoticeCollector):
         host = (urlsplit(orig_url).hostname or "").lower()
         if not host_allowed(host, allowed_hosts):
             return fallback_url, None
-        try:
-            self.response_url = orig_url
-            raw = self.fetch(orig_url, cache_response=True)
-            text = raw.decode("utf-8", errors="ignore")[:2000]
-            return (fallback_url, None) if "页面不存在" in text else (self.response_url, raw)
-        except FetchError as exc:
-            reason = f"HTTP {exc.status}" if exc.status else str(exc)
-            self.ctx.log("warning", f"政策原文请求失败（{reason}），使用服务云转载内容", orig_url)
-            return fallback_url, None
+        self.response_url = orig_url
+        raw = self.fetch(orig_url, cache_response=True)
+        if "页面不存在" in raw.decode("utf-8", errors="ignore")[:2000]:
+            raise FetchError("页面不存在", 404)
+        return self.response_url, raw
 
-    def cloud_entries(self, item, listing_type, *, replay_urls=None, replay_pages=None):
+    def _with_cloud_snapshot(self, entry, original, code, published, content):
+        """Keep the working cloud link and attach only a corroborated, same-issue government page."""
+        if not published or not (urlsplit(original).hostname or "").endswith(".gov.cn"):
+            return entry
+        query = select(snapshots.c.content_gzip, snapshots.c.content_hash, snapshots.c.last_seen_at).where(
+            snapshots.c.source_id == self.ctx.source_id, snapshots.c.http_status == 200,
+            snapshots.c.request_url == original, snapshots.c.url == original,
+            snapshots.c.content_type.startswith("text/html")
+        ).order_by(snapshots.c.last_seen_at.desc(), snapshots.c.id.desc()).limit(1)
+        with self.ctx.db.engine.connect() as conn:
+            saved = conn.execute(query).first()
+        if not saved:
+            return entry
+        title = entry.values["政策名称"]
+        try:
+            raw = gzip.decompress(saved.content_gzip)
+            if hashlib.sha256(raw).hexdigest() != saved.content_hash:
+                return entry
+            heading, article, stamp, _ = self.parts(original, raw, "")
+        except (OSError, EOFError, zlib.error, ValueError):
+            return entry
+        if stamp != published or cloud_title_key(heading) != cloud_title_key(title):
+            return entry
+        lines = policy_lines(article)
+        copy = policy_lines(BeautifulSoup(content, "lxml"))
+        if not lines or not copy:
+            return entry
+        name = clean_filename(f"{title}-原站快照-{saved.last_seen_at[:10]}.html")
+        snapshot = Original("page_html", original, name, raw)
+        if re.sub(r"\s+", "", "".join(lines)) != re.sub(r"\s+", "", "".join(copy)):
+            # Different content is never resolved by recency or title similarity.
+            checked = self.config["ssme_cloud"].get("verified_deadline_snapshots", {}).get(code, {})
+            if (checked.get("original_sha256") != saved.content_hash
+                    or checked.get("reprint_sha256") != hashlib.sha256(content.encode()).hexdigest()):
+                self.ctx.log("warning", f"《{title}》原站快照与服务云正文不同，保留转载待核对", original)
+                return entry
+            end = cutoff(lines, published, title)
+            if not end:
+                return entry
+            entry = self.with_document_window(entry, lines, application_start(lines, published, end), end)
+            evidence = extraction_evidence(lines, entry.values, published, name, dates_only=True)
+            entry = replace(entry, policy_evidence=(entry.policy_evidence or {}) | evidence)
+            self.ctx.log("info", f"《{title}》按已核对的原站快照修正申报截止日为 {end}", original)
+        return replace(entry, attachments=(*entry.attachments, snapshot))
+
+    def cloud_entries(self, item, listing_type, *, replay_urls=None, replay_pages=None, missing_urls=()):
         title = clean(item.get("name") or item.get("title") or "")
         published = str(item.get("publishTime") or "")[:10]
         if not self.in_scope(title, published, metadata=item):
@@ -2259,13 +2363,24 @@ class PolicyCollector(NoticeCollector):
         allowed_original = bool(original) and host_allowed((urlsplit(original).hostname or "").lower(), allowed_hosts)
         if not fallback and not allowed_original:
             raise ValueError("企业服务云政策缺少可用来源标识")
+        missing = False
+        failure = ""
         if fallback and has_content and original == "https://www.sast.gov.cn/content.html":
             self.ctx.log("info", f"市科协链接缺少文章编号，采用服务云转载：{title}", fallback)
             url, original_raw = fallback, None
-        elif replay_urls is None and fallback and has_content and self.recent_missing_original(original):
+        elif fallback and has_content and (original in missing_urls if replay_urls is not None
+                                          else self.recent_missing_original(original)):
+            missing = allowed_original
             url, original_raw = fallback, None
         elif replay_urls is None:
-            url, original_raw = self._resolve_ssme_page(original, fallback, allowed_hosts)
+            try:
+                url, original_raw = self._resolve_ssme_page(original, fallback, allowed_hosts)
+            except FetchError as exc:
+                if not fallback or not has_content:
+                    raise
+                missing = exc.status == 404
+                failure = f"HTTP {exc.status}" if exc.status else str(exc)
+                url, original_raw = fallback, None
         elif allowed_original and (original in replay_urls or original in (replay_pages or {}) or not fallback):
             url, original_raw = (replay_pages or {}).get(original, (original, None))
         else:
@@ -2295,7 +2410,8 @@ class PolicyCollector(NoticeCollector):
                     title_conflict = True
                     url = fallback
             except ValueError:
-                self.ctx.log("warning", "原文页面无法提取政策正文，使用服务云转载内容", url)
+                reason = "原公众号已迁移" if (wechat_article_url(url) and "公众号已迁移".encode() in original_raw) else "原文页面无法提取政策正文"
+                self.ctx.log("warning", f"《{title}》{reason}，使用服务云转载内容" if has_content else f"《{title}》{reason}", url)
         if not url:
             raise ValueError("企业服务云政策的原文不匹配，且缺少可用来源标识")
         entries = preferred
@@ -2309,6 +2425,14 @@ class PolicyCollector(NoticeCollector):
                 "policy_reprint": True, "policy_title_conflict": title_conflict,
             })
         for entry in entries:
+            if missing:
+                restored = self._with_cloud_snapshot(entry, original, code, published, content)
+                if restored is not entry:
+                    self.ctx.log("info", f"《{title}》原文 HTTP 404，已配对原站历史快照并保留服务云链接", original)
+                    failure = ""
+                entry = restored
+            if failure:
+                self.ctx.log("warning", f"《{title}》政策原文请求失败（{failure}），使用服务云转载内容", original)
             aliases = entry.aliases
             if preferred and copy_key:
                 aliases = (*aliases, copy_key)
@@ -2353,6 +2477,8 @@ class PolicyCollector(NoticeCollector):
                 yield target, published
         if cfg := self.config.get("cqc_news"):
             yield from self.cqc_articles(cfg)
+        if albums := self.config.get("industry_wechat_albums"):
+            yield from industry_wechat.articles(self, albums)
 
     def leye_putuo_articles(self):
         links = self.config.get("leye_putuo_articles") or ()
@@ -2419,7 +2545,9 @@ class PolicyCollector(NoticeCollector):
 
     def replay(self):
         pages, request_pages = {}, {}
-        for url, requested, raw in self.cached("text/html", with_request_url=True):
+        missing = self._missing_original_urls()
+        for url, requested, raw in self.cached("text/html", with_request_url=True,
+                                               exclude=(industry_wechat.SNAPSHOT_TYPE, WECHAT_IMPORT_TYPE)):
             latest = pages.setdefault(url, raw)
             request_pages.setdefault(requested, (url, latest))
         self.dipa_primary_pages = request_pages
@@ -2448,6 +2576,12 @@ class PolicyCollector(NoticeCollector):
                     self.ctx.failure(f"创·在上海官网快照解析失败：{exc}", url)
                 continue
             endpoint = url.split("?", 1)[0]
+            if endpoint == industry_wechat.ENDPOINT:
+                try:
+                    industry_wechat.replay_page(self, url, raw)
+                except (ValueError, TypeError, AttributeError) as exc:
+                    self.ctx.failure(f"上海产业政策服务合集快照解析失败：{exc}", url)
+                continue
             if cqc and endpoint in {cqc["list_url"], cqc["detail_url"]}:
                 if endpoint == cqc["detail_url"]:
                     try:
@@ -2464,7 +2598,8 @@ class PolicyCollector(NoticeCollector):
             for item in info.get("dataList", []):
                 try:
                     category = "guidance" if item.get("newsCategory") == "政策法规" else "application"
-                    for entry in self.cloud_entries(item, category, replay_urls=known_urls, replay_pages=request_pages):
+                    for entry in self.cloud_entries(item, category, replay_urls=known_urls, replay_pages=request_pages,
+                                                    missing_urls=missing):
                         key = str(item.get("code") or entry.url)
                         if key not in seen:
                             self.ctx.emit(entry)
@@ -2475,18 +2610,29 @@ class PolicyCollector(NoticeCollector):
                     self.ctx.failure(f"企业服务云政策快照解析失败：{exc}", url)
         self.ctx.log("info", f"企业服务云快照重解析 · {len(seen)} 篇")
         # Resolve cloud aliases before a standalone HTML replay can create a second record.
-        super().replay((url, raw) for url, raw in pages.items() if url not in verified_pages)
-        wechat_urls = manual_wechat | ({wechat_article_url(url, include_checksum=False)
+        super().replay((url, raw) for url, raw in pages.items() if url not in verified_pages and url not in missing)
+        wechat_urls = manual_wechat | self.industry_posts.keys() | ({wechat_article_url(url, include_checksum=False)
                                        for url in (*self.leye_putuo_articles(), *known_urls)} - {""})
-        for url, raw in pages.items():
+        # Stream all WeChat variants in recency order, including manual imports and rotated checksums.
+        events = ((url, raw, None) for url, raw in pages.items()
+                  if url == OPC_URL or url in startup_dates or url in self.startup_events)
+        articles = ((row.url, raw, row.content_type) for row, raw in self._cached_responses(
+            snapshots.c.url.startswith("https://mp.weixin.qq.com/s") & snapshots.c.content_type.startswith("text/html")))
+        processed = set()
+        for url, raw, mime in chain(events, articles):
             identity = wechat_article_url(url, include_checksum=False)
-            if url != OPC_URL and url not in startup_dates and url not in self.startup_events and identity not in wechat_urls:
+            if mime and (identity not in wechat_urls or identity in processed):
                 continue
             self.ctx.heartbeat()
             try:
-                metadata = {"manual_wechat": True} if identity in manual_wechat else None
-                wechat_urls.discard(identity)
+                manual = identity in manual_wechat and mime != industry_wechat.SNAPSHOT_TYPE
+                metadata = {"manual_wechat": True} if manual else None
                 for entry in self.entries(url, raw, startup_dates.get(url, ""), metadata=metadata):
+                    if identity:
+                        canonical = entry.attachments[0].identity_url or identity
+                        if canonical in processed:
+                            continue
+                        processed.update((identity, canonical))
                     self.ctx.emit(replace(entry, attachments=self.replay_attachments(entry.attachments)))
             except (ValueError, RuntimeError) as exc:
                 self.ctx.failure(f"赛事官网或公众号快照解析失败：{exc}", url)
@@ -2727,13 +2873,23 @@ class PolicyCollector(NoticeCollector):
         if metadata is None and urlsplit(url).hostname == "shpolicy.ssme.sh.gov.cn" and copy_marker:
             metadata = {"policy_reprint": True, "policy_title_conflict": copy_marker.get("content") == "disputed"}
         reprint = isinstance(metadata, dict) and metadata.get("policy_reprint") is True
-        wechat = bool(wechat_article_url(url))
+        wechat = wechat_article_url(url, include_checksum=False)
+        album_post = self.industry_posts.get(wechat)
+        account = ""
         if wechat:
             manual_wechat = bool(metadata and metadata.get("manual_wechat"))
+            if manual_wechat:
+                album_post = None
             account = text_of(document.select_one("#js_name")) if document else ""
             if article.get("id") != "js_content" or not account:
                 raise ValueError("未读到公开微信文章正文或公众号名称，页面可能要求验证")
-            if not manual_wechat and not (metadata and metadata.get("matched_cloud_article")) and account != "乐业普陀":
+            if album_post:
+                album, listed_title, published = album_post
+                if account != industry_wechat.ACCOUNT or cloud_title_key(title) != cloud_title_key(listed_title):
+                    raise ValueError("上海产业政策服务推文的账号或标题与合集不一致")
+                if not industry_wechat.CATEGORY.match(title) or industry_wechat.OTHER_ZONE.search(title):
+                    return
+            elif not manual_wechat and not (metadata and metadata.get("matched_cloud_article")) and account != "乐业普陀":
                 raise ValueError("未读到乐业普陀公开原文，页面可能要求验证或属于其他公众号")
         article = article.select_one(".news_text") or article
         lines = document_text or policy_lines(article)
@@ -2742,14 +2898,15 @@ class PolicyCollector(NoticeCollector):
             return
         title = resolve_title(title, article, lines)
         learning = is_learning_activity(title, lines)
-        if (title in GENERIC_TITLES or NON_POLICY.search(title) or EXCLUDE_TOPICS.search(title)
+        if (title in GENERIC_TITLES or (not album_post and (NON_POLICY.search(title) or EXCLUDE_TOPICS.search(title)))
                 or is_selection_result(title, lines) or wechat and wechat_non_policy(title, lines)
                 or LEARNING_FORMAT.search(title) and LEARNING_RECAP.search(title)):
             return
         if not learning and (learning_title_candidate(title) or TRAINING_ONLY.search(title)):
             return
-        if wechat and not learning and not any(self.matches(title, {"type": kind, "require_relevance": not manual_wechat})
-                                             for kind in ("guidance", "application", "talent")):
+        if wechat and not album_post and not learning and not any(
+                self.matches(title, {"type": kind, "require_relevance": not manual_wechat})
+                for kind in ("guidance", "application", "talent")):
             return
         verified = self.config.get("verified_attachments", {}).get(url)
         if verified and verified["title"] != title:
@@ -2824,7 +2981,11 @@ class PolicyCollector(NoticeCollector):
             department = fallback_dept
         if not department and url.startswith(startup_sh.SITE + "/cyds/") and url not in self.startup_events:
             department = fallback_dept
-        if "普陀" in title or "普陀区" in department:
+        if album_post:
+            region = industry_region(album, title, lines, department)
+            if not region:
+                return
+        elif "普陀" in title or "普陀区" in department:
             region = "普陀区"
         elif re.search(r"国务院|全国|(?:组织)?申报国家", title) or department in {"国务院办公厅", "国务院", "工业和信息化部", "科学技术部", "科技部", "教育部", "共青团中央"}:
             region = "国家部委"
@@ -2844,7 +3005,8 @@ class PolicyCollector(NoticeCollector):
         if document_text:
             outline_article = BeautifulSoup("<div>" + "".join(f"<p>{escape(line)}</p>" for line in lines) + "</div>", "lxml").div
         outline, raw_summary = policy_outline(outline_article, lines)
-        summary = build_summary(raw_summary, lines, title)
+        summary_lines = industry_wechat.summary_lines(title, lines) if account == industry_wechat.ACCOUNT else lines
+        summary = build_summary(raw_summary, summary_lines, title)
         introduction_only = (len(lines) <= 2 and bool(images) and
                              bool(re.search(r"〔20\d{2}〕\d+号.{0,35}(?:公开发布|正式实施|正式施行)",
                                             "".join(lines))))
@@ -2906,11 +3068,15 @@ class PolicyCollector(NoticeCollector):
             originals = (repost, *originals[1:])
         names += [a.get_text(" ", strip=True) + "（小程序）"
                   for a in article.select("a[data-miniprogram-path]") if a.get_text(strip=True)]
-        if any("扫码下载附件" in line for line in lines):
+        if any("扫码下载附件" in line or account == industry_wechat.ACCOUNT and re.search(r"扫描(?:上方|下方)?二维码下载", line)
+               for line in lines):
             names.append("见原文附件清单（二维码）")
         if verified:
             files = {item.url: item for item in originals if item.role == "policy_attachment"}
             for item in verified["files"]:
+                for included in item.get("includes", ()):
+                    if included in files and not self.options.get("download_cached_attachments"):
+                        files[included] = replace(files[included], fetchable=False)
                 files[item["url"]] = Original("policy_attachment", item["url"], item["filename"],
                                                expected_sha256=item["sha256"])
             originals = (*[item for item in originals if item.role != "policy_attachment"],
@@ -2923,6 +3089,8 @@ class PolicyCollector(NoticeCollector):
         disputed = reprint and metadata.get("policy_title_conflict")
         key = f"policy-reprint-conflict:{url}" if disputed else url
         aliases = () if disputed else policy_aliases(url, title, lines, date_context)
+        if wechat and originals[0].identity_url and originals[0].identity_url not in aliases:
+            aliases = (*aliases, originals[0].identity_url)
         if wechat and document and (canonical := document.select_one("head link[rel=canonical], head meta[property='og:url']")):
             target = wechat_article_url(canonical.get("href") or canonical.get("content"), include_checksum=False)
             if target and target not in aliases:
@@ -2958,7 +3126,8 @@ class PolicyCollector(NoticeCollector):
             "原文目录": outline, "标题": title, "分类": kind, "标签": region,
             "文件信息": f"{originals[0].filename}（HTML，{len(originals[0].content)} 字节）",
             "上传人": "公开来源采集", "状态": state,
-        }, source_url, evidence_date=published, attachments=originals, aliases=aliases, policy_reprint=reprint or contest_repost)
+        }, source_url, evidence_date=published, attachments=originals, aliases=aliases,
+           policy_reprint=account == industry_wechat.ACCOUNT or reprint or contest_repost)
         date_attachment = (not document_text and not expiry and len(lines) <= 25
                            and re.search(r"申报|评选|报名|参赛|征集", title)
                            and any(is_policy_document(item.filename, title) for item in originals[1:]))

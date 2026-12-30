@@ -203,6 +203,14 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
         conn.execute(stmt.on_conflict_do_nothing())
         row = conn.execute(select(attachments).where(attachments.c.kind == kind,
             attachments.c.record_id == record_id, attachments.c.identity == identity)).mappings().one()
+    # A replay may otherwise write hundreds of MB of identical WeChat HTML to temporary files.
+    if (kind == "policies" and original.role == "page_html" and original.identity_url
+            and original.content and context.options.get("replay_cache")
+            and row["fetch_status"] == "downloaded" and not row["error_message"]
+            and row["source_url"] == url and row["filename"] == filename
+            and hashlib.sha256(original.content).hexdigest() == row["sha256"]
+            and archive_matches(original_path(db, row["relative_path"]), row["sha256"])):
+        return
     if original.content is None and (not original.fetchable or not context.options.get("download_attachments")):
         return
     download = original
@@ -210,8 +218,9 @@ def _register_original(db, kind, record_id, original, context, *, created_at=Non
     if original.role == "policy_attachment" and original.content is None:
         mirrors = db.config.get("sources", {}).get(context.source_id, {}).get("attachment_mirrors", {})
         if mirror := mirrors.get(url):
-            download = replace(original, url=mirror["url"])
             expected_sha256 = expected_sha256 or mirror["sha256"]
+            # Only this configured URL, with its pinned digest, can use a host outside the normal list.
+            download = replace(original, url=mirror["url"], expected_sha256=mirror["sha256"])
         delay = RETRY_DELAYS.get(row["error_message"])
         if (delay and not expected_sha256 and not context.options.get("download_cached_attachments")
                 and row["fetch_status"] == "failed"
@@ -278,8 +287,6 @@ def fetch_original(db, original, filename, context, *, expected_sha256=None):
     hosts = config.get("source_hosts", {}).get(context.source_id)
     if hosts is None:
         hosts = config["park_hosts"] if context.source_id == "ecnu_science_park" else config["paper_hosts"]
-    if original.expected_sha256 and expected_sha256 == original.expected_sha256:
-        hosts = [*hosts, urlsplit(original.url).hostname]
     with GuardedClient(timeout=http["timeout_seconds"], trust_env=False,
                        limits=httpx.Limits(max_keepalive_connections=0),
                       headers={"User-Agent": http["user_agent"], "Accept-Encoding": "identity"}) as client:
@@ -319,6 +326,9 @@ def open_original_response(client, url, target, private_networks, budget=None, i
 
 def fetch_original_attempt(client, db, original, filename, context, hosts, expected_sha256=None):
     url = original.url
+    # A verified mirror authorizes one exact URL, never its domain or other redirect targets.
+    pinned = (original.role == "policy_attachment" and expected_sha256 == original.expected_sha256
+              and re.fullmatch("[0-9a-f]{64}", expected_sha256 or ""))
     config = db.config["attachments"]
     idle = db.config["http"]["timeout_seconds"]
     budget = ReadBudget(config.get("total_timeout_seconds", idle * 6), config["max_bytes"],
@@ -332,7 +342,7 @@ def fetch_original_attempt(client, db, original, filename, context, hosts, expec
             raise LinkOnly("下载端口无效") from exc
         if (target.scheme not in {"http", "https"} or target.username is not None or
                 port not in (None, 443 if target.scheme == "https" else 80) or
-                not host_allowed(host, hosts)):
+                not (host_allowed(host, hosts) or (pinned and target.scheme == "https" and url == original.url))):
             raise LinkOnly("下载地址不在该来源的自动归档域名范围内")
         networks = private_networks_for(host, config)
         context.asset_wait()

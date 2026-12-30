@@ -10,11 +10,15 @@ CLOUD_POLICY_PREFIX = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code="
 def cloud_title_key(title):
     text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", title))
     text = text.removeprefix("【通知】").replace("“", "").replace("”", "")
+    # 服务云在市科委的这一系列通知中省略了“建设”。保留发文机关、年度和具体项目。
+    if re.fullmatch(r"上海市科学技术委员会关于发布20\d{2}年度创新生态计划国际科技合作项目申报指南的通知", text):
+        text = text.replace("创新生态计划", "创新生态建设计划")
     return re.sub(r"创[?•·]在上海(?=国际创新创业大赛)", "创·在上海", text)
 
 
 WECHAT_PUBLIC_HOST = "mp.weixin.qq.com"
 WECHAT_ACCOUNT_SUFFIX = "微信公众号"
+INDUSTRY_ACCOUNT = "上海产业政策服务"
 WECHAT_BATCH_LIMIT = 50
 WECHAT_PASTE_LIMIT = 60000
 WECHAT_LINK = re.compile(r"""https?://[^\s<>"',;，。；、！？）（【】《》“”‘’\[\]()]+""", re.I)

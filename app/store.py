@@ -25,7 +25,7 @@ from .patent_storage import (PATENT_METADATA_FIELDS, application_checksum_confli
                              document_revocation, revoked_patent_numbers,
                              save_patent_documents, save_patent_keys, source_patent_metadata)
 from .policy_calendar import policy_source_url
-from .policy_identity import CLOUD_POLICY_PREFIX, WECHAT_ACCOUNT_SUFFIX, cloud_title_key, wechat_article_url
+from .policy_identity import CLOUD_POLICY_PREFIX, INDUSTRY_ACCOUNT, WECHAT_ACCOUNT_SUFFIX, cloud_title_key, wechat_article_url
 from .schema import (APPLICATION_STATUS, LEARNING_ACTIVITY, OFFICIAL_REGISTRATION_CLOSED, PENDING_REASON,
                      POLICY_EVIDENCE, POLICY_REVIEW, PATENT_NUMBER_FIELDS, REVIEW, SPECS, clean_values)
 from .paper_text import CNKI_SOURCE, first_cnki_author, paper_text_changes
@@ -157,10 +157,37 @@ def local_date():
     return datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 
 
-def policy_attachment_missing(record_id):
+def policy_attachment_missing(record_id, covered=()):
     return select(attachments.c.id).where(attachments.c.kind == "policies",
         attachments.c.record_id == record_id, attachments.c.role == "policy_attachment",
+        attachments.c.id.not_in(covered) if covered else True,
         attachments.c.fetch_status.in_(("link_only", "failed"))).exists()
+
+
+def verified_policy_files(db, row):
+    if db is None or row.get("source_id") != "shanghai_policies":
+        return None
+    verified = db.config["sources"]["shanghai_policies"].get("verified_attachments", {}).get(row["source_url"])
+    return verified if verified and verified["title"] == row["values"].get("政策名称") else None
+
+
+def covered_policy_files(db, conn, row, verified):
+    """Match failed standalone links only to an intact, reviewed combined file of this notice."""
+    combined = {f["url"]: f for f in verified["files"] if f.get("includes")}
+    if not combined:
+        return ()
+    from .attachments import archive_matches, original_path
+    files = conn.execute(select(attachments.c.id, attachments.c.source_url, attachments.c.fetch_status,
+                                attachments.c.relative_path, attachments.c.sha256).where(
+        attachments.c.kind == "policies", attachments.c.record_id == row["id"],
+        attachments.c.role == "policy_attachment")).all()
+    covered = set()
+    for file in files:
+        case = combined.get(file.source_url)
+        if (case and file.fetch_status in ("downloaded", "manual")
+                and archive_matches(original_path(db, file.relative_path), file.sha256, case["sha256"])):
+            covered.update(case["includes"])
+    return tuple(f.id for f in files if f.source_url in covered and f.fetch_status in ("failed", "link_only"))
 
 
 def policy_archive_status(query):
@@ -192,6 +219,12 @@ def record_view(kind, row, *, as_of=None, db=None, conn=None):
         values["发布部门"] = source
     evidence = values.pop("_policy_evidence", {})
     missing = result.pop("missing_policy_attachment", False)
+    if missing and db is not None and conn is not None:
+        covered = result.get("covered_policy_files")
+        if covered is None and (verified := verified_policy_files(db, row)):
+            covered = covered_policy_files(db, conn, row, verified)
+        if covered:
+            missing = conn.scalar(select(policy_attachment_missing(row["id"], covered)))
     reason = ""
     start = values.get("申报开始时间")
     deadline = values.get("申报截止时间")
@@ -581,6 +614,7 @@ def upsert_entry(conn, source_id, entry, *, return_id=False, prior_faculty=None,
     if entry.kind == "policies":
         previous = found["values"] if found else {}
         previous_is_reprint = bool(found and (urlsplit(found["source_url"]).hostname == "shpolicy.ssme.sh.gov.cn"
+                                   or previous.get("来源") == INDUSTRY_ACCOUNT + WECHAT_ACCOUNT_SUFFIX
                                    or (previous.get("来源") or "").startswith(("企业服务云转载", "赛事平台转载"))))
         campus_copy = (found and (urlsplit(found["source_url"]).hostname or "").endswith(".gov.cn")
                        and (urlsplit(entry.url).hostname or "").endswith(".edu.cn"))

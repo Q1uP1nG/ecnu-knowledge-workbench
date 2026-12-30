@@ -24,6 +24,7 @@ class PolicySources(TestCase):
     def setUp(self):
         config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
         self.config = config["sources"]["shanghai_policies"]
+        self.config["industry_wechat_albums"] = {}
         self.ctx = SimpleNamespace(config=self.config, db=SimpleNamespace(config=config), options={"max_policies": 0},
                                    source_id="shanghai_policies", partial=False, log=Mock(), failure=Mock(), heartbeat=Mock(), emit=Mock())
         self.collector = PolicyCollector(self.ctx)

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from io import BytesIO
 from pathlib import Path
@@ -159,6 +160,9 @@ class PolicyAudit(TestCase):
             self.assertEqual(entry.url, expected)
             self.assertIn(notice["content"], entry.attachments[0].content.decode())
             self.assertEqual(entry.values["申报截止时间"], end)
+            if source == broken:
+                self.assertTrue(any(a[0] == "info" and "已归档服务云关联正文" in a[1]
+                                    for a, _ in self.ctx.log.call_args_list))
             legacy = dict(id=123, source_id="shanghai_policies", source_url=source, values=entry.values)
             with self.db.engine.connect() as conn:
                 self.assertEqual(record_view("policies", legacy, db=self.db, conn=conn)["source_url"], expected)
@@ -374,6 +378,36 @@ class PolicyAudit(TestCase):
             reviewed = archived_policy_values(self.db, conn, row | {"locked_fields": ["申报截止时间"]}, "2026-12-24")
             self.assertEqual(reviewed["申报截止时间"], "2025-01-08")
 
+    def test_completion_and_age_dates_are_not_application_windows(self):
+        from app.collectors.policies import application_start, archived_policy_values, cutoff
+
+        completion = "2.申报项目的完成时间范围为2025年10月16日至2026年10月15日。"
+        online = "线上申报受理时间为2026年10月21日至2026年11月18日，逾期不予受理。"
+        age = "2026年东方英才计划申报人年龄的计算，截至2026年1月1日。"
+        published = "2026-10-20"
+        self.assertEqual(cutoff([age], published, self.title), "")
+        self.assertEqual(cutoff([age + online], published, self.title), "2026-11-18")
+        self.assertEqual(cutoff([completion, online], published, self.title), "2026-11-18")
+        self.assertEqual(application_start([completion, online], published, "2026-11-18"), "2026-10-21")
+        raw = self.raw.replace(b"</article>", f"<p>{completion}</p><p>{online}</p></article>".encode())
+        values = {"政策名称": self.title, "政策发布时间": published,
+                  "申报开始时间": "2025-10-16", "申报截止时间": "2026-10-15",
+                  "政策摘要": "申报条件\n\n申报截止日：2026-10-15。",
+                  "_policy_evidence": {"申报截止时间": {"值": "2026-10-15", "原句": completion}}}
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, self.ctx.source_id, Entry("policies", self.url, {"政策名称": self.title},
+                                                                  self.url), return_id=True)
+            stored = store_content(self.db, [raw], "text/html", html=True)
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="page_html",
+                identity=self.url, source_url=self.url, filename="通知.html", fetch_status="downloaded", **stored))
+            row = dict(id=ident, values=values, source_url=self.url)
+            fixed = archived_policy_values(self.db, conn, row, published)
+            self.assertEqual((fixed["申报开始时间"], fixed["申报截止时间"]), ("2026-10-21", "2026-11-18"))
+            self.assertEqual(fixed["政策摘要"], "申报条件\n\n申报截止日：2026-11-18。")
+            self.assertIn("线上申报受理时间", fixed["_policy_evidence"]["申报截止时间"]["原句"])
+            locked = archived_policy_values(self.db, conn, row | {"locked_fields": ["申报开始时间"]}, published)
+            self.assertEqual(locked["申报开始时间"], "2025-10-16")
+
     def test_official_body_precedes_corrupted_cloud_copy(self):
         entry, = self.cloud()
         self.assertIn("互联网+", entry.values["资助金额/力度"])
@@ -451,6 +485,198 @@ class PolicyAudit(TestCase):
         self.assertEqual([a["href"] for a in doc.select("aside a")], [mirror, combined])
         replay, = self.collector.entries(source, raw, "2030-11-02")
         self.assertEqual([f.url for f in replay.attachments[1:]], [broken, combined])
+
+    def test_cloud_404_keeps_a_verified_snapshot_without_replacing_the_working_link(self):
+        self.ctx.dry_run = False
+        self.ctx.active = Mock()
+        self.ctx.mode = "incremental"
+        body = ("<p>本市科技创新企业可申报项目补贴，申请单位对材料的真实性负责。</p>"
+                "<p>网上申报时间：11月2日至12月18日</p><p>上海市普陀区科学技术委员会</p><p>2030年11月1日</p>")
+        raw = (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1>'
+               f'<div class="titles">2030-11-02</div><article class="wp_articlecontent">{body}</article>').encode()
+        self.collector.snapshot(self.url, "gov", raw, "text/html", 200)
+        item = self.item | {"content": body}
+        with patch.object(self.collector, "fetch", side_effect=FetchError("HTTP 404", 404)):
+            entry, = self.collector.cloud_entries(item, "application")
+        self.assertTrue(entry.policy_reprint)
+        self.assertTrue(entry.url.endswith("code=cloud-one"))
+        self.assertEqual([f.role for f in entry.attachments], ["policy_reprint", "page_html"])
+        self.assertEqual(entry.attachments[-1].content, raw)
+        self.assertIn("快照", entry.attachments[-1].filename)
+        self.collector.snapshot(self.url, "gov", b"gone", "text/html", 404)
+        collector = PolicyCollector(self.ctx)
+        with patch.object(collector, "fetch", side_effect=AssertionError("近期 404 不重复请求")):
+            cached, = collector.cloud_entries(item, "application")
+            self.assertEqual(cached.attachments, entry.attachments)
+            for changed in ({"name": "关于开展其他科技创新企业扶持项目申报的通知"}, {"publishTime": "2030-10-15"},
+                            {"content": body.replace("12月18日", "11月30日")}):
+                other, = collector.cloud_entries(item | changed, "application")
+                self.assertEqual([f.role for f in other.attachments], ["policy_reprint"])
+        self.assertTrue(any(self.title in args[1] for args, _ in self.ctx.log.call_args_list))
+
+    def test_replay_obeys_latest_original_status_and_checks_body_before_restoring(self):
+        self.ctx.dry_run = False
+        self.ctx.active = Mock()
+        raw = self.raw.replace(b"</article>", "<p>网上申报时间：11月2日至12月18日</p></article>".encode())
+        copy = self.item | {"content": "<p>网上申报时间：11月2日至11月30日</p><p>请申请企业按时提交。</p>"}
+        payload = json.dumps({"data": {"respData": {"dataList": [copy]}}}).encode()
+        self.collector.snapshot(self.url, "gov", raw, "text/html", 200)
+        self.collector.snapshot(self.url, "gov", b"gone", "text/html", 404)
+        self.collector.snapshot("https://shpolicy.ssme.sh.gov.cn/api", "cloud", payload, "application/json", 200)
+        with patch.object(self.collector, "fetch", side_effect=AssertionError("重放不能联网")):
+            self.collector.replay()
+            self.ctx.emit.assert_called_once()
+            entry = self.ctx.emit.call_args.args[0]
+            self.assertTrue(entry.policy_reprint)
+            self.assertEqual(entry.values["申报截止时间"], "2030-11-30")
+            self.assertEqual([file.role for file in entry.attachments], ["policy_reprint"])
+            self.ctx.emit.reset_mock()
+            self.collector.snapshot(self.url, "gov", raw, "text/html", 200)
+            self.collector.replay()
+            self.ctx.emit.assert_called_once()
+            self.assertEqual(self.ctx.emit.call_args.args[0].url, self.url)
+
+    def test_snapshot_deadline_review_is_bound_to_both_versions(self):
+        self.ctx.active = Mock()
+        self.ctx.dry_run = False
+        body = "<p>申报企业需符合本市科技创新扶持条件。</p><p>网上申报时间：11月2日至12月18日</p>"
+        copy = body.replace("12月18日", "11月30日")
+        raw = (f'<meta charset="utf-8"><h1 class="title-info">{self.title}</h1>'
+               f'<div class="titles">2030-11-02</div><article class="wp_articlecontent">{body}</article>').encode()
+        self.collector.snapshot(self.url, "gov", raw, "text/html", 200)
+        self.ctx.config["ssme_cloud"]["verified_deadline_snapshots"] = {"cloud-one": {
+            "original_sha256": hashlib.sha256(raw).hexdigest(), "reprint_sha256": hashlib.sha256(copy.encode()).hexdigest()}}
+        with patch.object(self.collector, "fetch", side_effect=FetchError("HTTP 404", 404)):
+            def read(content):
+                entry, = self.collector.cloud_entries(self.item | {"content": content}, "application")
+                return entry
+
+            fixed = read(copy)
+            self.assertEqual(fixed.values["申报截止时间"], "2030-12-18")
+            self.assertEqual(fixed.policy_evidence["申报截止时间"]["来源"], fixed.attachments[-1].filename)
+            self.assertEqual(read(copy + "<p>更正通知</p>").values["申报截止时间"], "2030-11-30")
+            self.collector.snapshot(self.url, "gov", raw.replace(b"18", b"19"), "text/html", 200)
+            self.assertEqual(read(copy).values["申报截止时间"], "2030-11-30")
+
+    def test_cloud_notice_uses_the_exact_science_program_title_variant(self):
+        title = "上海市科学技术委员会关于发布2026年度创新生态建设计划“国际科技合作”项目申报指南的通知"
+        short = title.replace("生态建设计划", "生态计划")
+        body = "<p>支持国际科技合作项目。网上申报时间为2026年5月15日至6月3日。</p><p>上海市科学技术委员会</p><p>2026年5月8日</p>"
+        item = self.item | {"name": short, "publishTime": "2026-05-08", "content": body}
+        raw = f'<meta charset="utf-8"><h1 class="title-info">{title}</h1><article class="wp_articlecontent">{body}</article>'.encode()
+        old, = self.cloud(raw=self.raw, **item)
+        current, = self.cloud(raw=raw, **item)
+        self.assertFalse(current.policy_reprint)
+        self.assertEqual(current.values["政策名称"], title)
+        with self.db.write() as conn:
+            _, old_id = upsert_entry(conn, self.ctx.source_id, old, return_id=True)
+            self.assertEqual(upsert_entry(conn, self.ctx.source_id, current, return_id=True), ("updated", old_id))
+        for other in [short.replace("2026", "2027"), short.replace("国际科技合作", "科技服务")]:
+            mismatch, = self.cloud(raw=raw, **(item | {"name": other}))
+            self.assertTrue(mismatch.policy_reprint)
+
+    def test_combined_notice_only_covers_named_forms_while_the_checked_copy_is_intact(self):
+        url = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=cloud-one"
+        combined = "https://www.shpt.gov.cn/forms.doc"
+        broken = "http://single.ssme.sh.gov.cn/first.doc"
+        data = bytes.fromhex("d0cf11e0a1b11ae1") + b"body"
+        self.ctx.config["verified_attachments"] = {url: {"title": self.title, "files": [
+            {"url": combined, "filename": "通知（含附表）.doc", "sha256": hashlib.sha256(data).hexdigest(),
+             "includes": [broken]}]}}
+        item = self.item | {"attachments": [{"url": broken, "name": "表一.doc"}]}
+        entry, = self.collector.cloud_entries(item, "application", replay_urls=set())
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, self.ctx.source_id, entry, return_id=True)
+            stored = store_content(self.db, [data], "application/msword")
+            for link, name, status in [(combined, "通知（含附表）.doc", "downloaded"), (broken, "表一.doc", "failed")]:
+                conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="policy_attachment",
+                    identity="policy_attachment:" + link, source_url=link, filename=name, fetch_status=status,
+                    **(stored if status == "downloaded" else {})))
+        sheet = load_workbook(BytesIO(excel_file(self.db, None, kind="policies"))).active
+        self.assertEqual(sheet["L2"].value, "通知（含附表）.doc")
+        self.assertNotIn("有附件未取得", sheet["Y2"].value or "")
+        path, _ = bundle_file(self.db, None, scope="policies")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with ZipFile(path) as package:
+            self.assertNotIn(broken, package.read("manifest.csv").decode("utf-8-sig"))
+        (self.db.attachment_root / stored["relative_path"]).write_bytes(b"corrupt")
+        sheet = load_workbook(BytesIO(excel_file(self.db, None, kind="policies"))).active
+        self.assertIn("表一.doc（未取得）", sheet["L2"].value)
+        self.assertIn("有附件未取得", sheet["Y2"].value)
+
+    def test_verified_original_pdf_is_not_a_second_application_form(self):
+        source = "https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=cloud-one"
+        pdf = "https://sheitc.sh.gov.cn/notice.pdf"
+        data = b"%PDF-1.4\n%%EOF"
+        self.ctx.config["verified_attachments"] = {source: {"title": self.title, "files": [
+            {"url": pdf, "filename": "通知原文.pdf", "sha256": hashlib.sha256(data).hexdigest(), "original": True}]}}
+        entry, = self.collector.cloud_entries(self.item, "application", replay_urls=set())
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, self.ctx.source_id, entry, return_id=True)
+            stored = store_content(self.db, [data], "application/pdf")
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="policy_attachment",
+                identity="policy_attachment:" + pdf, source_url=pdf, filename="通知原文.pdf", fetch_status="downloaded",
+                **stored))
+        sheet = load_workbook(BytesIO(excel_file(self.db, None, kind="policies"))).active
+        self.assertEqual((sheet["K2"].value, sheet["L2"].value), ("通知原文.pdf", "无"))
+        path, _ = bundle_file(self.db, None, scope="policies")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with ZipFile(path) as package:
+            self.assertIn("policy_original", package.read("manifest.csv").decode("utf-8-sig"))
+        self.ctx.config["verified_attachments"][source]["files"][0]["sha256"] = "b" * 64
+        sheet = load_workbook(BytesIO(excel_file(self.db, None, kind="policies"))).active
+        self.assertNotEqual(sheet["K2"].value, "通知原文.pdf")
+        path, _ = bundle_file(self.db, None, scope="policies")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with ZipFile(path) as package:
+            bundled = load_workbook(BytesIO(package.read("华东师大扶持政策.xlsx"))).active
+            self.assertEqual(sheet["K2"].value, bundled["K2"].value)
+            self.assertNotIn("通知原文.pdf", [Path(n).name for n in package.namelist()])
+
+    def test_verified_qr_mirror_is_pinned_without_allowing_the_whole_host(self):
+        matches = [(url, file) for url, file in self.ctx.config["attachment_mirrors"].items()
+                   if "LOCAL_20260919010530" in url and "ncstatic.clewm.net" in file["url"]]
+        self.assertEqual({Path(f["url"]).suffix for _, f in matches}, {".docx", ".pdf", ".xlsx"})
+        self.assertNotIn("ncstatic.clewm.net", self.db.config["attachments"]["source_hosts"][self.ctx.source_id])
+        self.ctx.active = Mock()
+        self.ctx.options["download_attachments"] = True
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, self.ctx.source_id, Entry("policies", self.url, {"政策名称": self.title},
+                                                                  self.url), return_id=True)
+        for url, mirror in matches:
+            with patch("app.attachments.fetch_original", side_effect=ValueError("校验失败")) as fetch:
+                register_original(self.db, "policies", ident, Original("policy_attachment", url, "申报材料"), self.ctx)
+                self.assertEqual(fetch.call_args.args[1].expected_sha256, mirror["sha256"])
+                self.assertEqual(fetch.call_args.kwargs["expected_sha256"], mirror["sha256"])
+
+    def test_qr_hint_only_resolves_for_all_the_pages_verified_mirrors(self):
+        data = b"%PDF-1.4\n%%EOF"
+        source, pinned = "https://mp.weixin.qq.com/s/testing", "https://ncstatic.clewm.net/file.pdf"
+        origin = "http://single.ssme.sh.gov.cn/file.pdf"
+        self.ctx.config["attachment_mirrors"] = {origin: {
+            "url": pinned, "sha256": hashlib.sha256(data).hexdigest(), "qr_page": source}}
+        entry = Entry("policies", source, {"政策名称": self.title, "政策附件": "见原文附件清单（二维码）"}, source)
+        with self.db.write() as conn:
+            _, ident = upsert_entry(conn, self.ctx.source_id, entry, return_id=True)
+            stored = store_content(self.db, [data], "application/pdf")
+            conn.execute(attachments.insert().values(kind="policies", record_id=ident, role="policy_attachment",
+                identity="policy_attachment:" + origin, source_url=pinned, filename="申报书.pdf", fetch_status="downloaded",
+                **stored))
+
+        def index():
+            path, _ = bundle_file(self.db, None, scope="policies")
+            self.addCleanup(path.unlink, missing_ok=True)
+            with ZipFile(path) as package:
+                return package.read("manifest.csv").decode("utf-8-sig")
+
+        self.assertNotIn("attachment_hint", index())
+        def exported_names():
+            return load_workbook(BytesIO(excel_file(self.db, None, kind="policies"))).active["L2"].value
+
+        self.assertEqual(exported_names(), "申报书.pdf")
+        (self.db.attachment_root / stored["relative_path"]).write_bytes(b"changed")
+        self.assertIn("attachment_hint", index())
+        self.assertEqual(exported_names(), "申报书.pdf（未取得）")
 
     def test_cloud_verified_page_needs_a_matching_title(self):
         corrected = "https://www.shpt.gov.cn/notice.html"

@@ -911,7 +911,8 @@ class FullLibrary(unittest.TestCase):
 
     def test_unlimited_notices_pass_configured_page_limit_and_keep_guard(self):
         collector = self.collector(PolicyCollector, POLICY)
-        collector.config = collector.config | {"page_limit": 1, "full_page_limit": 100, "direct_urls": [], "cqc_news": None, "startup_sh": False, "listings": [
+        collector.config = collector.config | {"industry_wechat_albums": {}, "page_limit": 1, "full_page_limit": 100,
+                                               "direct_urls": [], "cqc_news": None, "startup_sh": False, "listings": [
             {"url": "https://kjy.ecnu.edu.cn/list1.htm", "type": "application"},
         ]}
         collector.ctx.log = Mock()
@@ -1379,6 +1380,19 @@ class FullLibrary(unittest.TestCase):
             with self.assertRaisesRegex(LinkOnly, "非公网"):
                 fetch_original(self.db, Original("policy_attachment", target), "demo.pdf", ctx)
         self.assertEqual(send.call_count, 1)
+
+    def test_verified_attachment_exception_is_limited_to_configured_url(self):
+        from app.attachments import LinkOnly
+
+        ctx = SimpleNamespace(source_id=POLICY, asset_wait=Mock(), log=Mock(), wait=Mock())
+        url = "https://ncstatic.clewm.net/checked.pdf"
+        item = Original("policy_attachment", url, "表格.pdf", expected_sha256="1" * 64)
+        for redirect in ("/other.pdf", "https://other.ncstatic.clewm.net/checked.pdf"):
+            with self.subTest(redirect=redirect), patch("app.attachments.open_original_response",
+                    return_value=httpx.Response(302, headers={"Location": redirect})) as request:
+                with self.assertRaisesRegex(LinkOnly, "域名范围"):
+                    fetch_original(self.db, item, "表格.pdf", ctx, expected_sha256=item.expected_sha256)
+                request.assert_called_once()
 
     def test_attachment_http_and_redirect_pick_real_ports_and_keep_original_host(self):
         ctx = SimpleNamespace(source_id=POLICY, asset_wait=Mock(), log=Mock(), wait=Mock())

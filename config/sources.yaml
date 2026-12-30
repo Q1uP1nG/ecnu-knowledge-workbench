@@ -563,6 +563,13 @@ sources:
         - filename: 附件4：参赛承诺书.doc
           url: https://www.bjtzh.gov.cn/bjtz/fileDir/resource/cms/2025/12/2025121000525599955.doc
           sha256: 55ea21ffeac18c1146046f4e7573b6a63a7385f649be748c9bd2c36aa6dd13a6
+      https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=3ce44dd6-57dd-4950-a58f-4e2d97c2cc67:
+        title: 上海市经济信息化委关于组织开展上海市未来产业试验场和加速器申报工作的通知
+        files:
+        - filename: 上海市经济信息化委关于组织开展上海市未来产业试验场和加速器申报工作的通知.pdf
+          url: https://sheitc.sh.gov.cn/cmsres/cb/cbc64ef42cec48808294a403834563d3/9c16aff5ee7e4509d47138a15283a729.pdf
+          sha256: 06190c593e7443d95380b38b256894637d37e150a2bb56bb08e605ad5ff20f96
+          original: true
       https://shpolicy.ssme.sh.gov.cn/knowledge/#/home?code=6dabd542-531c-41aa-ae50-b89699d3bd9f:
         title: 关于开展2026年上海市产业质量攻关项目成果申报工作的通知
         landing: https://scjgj.sh.gov.cn/910/20260722/2c984a729eef30f0019f8762e183467d.html
@@ -570,6 +577,9 @@ sources:
         - filename: 上海市产业质量攻关项目成果申报通知（含附件1评价指引和附件2申报汇总表）.doc
           url: https://scjgj.sh.gov.cn/cmsres/f5/f5b0c20fe57141559d89e8db1810dc7f/533920ecc96ccf5f74004698f1dbc0ee.doc
           sha256: 5ef5a8455e946349692b24be3272b1beb08b12be503608260583f978c0bf89d0
+          includes:
+          - http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260722012047QdnnTW.doc?attname=%E9%99%84%E4%BB%B622026%E5%B9%B4%E4%B8%8A%E6%B5%B7%E5%B8%82%E4%BA%A7%E4%B8%9A%E8%B4%A8%E9%87%8F%E6%94%BB%E5%85%B3%E9%A1%B9%E7%9B%AE%E6%88%90%E6%9E%9C%E7%94%B3%E6%8A%A5%E6%B1%87%E6%80%BB%E8%A1%A8.doc
+          - http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260722012047aSbTdy.doc?attname=%E9%99%84%E4%BB%B61%E4%B8%8A%E6%B5%B7%E5%B8%82%E4%BA%A7%E4%B8%9A%E8%B4%A8%E9%87%8F%E6%94%BB%E5%85%B3%E9%A1%B9%E7%9B%AE%E6%88%90%E6%9E%9C%E8%AF%84%E4%BB%B7%E6%8C%87%E5%BC%95.doc
     attachment_mirrors:
       https://wzq.ecnu.edu.cn/_upload/article/files/b1/94/2bb0c2164026853ec335228aae00/2cf8ec25-4765-48d9-94b0-2efe767fada7.pdf:
         url: https://kjy.ecnu.edu.cn/_upload/article/files/b1/94/2bb0c2164026853ec335228aae00/2cf8ec25-4765-48d9-94b0-2efe767fada7.pdf
@@ -638,12 +648,30 @@ sources:
       http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260410005255QgLwuP.docx?attname=2026%E5%B9%B4%E4%B8%8A%E6%B5%B7%E5%B8%82%E7%A7%91%E5%8D%8F%E5%AD%A6%E4%BC%9A%E5%88%9B%E6%96%B0%E5%8F%91%E5%B1%95%E9%A1%B9%E7%9B%AE%E7%94%B3%E6%8A%A5%E8%A1%A8.docx:
         url: https://www.sast.sh.cn/kxgl/sys/common/static/附件4：2026年上海市科协学会创新发展项目申报表_1775712150730.docx
         sha256: fce782f0bc21c1f9f337ec11f8e93c47379ba6c41d3f1b735a98352a90293eb5
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919010530DWBLQz.xlsx?attname=2026%E5%B9%B4%E5%BA%A6%E4%B8%8A%E6%B5%B7%E5%B8%82%E5%88%9B%E6%96%B0%E5%9E%8B%E4%BC%81%E4%B8%9A%E6%80%BB%E9%83%A8%E7%94%B3%E6%8A%A5%E8%A1%A8%28Excel%E6%A0%BC%E5%BC%8F%29.xlsx:
+        url: https://ncstatic.clewm.net/rsrc/2026/0911/14/7fbcc57d0062429bbdfaeccb36c098f7.xlsx
+        qr_page: https://mp.weixin.qq.com/s/V1EjxPUw2Z4RX1y9eUuElg
+        sha256: 5462c3666d43dce37c2c8687c9c0ba052a3184aab45928a5825dbbd1d9a8356b
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919010530mcRcra.docx?attname=%3C%E7%AC%AC%E5%9B%9B%E6%89%B9%E4%B8%8A%E6%B5%B7%E5%B8%82%E5%88%9B%E6%96%B0%E5%9E%8B%E4%BC%81%E4%B8%9A%E6%80%BB%E9%83%A8%E7%94%B3%E6%8A%A5%E4%BC%81%E4%B8%9A%E6%9D%90%E6%96%99%E6%B8%85%E5%8D%95%3E.docx:
+        url: https://ncstatic.clewm.net/rsrc/2026/0911/13/89b31e04b5cc41758a72aee00baac66d.docx
+        qr_page: https://mp.weixin.qq.com/s/V1EjxPUw2Z4RX1y9eUuElg
+        sha256: 976633e1c2e11493a17d1622078c22117772a1054e2e35ca89a3b12e725f8ef6
+      http://single.ssme.sh.gov.cn/api/io/file/data/clickpaas/files/cpfile/t_K3000901/LOCAL_20260919010530oeNNba.pdf?attname=%E5%85%B3%E4%BA%8E%E5%8D%B0%E5%8F%91%3C%E4%B8%8A%E6%B5%B7%E5%B8%82%E5%88%9B%E6%96%B0%E5%9E%8B%E4%BC%81%E4%B8%9A%E6%80%BB%E9%83%A8%E8%AE%A4%E5%AE%9A%E7%AE%A1%E7%90%86%E5%8A%9E%E6%B3%95%3E%E7%9A%84%E9%80%9A%E7%9F%A5.pdf:
+        url: https://ncstatic.clewm.net/rsrc/2026/0911/14/edc0acbd21cb4dc9ae828f77b06ff873.pdf
+        qr_page: https://mp.weixin.qq.com/s/V1EjxPUw2Z4RX1y9eUuElg
+        sha256: 5629aec6abc6b22e612fb0b4d7e9846dcc6805b7544c1ca3f7ffbb786d4186ff
     ssme_cloud:
       calendar_url: https://shqyfw.h5yunban.cn/qyfwyl-v2/cgi-bin/common-api/activity-policy-info/list
       enabled: true
       url: https://shpolicy.ssme.sh.gov.cn/governmentCloudApi/chatSNet/policyDoc
+      # 已核对的同一版上海市科委原文与服务云转载。两端任一内容变化均需重新核对。
+      verified_deadline_snapshots:
+        a217b9cc-8464-4609-a204-4ab87e831881:
+          original_sha256: 778e2df5c8c5271f8452e5849877539c632c14518351b18655e4e4ec1a95f41e
+          reprint_sha256: 7d439b65da784c72466b2ff5219f802955eeb60767405dddd620ee832668780e
       # Same notices on the issuing authority's website when the feed links to WeChat or a moved page.
       verified_originals:
+        53f4e261-716d-4c08-ad21-7431e2e5bd6b: https://www.shcn.gov.cn/col8342/20260827/1317323.html
         4027455c-dd92-429a-a27c-e848a3fab0ab: https://stcsm.sh.gov.cn/zwgk/kjzc/zcwj/qtzcwj/20260615/799f411dd31a42dfb9fcdfb58bdde81e.html
         9a8a460e-5c5a-42cf-9717-6bf4c52016ea: https://www.shpt.gov.cn/zhengwu/sbzn-yspt/2026/197/204630.html
         b156c210-648f-4ab1-a118-764e1bb77b18: https://www.shpt.gov.cn/zhengwu/sbzn-yspt/2026/194/204561.html
@@ -660,6 +688,13 @@ sources:
     direct_urls:
       - {url: "https://sopc.xy-nova.com/", render_js: true}
     leye_putuo_articles: []
+    # 上海产业政策服务，地区合集优先，同一篇文章只处理一次。
+    industry_wechat_albums:
+      上海市: "2477806290543673347"
+      普陀区: "2457576017860116480"
+      政策合集: "2331724262543605760"
+      专精特新: "2331726458882506753"
+      服务业: "2434375228337569793"
     listings:
       # 乐业普陀常设办事指南，2016 是站点目录名。
       - url: "https://site.maybe88.com/cyh/2016/cyh/wxcyh/public/index.php/home/policy?local=1&category=3&district=9"

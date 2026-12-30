@@ -15,7 +15,7 @@ from app.attachments import store_content
 from app.collectors.notices import NoticeCollector
 from app.collectors.policies import (PolicyCollector, extract_fund_tags, extract_support_tags,
                                     ocr_application_window, ocr_document_lines, ocr_original, policy_images)
-from app.db import Database, attachments, records
+from app.db import Database, attachments, logs, records
 from app.errors import Cancelled
 from app.policy_documents import document_lines, reflow_pdf
 from app.policy_ocr import OCRNoText, OCRResult, recognize_image, recognize_pdf_page
@@ -450,6 +450,8 @@ class PolicyOCRCollection(TestCase):
         self.assertEqual(self.values()["申报截止时间"], "2026-12-20")
         with self.db.engine.connect() as conn:
             relative = conn.scalar(select(attachments.c.relative_path).where(attachments.c.role == "policy_ocr"))
+            warning = conn.scalar(select(logs.c.message).where(logs.c.message.contains("置信度不足")))
+            self.assertIn("已提取申报截止日 2026-12-20", warning)
         text = (self.db.attachment_root / relative).read_text(encoding="utf-8")
         self.assertIn("[低置信 23%] 5", text)
         self.assertIn("以下内容仅供人工核对", text)
